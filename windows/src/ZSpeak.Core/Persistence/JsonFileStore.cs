@@ -34,9 +34,9 @@ public sealed class JsonFileStore
     {
         var history = (await LoadHistoryAsync(cancellationToken).ConfigureAwait(false)).ToList();
         history.Insert(0, record);
-        if (history.Count > 200)
+        if (history.Count > HistoryStore.DefaultMaxTextRecords)
         {
-            history.RemoveRange(200, history.Count - 200);
+            history.RemoveRange(HistoryStore.DefaultMaxTextRecords, history.Count - HistoryStore.DefaultMaxTextRecords);
         }
 
         await SaveAsync("history.json", history, cancellationToken).ConfigureAwait(false);
@@ -45,7 +45,7 @@ public sealed class JsonFileStore
     public Task SaveHistoryAsync(
         IReadOnlyList<TranscriptionRecord> history,
         CancellationToken cancellationToken = default) =>
-        SaveAsync("history.json", history.Take(200).ToArray(), cancellationToken);
+        SaveAsync("history.json", history.Take(HistoryStore.DefaultMaxTextRecords).ToArray(), cancellationToken);
 
     public async Task<IReadOnlyList<string>> LoadVocabularyAsync(CancellationToken cancellationToken = default) =>
         await LoadAsync("vocabulary.json", new List<string>(), cancellationToken).ConfigureAwait(false);

@@ -13,7 +13,7 @@ public sealed record TranscriptionResult(
     long WorkingSetBytes,
     long PeakWorkingSetBytes);
 
-public sealed class ParakeetAsrService : IDisposable
+public sealed class ParakeetAsrService : ITranscriber, IDisposable
 {
     private readonly OfflineRecognizer _recognizer;
 

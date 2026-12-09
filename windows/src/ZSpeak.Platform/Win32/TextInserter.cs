@@ -24,6 +24,25 @@ public static class TextInserter
         return GetWindowText(window, builder, builder.Capacity) > 0 ? builder.ToString() : "Aplicativo em foco";
     }
 
+    /// <summary>
+    /// Retorna o nome do processo dono da janela em foco (sem .exe), usado para detectar contexto .dev.
+    /// </summary>
+    public static string? GetProcessName(nint window)
+    {
+        if (window == 0) return null;
+        try
+        {
+            _ = GetWindowThreadProcessId(window, out var processId);
+            if (processId == 0) return null;
+            using var process = System.Diagnostics.Process.GetProcessById((int)processId);
+            return process.ProcessName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static async Task<PasteResult> CopyAndPasteAsync(
         string text,
         nint targetWindow,

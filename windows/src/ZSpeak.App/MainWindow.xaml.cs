@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using ZSpeak.Core.Cloud;
 using ZSpeak.Core.Models;
 
 namespace ZSpeak.App;
@@ -10,6 +11,7 @@ public partial class MainWindow : Window
 {
     private readonly AppController _controller;
     private readonly Dictionary<string, FrameworkElement> _pages;
+    private Guid? _correctionRecordId;
 
     public MainWindow(AppController controller)
     {
@@ -22,6 +24,7 @@ public partial class MainWindow : Window
             ["History"] = HistoryPage,
             ["Benchmark"] = BenchmarkPage,
             ["Vocabulary"] = VocabularyPage,
+            ["Account"] = AccountPage,
             ["Correction"] = CorrectionPage,
             ["Keyboard"] = KeyboardPage,
             ["Microphone"] = MicrophonePage,
@@ -49,6 +52,7 @@ public partial class MainWindow : Window
             "History" => "Histórico",
             "Benchmark" => "Benchmark",
             "Vocabulary" => "Vocabulário",
+            "Account" => "Conta e Nuvem",
             "Correction" => "Correção LLM",
             "Keyboard" => "Atalhos de Teclado",
             "Microphone" => "Microfone",
@@ -81,6 +85,53 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void RetranscribeHistory_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button { CommandParameter: TranscriptionRecord record })
+        {
+            await _controller.RetranscribeHistoryAsync(record);
+        }
+    }
+
+    private void PrepareVocabCorrection_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button { CommandParameter: TranscriptionRecord record })
+        {
+            return;
+        }
+
+        _correctionRecordId = record.Id;
+        CorrectionWrongInput.Text = record.Text.Trim();
+        CorrectionTermInput.Clear();
+        CorrectionContextCombo.SelectedIndex = 0;
+        HistoryCorrectionPanel.Visibility = Visibility.Visible;
+        CorrectionTermInput.Focus();
+    }
+
+    private void CancelVocabCorrection_Click(object sender, RoutedEventArgs e)
+    {
+        _correctionRecordId = null;
+        HistoryCorrectionPanel.Visibility = Visibility.Collapsed;
+    }
+
+    private async void SaveVocabCorrection_Click(object sender, RoutedEventArgs e)
+    {
+        var wrong = CorrectionWrongInput.Text.Trim();
+        var correct = CorrectionTermInput.Text.Trim();
+        if (correct.Length == 0)
+        {
+            CorrectionTermInput.Focus();
+            return;
+        }
+
+        var context = SelectedVocabularyContext(CorrectionContextCombo);
+        await _controller.CorrectInVocabularyAsync(wrong, correct, context, _correctionRecordId);
+        _correctionRecordId = null;
+        CorrectionWrongInput.Clear();
+        CorrectionTermInput.Clear();
+        HistoryCorrectionPanel.Visibility = Visibility.Collapsed;
+    }
+
     private async void DeleteHistory_Click(object sender, RoutedEventArgs e)
     {
         if (sender is System.Windows.Controls.Button { CommandParameter: TranscriptionRecord record })
@@ -107,24 +158,126 @@ public partial class MainWindow : Window
 
     private async void AddVocabulary_Click(object sender, RoutedEventArgs e)
     {
-        var value = VocabularyInput.Text.Trim();
-        if (value.Length == 0)
+        var term = VocabularyInput.Text.Trim();
+        if (term.Length == 0)
         {
             VocabularyInput.Focus();
             return;
         }
 
-        await _controller.AddVocabularyAsync(value);
+        var aliases = VocabularyAliasesInput.Text.Trim();
+        var context = SelectedVocabularyContext(VocabularyContextCombo);
+        await _controller.AddVocabularyAsync(term, aliases, context);
         VocabularyInput.Clear();
+        VocabularyAliasesInput.Clear();
+    }
+
+    private async void ToggleVocabularyEnabled_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.CheckBox { Tag: VocabularyEntry entry })
+        {
+            await _controller.ToggleVocabularyEnabledAsync(entry);
+        }
     }
 
     private async void RemoveVocabulary_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is System.Windows.Controls.Button { CommandParameter: string term })
+        if (sender is System.Windows.Controls.Button { CommandParameter: VocabularyEntry entry })
         {
-            await _controller.RemoveVocabularyAsync(term);
+            await _controller.RemoveVocabularyAsync(entry);
         }
     }
+
+    private void CloudAuthMode_Changed(object sender, RoutedEventArgs e)
+    {
+        if (CloudRegisterFields is null || CloudInviteFields is null || CloudSubmitButton is null)
+        {
+            return;
+        }
+
+        var isRegister = CloudRegisterModeRadio.IsChecked == true;
+        var registerVisibility = isRegister ? Visibility.Visible : Visibility.Collapsed;
+        CloudRegisterFields.Visibility = registerVisibility;
+        CloudInviteFields.Visibility = registerVisibility;
+        CloudSubmitButton.Content = isRegister ? "Criar conta e sincronizar" : "Entrar e sincronizar";
+    }
+
+    private async void CloudAuthSubmit_Click(object sender, RoutedEventArgs e)
+    {
+        var email = CloudEmailInput.Text.Trim();
+        var password = CloudPasswordInput.Password;
+        if (email.Length == 0 || password.Length == 0)
+        {
+            return;
+        }
+
+        bool ok;
+        if (CloudRegisterModeRadio.IsChecked == true)
+        {
+            var name = CloudNameInput.Text.Trim();
+            var inviteCode = CloudInviteCodeInput.Text.Trim();
+            ok = await _controller.RegisterCloudAsync(name, email, password, inviteCode);
+        }
+        else
+        {
+            ok = await _controller.LoginCloudAsync(email, password);
+        }
+
+        if (ok)
+        {
+            CloudPasswordInput.Clear();
+            CloudInviteCodeInput.Clear();
+        }
+    }
+
+    private async void CloudSyncNow_Click(object sender, RoutedEventArgs e) =>
+        await _controller.SyncCloudNowAsync();
+
+    private async void CloudLogout_Click(object sender, RoutedEventArgs e)
+    {
+        var answer = System.Windows.MessageBox.Show(
+            "Os registros sincronizados serão removidos deste computador para isolar sua conta. Arquivos de áudio WAV e backups locais não são apagados.",
+            "Sair da conta neste PC?",
+            System.Windows.MessageBoxButton.YesNo,
+            System.Windows.MessageBoxImage.Question);
+        if (answer == System.Windows.MessageBoxResult.Yes)
+        {
+            await _controller.LogoutCloudAsync();
+        }
+    }
+
+    private async void CloudChangePassword_Click(object sender, RoutedEventArgs e)
+    {
+        var current = CloudCurrentPasswordInput.Password;
+        var next = CloudNewPasswordInput.Password;
+        if (current.Length == 0 || next.Length == 0)
+        {
+            return;
+        }
+
+        var revokeOthers = CloudRevokeOthersCheck.IsChecked == true;
+        var ok = await _controller.ChangeCloudPasswordAsync(current, next, revokeOthers);
+        if (ok)
+        {
+            CloudCurrentPasswordInput.Clear();
+            CloudNewPasswordInput.Clear();
+            CloudRevokeOthersCheck.IsChecked = false;
+        }
+    }
+
+    private async void RevokeSession_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button { CommandParameter: CloudSessionInfo session })
+        {
+            await _controller.RevokeCloudSessionAsync(session);
+        }
+    }
+
+    private static VocabularyEntryContext SelectedVocabularyContext(System.Windows.Controls.ComboBox combo) =>
+        combo.SelectedItem is System.Windows.Controls.ComboBoxItem { Tag: string tag }
+        && string.Equals(tag, "dev", StringComparison.OrdinalIgnoreCase)
+            ? VocabularyEntryContext.Dev
+            : VocabularyEntryContext.Global;
 
     private static void OpenUri(string uri) =>
         Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true });

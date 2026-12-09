@@ -1,6 +1,6 @@
 # Versionamento do zspeak
 
-Versão atual do app: `1.0.71`.
+Versão atual do app: `1.0.103`.
 
 ## Regra padrão
 

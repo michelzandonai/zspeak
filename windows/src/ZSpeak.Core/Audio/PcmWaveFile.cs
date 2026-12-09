@@ -77,5 +77,70 @@ public static class PcmWaveFile
         return new PcmAudio(samples, sampleRate);
     }
 
+    /// <summary>
+    /// Codifica amostras float32 mono como WAV PCM 16-bit e grava atomicamente em disco.
+    /// </summary>
+    public static void Write(string path, ReadOnlySpan<float> samples, int sampleRate = 16_000)
+    {
+        if (sampleRate <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sampleRate), "Taxa de amostragem inválida.");
+        }
+
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        const ushort numChannels = 1;
+        const ushort bitsPerSample = 16;
+        const ushort bytesPerSample = bitsPerSample / 8;
+        var dataSize = checked((uint)(samples.Length * bytesPerSample));
+        var fileSize = checked(36u + dataSize);
+        var temporary = path + ".tmp";
+
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024))
+            using (var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: false))
+            {
+                writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+                writer.Write(fileSize);
+                writer.Write(Encoding.ASCII.GetBytes("WAVE"));
+
+                writer.Write(Encoding.ASCII.GetBytes("fmt "));
+                writer.Write(16u);
+                writer.Write((ushort)1); // PCM linear
+                writer.Write(numChannels);
+                writer.Write((uint)sampleRate);
+                writer.Write((uint)(sampleRate * numChannels * bytesPerSample));
+                writer.Write((ushort)(numChannels * bytesPerSample));
+                writer.Write(bitsPerSample);
+
+                writer.Write(Encoding.ASCII.GetBytes("data"));
+                writer.Write(dataSize);
+
+                for (var i = 0; i < samples.Length; i++)
+                {
+                    var clamped = Math.Clamp(samples[i], -1f, 1f);
+                    var pcm16 = (short)Math.Round(clamped * 32767f);
+                    writer.Write(pcm16);
+                }
+
+                writer.Flush();
+            }
+
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+            {
+                File.Delete(temporary);
+            }
+        }
+    }
+
     private static string ReadFourCc(BinaryReader reader) => new(reader.ReadChars(4));
 }

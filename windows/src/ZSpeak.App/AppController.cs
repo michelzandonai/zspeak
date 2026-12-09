@@ -7,9 +7,12 @@ using System.Windows;
 using System.Windows.Media;
 using Microsoft.Win32;
 using ZSpeak.Core.Asr;
+using ZSpeak.Core.Cloud;
 using ZSpeak.Core.Models;
 using ZSpeak.Core.Persistence;
+using ZSpeak.Core.Text;
 using ZSpeak.Platform.Audio;
+using ZSpeak.Platform.Security;
 using ZSpeak.Platform.Win32;
 
 namespace ZSpeak.App;
@@ -18,6 +21,11 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 {
     private const string StartupRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private readonly JsonFileStore _store = new();
+    private readonly VocabularyStore _vocabularyStore = new();
+    private readonly HistoryStore _historyStore = new();
+    private readonly CloudAccountStore _cloudAccountStore;
+    private readonly CloudSyncClient _cloudClient;
+    private readonly CloudSyncManager _cloudSync;
     private readonly AppStateMachine _stateMachine = new();
     private readonly SemaphoreSlim _toggleGate = new(1, 1);
     private readonly StatusOverlay _overlay = new();
@@ -29,13 +37,34 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     private AppSettings _settings = new();
     private AppStatus _status = AppStatus.Loading;
     private string _statusMessage = "Preparando o modelo local…";
+    private string _cloudErrorMessage = string.Empty;
+    private string _cloudFeedbackMessage = string.Empty;
+    private bool _cloudBusy;
     private nint _targetWindow;
     private bool _settingsLoaded;
+
+    public AppController()
+    {
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.103";
+        _cloudAccountStore = new CloudAccountStore(tokenStorage: new DpapiCloudTokenStorage());
+        _cloudClient = new CloudSyncClient(appVersion: version);
+        _cloudSync = new CloudSyncManager(
+            _cloudAccountStore,
+            _cloudClient,
+            _vocabularyStore,
+            _historyStore,
+            () => _settings,
+            ApplyRemoteSettingsAsync);
+
+        _cloudSync.StateChanged += OnCloudStateChanged;
+        _cloudSync.DataChanged += OnCloudDataChanged;
+    }
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public ObservableCollection<MicrophoneDevice> Microphones { get; } = new();
     public ObservableCollection<TranscriptionRecord> History { get; } = new();
-    public ObservableCollection<string> Vocabulary { get; } = new();
+    public ObservableCollection<VocabularyEntry> Vocabulary { get; } = new();
+    public ObservableCollection<CloudSessionInfo> CloudSessions { get; } = new();
 
     public AppStatus Status
     {
@@ -93,7 +122,60 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         ? $"{item.CreatedAt.LocalDateTime:dd/MM/yyyy · HH:mm} · {item.AudioSeconds:F1}s de áudio · RTF {item.RealTimeFactor:F2}"
         : string.Empty;
     public string MicrophoneSummary => SelectedMicrophone?.Name ?? "Não encontrado";
-    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.51"}";
+    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.103"}";
+    public string HistoryRetentionSummary => $"{_settings.HistoryRetentionLimit} textos · {_settings.AudioRetentionLimit} WAVs";
+
+    // Estado de Conta e Cloud Sync
+    public string CloudBaseUrl
+    {
+        get => _cloudSync.BaseUrl;
+        set
+        {
+            if (string.Equals(_cloudSync.BaseUrl, value, StringComparison.Ordinal)) return;
+            _cloudSync.BaseUrl = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsCloudAuthenticated => _cloudSync.IsAuthenticated;
+    public bool IsCloudSessionExpired => _cloudSync.SessionExpired;
+    public bool IsCloudSyncing => _cloudSync.IsSyncing || _cloudBusy;
+    public bool CanTriggerCloudSync => _cloudSync.IsAuthenticated && !_cloudSync.IsSyncing && !_cloudBusy;
+    public bool CanSubmitCloudAuth => !_cloudBusy;
+    public string CloudUserName => _cloudSync.User?.Name ?? string.Empty;
+    public string CloudUserEmail => _cloudSync.User?.Email ?? string.Empty;
+
+    public string CloudSyncStatusText
+    {
+        get
+        {
+            if (_cloudSync.IsSyncing) return "Sincronizando…";
+            if (_cloudSync.SessionExpired) return "Sessão expirada — entre novamente";
+            if (!_cloudSync.IsAuthenticated) return "Desconectado (100% local)";
+            var parsed = CloudTimestamp.ParseOrNull(_cloudSync.LastSyncAt);
+            return parsed is { } dt
+                ? $"Último sync: {dt.LocalDateTime:dd/MM/yyyy · HH:mm}"
+                : "Sincronização pendente";
+        }
+    }
+
+    public string CloudErrorMessage => !string.IsNullOrWhiteSpace(_cloudErrorMessage)
+        ? _cloudErrorMessage
+        : (_cloudSync.ErrorMessage ?? string.Empty);
+    public string CloudFeedbackMessage => _cloudFeedbackMessage;
+    public Visibility CloudAuthenticatedVisibility => IsCloudAuthenticated ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility CloudUnauthenticatedVisibility => IsCloudAuthenticated ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility CloudSessionExpiredVisibility => IsCloudSessionExpired ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility CloudErrorVisibility => string.IsNullOrWhiteSpace(CloudErrorMessage) ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility CloudFeedbackVisibility => string.IsNullOrWhiteSpace(CloudFeedbackMessage) ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility CloudSessionsVisibility => CloudSessions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    public string HistoryScopeSubtitle => IsCloudAuthenticated
+        ? "Textos sincronizados com sua conta · WAVs ficam apenas neste PC"
+        : "Transcrições e WAVs salvos apenas neste computador";
+    public string OverviewHistorySubtitle => IsCloudAuthenticated ? "Nuvem ativa" : "Só neste PC";
+    public string OverviewPrivacySummary => IsCloudAuthenticated
+        ? "ASR local · textos na nuvem · WAVs nunca saem do PC"
+        : "Áudio e texto nunca saem do PC";
 
     public MicrophoneDevice? SelectedMicrophone
     {
@@ -127,7 +209,18 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         }
     }
 
-    public bool AutoPaste { get => _settings.AutoPaste; set => SetSetting(value, _settings.AutoPaste, s => s with { AutoPaste = value }); }
+    public bool AutoPaste
+    {
+        get => _settings.AutoPaste;
+        set
+        {
+            if (value == _settings.AutoPaste) return;
+            UpdateSettings(_settings with { AutoPaste = value }, syncPreference: true);
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(InsertionMode));
+        }
+    }
+
     public string InsertionMode
     {
         get => _settings.AutoPaste ? "paste" : "copy";
@@ -135,15 +228,18 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         {
             var autoPaste = !string.Equals(value, "copy", StringComparison.Ordinal);
             if (autoPaste == _settings.AutoPaste) return;
-            UpdateSettings(_settings with { AutoPaste = autoPaste });
+            UpdateSettings(_settings with { AutoPaste = autoPaste }, syncPreference: true);
             OnPropertyChanged();
             OnPropertyChanged(nameof(AutoPaste));
         }
     }
+
     public bool ShowOverlay { get => _settings.ShowOverlay; set => SetSetting(value, _settings.ShowOverlay, s => s with { ShowOverlay = value }); }
-    public bool SoundFeedback { get => _settings.SoundFeedback; set => SetSetting(value, _settings.SoundFeedback, s => s with { SoundFeedback = value }); }
-    public bool ShowLatency { get => _settings.ShowLatency; set => SetSetting(value, _settings.ShowLatency, s => s with { ShowLatency = value }); }
+    public bool SoundFeedback { get => _settings.SoundFeedback; set => SetSetting(value, _settings.SoundFeedback, s => s with { SoundFeedback = value }, syncPreference: true); }
+    public bool ShowLatency { get => _settings.ShowLatency; set => SetSetting(value, _settings.ShowLatency, s => s with { ShowLatency = value }, syncPreference: true); }
     public bool EscapeCancelsRecording { get => _settings.EscapeCancelsRecording; set => SetSetting(value, _settings.EscapeCancelsRecording, s => s with { EscapeCancelsRecording = value }); }
+    public bool SaveHistoryAudio { get => _settings.SaveHistoryAudio; set => SetSetting(value, _settings.SaveHistoryAudio, s => s with { SaveHistoryAudio = value }); }
+
     public bool LaunchAtStartup
     {
         get => _settings.LaunchAtStartup;
@@ -167,6 +263,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             _settings = _settings with { SchemaVersion = 2 };
             await _store.SaveSettingsAsync(_settings);
         }
+
+        _historyStore.MaxTextRecords = _settings.HistoryRetentionLimit;
+        _historyStore.MaxAudioFiles = _settings.AudioRetentionLimit;
         _settingsLoaded = true;
 
         Microphones.Clear();
@@ -181,13 +280,26 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             await _store.SaveSettingsAsync(_settings);
         }
 
-        History.Clear();
-        foreach (var record in await _store.LoadHistoryAsync()) History.Add(record);
-        Vocabulary.Clear();
-        foreach (var term in await _store.LoadVocabularyAsync()) Vocabulary.Add(term);
+        await _historyStore.LoadAsync();
+        await _vocabularyStore.LoadAsync(seedDefaults: true);
+        RefreshHistoryCollection();
+        RefreshVocabularyCollection();
         NotifySettings();
-        NotifyHistory();
-        NotifyVocabulary();
+        NotifyCloud();
+
+        if (_cloudSync.IsAuthenticated)
+        {
+            _cloudSync.StartPeriodicSync();
+            _ = Task.Run(async () =>
+            {
+                await _cloudSync.SyncNowAsync(userInitiated: false);
+                await _cloudSync.RefreshSessionsAsync();
+            });
+        }
+        else
+        {
+            _ = _cloudSync.RefreshAuthConfigAsync();
+        }
 
         _hotkey = new GlobalHotkey(_settings.HotkeyModifiers, _settings.HotkeyVirtualKey);
         _hotkey.Pressed += OnHotkeyPressed;
@@ -267,15 +379,29 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             return;
         }
 
+        var targetTitle = TextInserter.GetWindowTitle(_targetWindow);
+        var targetProcess = TextInserter.GetProcessName(_targetWindow);
+        var contexts = FocusedAppContext.CategoriesFor(targetProcess, targetTitle, _settings.CustomDevProcesses);
+        var isDevContext = contexts.Contains(VocabularyEntryContext.Dev);
+
         var result = await Task.Run(() => _asr!.Transcribe(samples));
         if (!string.IsNullOrWhiteSpace(result.Text))
         {
-            var text = ApplyVocabulary(result.Text);
-            var record = new TranscriptionRecord(Guid.NewGuid(), DateTimeOffset.Now, text,
-                result.AudioDuration.TotalSeconds, result.InferenceDuration.TotalSeconds);
-            await _store.AddHistoryAsync(record);
-            History.Insert(0, record);
-            NotifyHistory();
+            var withVocab = _vocabularyStore.ApplyReplacements(result.Text, contexts);
+            var text = PTBRTextNormalizer.Normalize(
+                withVocab,
+                capitalizeSentences: !isDevContext,
+                protectedLowercaseTerms: _vocabularyStore.GetProtectedLowercaseTerms(contexts));
+
+            await _historyStore.AddRecordAsync(
+                text: text,
+                audioSeconds: result.AudioDuration.TotalSeconds,
+                inferenceSeconds: result.InferenceDuration.TotalSeconds,
+                samples: samples,
+                saveAudio: _settings.SaveHistoryAudio,
+                targetAppName: targetTitle);
+            RefreshHistoryCollection();
+
             if (_settings.AutoPaste)
             {
                 var paste = await TextInserter.CopyAndPasteAsync(text, _targetWindow);
@@ -295,58 +421,338 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         _overlay.Hide();
     }
 
+    public async Task RetranscribeHistoryAsync(TranscriptionRecord record)
+    {
+        if (_asr is null)
+        {
+            StatusMessage = "Aguarde o modelo local terminar de carregar.";
+            return;
+        }
+
+        if (!record.HasAudio)
+        {
+            StatusMessage = "Este registro não possui áudio WAV salvo neste PC.";
+            return;
+        }
+
+        if (!await _toggleGate.WaitAsync(0)) return;
+        try
+        {
+            if (Status != AppStatus.Ready) return;
+            Status = AppStatus.Transcribing;
+            StatusMessage = "Re-transcrevendo áudio com o vocabulário atual…";
+            var isDev = FocusedAppContext.IsDevApp(null, record.TargetAppName, _settings.CustomDevProcesses);
+            var contexts = isDev
+                ? new HashSet<VocabularyEntryContext> { VocabularyEntryContext.Global, VocabularyEntryContext.Dev }
+                : new HashSet<VocabularyEntryContext> { VocabularyEntryContext.Global };
+
+            await _historyStore.RetranscribeAsync(
+                record.Id,
+                _asr,
+                _vocabularyStore,
+                activeContexts: contexts,
+                capitalizeSentences: !isDev);
+            RefreshHistoryCollection();
+            Status = AppStatus.Ready;
+            StatusMessage = "Registro re-transcrito com o vocabulário atual.";
+        }
+        catch (Exception exception)
+        {
+            Status = AppStatus.Ready;
+            StatusMessage = $"Falha ao re-transcrever: {exception.Message}";
+        }
+        finally
+        {
+            _toggleGate.Release();
+        }
+    }
+
+    public async Task CorrectInVocabularyAsync(
+        string wrongPhrase,
+        string correctTerm,
+        VocabularyEntryContext context = VocabularyEntryContext.Global,
+        Guid? recordId = null)
+    {
+        var (entry, _) = await _historyStore.CorrectInVocabularyAsync(
+            wrongPhrase,
+            correctTerm,
+            _vocabularyStore,
+            context,
+            recordId);
+        if (entry is null) return;
+
+        RefreshVocabularyCollection();
+        RefreshHistoryCollection();
+        StatusMessage = $"Vocabulário atualizado: \"{entry.Term}\".";
+    }
+
     public async Task DeleteHistoryAsync(TranscriptionRecord record)
     {
-        History.Remove(record);
-        await _store.SaveHistoryAsync(History);
-        NotifyHistory();
+        await _historyStore.DeleteRecordAsync(record.Id);
+        RefreshHistoryCollection();
     }
 
     public async Task ClearHistoryAsync()
     {
+        await _historyStore.ClearAsync(deleteAudioFiles: true);
+        RefreshHistoryCollection();
+    }
+
+    public async Task AddVocabularyAsync(
+        string term,
+        string? aliasesRaw = null,
+        VocabularyEntryContext context = VocabularyEntryContext.Global)
+    {
+        var aliases = VocabularyStore.ParseAliasesInput(aliasesRaw);
+        var entry = await _vocabularyStore.AddOrMergeEntryAsync(term, aliases, context);
+        if (entry is null) return;
+        RefreshVocabularyCollection();
+    }
+
+    public async Task ToggleVocabularyEnabledAsync(VocabularyEntry entry)
+    {
+        await _vocabularyStore.UpdateEntryAsync(
+            entry.Id,
+            entry.Term,
+            entry.Aliases,
+            entry.Context,
+            isEnabled: !entry.IsEnabled,
+            weight: entry.Weight);
+        RefreshVocabularyCollection();
+    }
+
+    public async Task RemoveVocabularyAsync(VocabularyEntry entry)
+    {
+        await _vocabularyStore.DeleteEntryAsync(entry.Id);
+        RefreshVocabularyCollection();
+    }
+
+    // Ações de Conta e Cloud Sync
+    public async Task<bool> LoginCloudAsync(string email, string password)
+    {
+        _cloudBusy = true;
+        _cloudErrorMessage = string.Empty;
+        _cloudFeedbackMessage = string.Empty;
+        NotifyCloud();
+        try
+        {
+            await _cloudSync.LoginAsync(email, password);
+            _cloudSync.StartPeriodicSync();
+            await _cloudSync.RefreshSessionsAsync();
+            RefreshCloudSessionsCollection();
+            RefreshHistoryCollection();
+            RefreshVocabularyCollection();
+            _cloudFeedbackMessage = _cloudSync.ErrorMessage is null
+                ? "Conta conectada e dados sincronizados."
+                : string.Empty;
+            return _cloudSync.IsAuthenticated;
+        }
+        catch (Exception ex)
+        {
+            _cloudErrorMessage = ex.Message;
+            return false;
+        }
+        finally
+        {
+            _cloudBusy = false;
+            NotifyCloud();
+        }
+    }
+
+    public async Task<bool> RegisterCloudAsync(string name, string email, string password, string? inviteCode)
+    {
+        _cloudBusy = true;
+        _cloudErrorMessage = string.Empty;
+        _cloudFeedbackMessage = string.Empty;
+        NotifyCloud();
+        try
+        {
+            await _cloudSync.RegisterAsync(name, email, password, inviteCode);
+            _cloudSync.StartPeriodicSync();
+            await _cloudSync.RefreshSessionsAsync();
+            RefreshCloudSessionsCollection();
+            RefreshHistoryCollection();
+            RefreshVocabularyCollection();
+            _cloudFeedbackMessage = _cloudSync.ErrorMessage is null
+                ? "Conta criada e dados sincronizados."
+                : string.Empty;
+            return _cloudSync.IsAuthenticated;
+        }
+        catch (Exception ex)
+        {
+            _cloudErrorMessage = ex.Message;
+            return false;
+        }
+        finally
+        {
+            _cloudBusy = false;
+            NotifyCloud();
+        }
+    }
+
+    public async Task SyncCloudNowAsync()
+    {
+        _cloudErrorMessage = string.Empty;
+        _cloudFeedbackMessage = string.Empty;
+        NotifyCloud();
+
+        var ok = await _cloudSync.SyncNowAsync(userInitiated: true);
+        if (ok)
+        {
+            _cloudFeedbackMessage = "Dados sincronizados com a nuvem.";
+            await _cloudSync.RefreshSessionsAsync();
+        }
+        else
+        {
+            _cloudErrorMessage = _cloudSync.ErrorMessage ?? "Não foi possível sincronizar com a nuvem.";
+        }
+
+        RefreshCloudSessionsCollection();
+        RefreshHistoryCollection();
+        RefreshVocabularyCollection();
+        NotifyCloud();
+    }
+
+    public async Task LogoutCloudAsync()
+    {
+        _cloudBusy = true;
+        _cloudErrorMessage = string.Empty;
+        _cloudFeedbackMessage = string.Empty;
+        NotifyCloud();
+        try
+        {
+            await _cloudSync.LogoutAsync();
+            RefreshCloudSessionsCollection();
+            RefreshHistoryCollection();
+            RefreshVocabularyCollection();
+            _cloudFeedbackMessage = "Sessão encerrada. Arquivos de áudio locais foram preservados.";
+        }
+        finally
+        {
+            _cloudBusy = false;
+            NotifyCloud();
+        }
+    }
+
+    public async Task<bool> ChangeCloudPasswordAsync(string currentPassword, string newPassword, bool revokeOtherSessions)
+    {
+        _cloudBusy = true;
+        _cloudErrorMessage = string.Empty;
+        _cloudFeedbackMessage = string.Empty;
+        NotifyCloud();
+        try
+        {
+            await _cloudSync.ChangePasswordAsync(currentPassword, newPassword, revokeOtherSessions);
+            RefreshCloudSessionsCollection();
+            _cloudFeedbackMessage = "Senha alterada com sucesso.";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _cloudErrorMessage = ex.Message;
+            return false;
+        }
+        finally
+        {
+            _cloudBusy = false;
+            NotifyCloud();
+        }
+    }
+
+    public async Task RevokeCloudSessionAsync(CloudSessionInfo session)
+    {
+        _cloudErrorMessage = string.Empty;
+        _cloudFeedbackMessage = string.Empty;
+        await _cloudSync.RevokeSessionAsync(session.Id);
+        RefreshCloudSessionsCollection();
+        NotifyCloud();
+    }
+
+    private async Task ApplyRemoteSettingsAsync(AppSettings remoteSettings)
+    {
+        _settings = remoteSettings;
+        _historyStore.MaxTextRecords = _settings.HistoryRetentionLimit;
+        _historyStore.MaxAudioFiles = _settings.AudioRetentionLimit;
+        await _store.SaveSettingsAsync(_settings);
+        await _historyStore.ApplyRetentionLimitsAsync();
+
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null)
+        {
+            await dispatcher.InvokeAsync(NotifySettings);
+        }
+    }
+
+    private void OnCloudStateChanged()
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null)
+        {
+            _ = dispatcher.InvokeAsync(() =>
+            {
+                RefreshCloudSessionsCollection();
+                NotifyCloud();
+            });
+        }
+    }
+
+    private void OnCloudDataChanged()
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null)
+        {
+            _ = dispatcher.InvokeAsync(() =>
+            {
+                RefreshHistoryCollection();
+                RefreshVocabularyCollection();
+            });
+        }
+    }
+
+    private void RefreshHistoryCollection()
+    {
         History.Clear();
-        await _store.SaveHistoryAsync(History);
+        foreach (var record in _historyStore.Records) History.Add(record);
         NotifyHistory();
     }
 
-    public async Task AddVocabularyAsync(string term)
+    private void RefreshVocabularyCollection()
     {
-        var clean = term.Trim();
-        if (clean.Length == 0 || Vocabulary.Any(item => string.Equals(item, clean, StringComparison.CurrentCultureIgnoreCase))) return;
-        Vocabulary.Add(clean);
-        await _store.SaveVocabularyAsync(Vocabulary);
+        Vocabulary.Clear();
+        foreach (var entry in _vocabularyStore.Entries) Vocabulary.Add(entry);
         NotifyVocabulary();
     }
 
-    public async Task RemoveVocabularyAsync(string term)
+    private void RefreshCloudSessionsCollection()
     {
-        Vocabulary.Remove(term);
-        await _store.SaveVocabularyAsync(Vocabulary);
-        NotifyVocabulary();
+        CloudSessions.Clear();
+        foreach (var session in _cloudSync.Sessions) CloudSessions.Add(session);
+        OnPropertyChanged(nameof(CloudSessionsVisibility));
     }
 
-    private string ApplyVocabulary(string text)
-    {
-        foreach (var term in Vocabulary)
-        {
-            text = System.Text.RegularExpressions.Regex.Replace(
-                text, $@"\b{System.Text.RegularExpressions.Regex.Escape(term)}\b", term,
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-        }
-        return text;
-    }
-
-    private void SetSetting(bool value, bool current, Func<AppSettings, AppSettings> update, [CallerMemberName] string? propertyName = null)
+    private void SetSetting(
+        bool value,
+        bool current,
+        Func<AppSettings, AppSettings> update,
+        bool syncPreference = false,
+        [CallerMemberName] string? propertyName = null)
     {
         if (value == current) return;
-        UpdateSettings(update(_settings));
+        UpdateSettings(update(_settings), syncPreference);
         OnPropertyChanged(propertyName);
     }
 
-    private void UpdateSettings(AppSettings settings)
+    private void UpdateSettings(AppSettings settings, bool syncPreference = false)
     {
         _settings = settings;
-        if (_settingsLoaded) _ = _store.SaveSettingsAsync(_settings);
+        if (_settingsLoaded)
+        {
+            _ = _store.SaveSettingsAsync(_settings);
+            if (syncPreference)
+            {
+                _cloudSync.MarkPreferencesDirty();
+            }
+        }
     }
 
     private static void ConfigureStartup(bool enabled)
@@ -379,6 +785,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(SelectedMicrophone)); OnPropertyChanged(nameof(MicrophoneSummary));
         OnPropertyChanged(nameof(UseSystemMicrophone)); OnPropertyChanged(nameof(AutoPaste)); OnPropertyChanged(nameof(InsertionMode)); OnPropertyChanged(nameof(ShowOverlay));
         OnPropertyChanged(nameof(SoundFeedback)); OnPropertyChanged(nameof(ShowLatency)); OnPropertyChanged(nameof(EscapeCancelsRecording));
+        OnPropertyChanged(nameof(SaveHistoryAudio)); OnPropertyChanged(nameof(HistoryRetentionSummary));
         OnPropertyChanged(nameof(LaunchAtStartup));
     }
 
@@ -390,6 +797,31 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     }
 
     private void NotifyVocabulary() => OnPropertyChanged(nameof(VocabularyEmptyVisibility));
+
+    private void NotifyCloud()
+    {
+        OnPropertyChanged(nameof(CloudBaseUrl));
+        OnPropertyChanged(nameof(IsCloudAuthenticated));
+        OnPropertyChanged(nameof(IsCloudSessionExpired));
+        OnPropertyChanged(nameof(IsCloudSyncing));
+        OnPropertyChanged(nameof(CanTriggerCloudSync));
+        OnPropertyChanged(nameof(CanSubmitCloudAuth));
+        OnPropertyChanged(nameof(CloudUserName));
+        OnPropertyChanged(nameof(CloudUserEmail));
+        OnPropertyChanged(nameof(CloudSyncStatusText));
+        OnPropertyChanged(nameof(CloudErrorMessage));
+        OnPropertyChanged(nameof(CloudFeedbackMessage));
+        OnPropertyChanged(nameof(CloudAuthenticatedVisibility));
+        OnPropertyChanged(nameof(CloudUnauthenticatedVisibility));
+        OnPropertyChanged(nameof(CloudSessionExpiredVisibility));
+        OnPropertyChanged(nameof(CloudErrorVisibility));
+        OnPropertyChanged(nameof(CloudFeedbackVisibility));
+        OnPropertyChanged(nameof(CloudSessionsVisibility));
+        OnPropertyChanged(nameof(HistoryScopeSubtitle));
+        OnPropertyChanged(nameof(OverviewHistorySubtitle));
+        OnPropertyChanged(nameof(OverviewPrivacySummary));
+    }
+
     private void OnCaptureLevelChanged(object? sender, float level) => _overlay.UpdateLevel(level);
     private void OnEscapePressed(object? sender, EventArgs args) => System.Windows.Application.Current.Dispatcher.InvokeAsync(CancelRecordingAsync);
     private void OnHotkeyPressed(object? sender, EventArgs args) => System.Windows.Application.Current.Dispatcher.InvokeAsync(ToggleRecordingAsync);
@@ -443,6 +875,10 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        _cloudSync.StateChanged -= OnCloudStateChanged;
+        _cloudSync.DataChanged -= OnCloudDataChanged;
+        _cloudSync.Dispose();
+        _cloudClient.Dispose();
         DisposeRuntime();
         _overlay.Close();
         _toggleGate.Dispose();

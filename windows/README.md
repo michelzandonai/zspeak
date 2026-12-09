@@ -7,16 +7,17 @@ converte para PCM float32 mono 16 kHz, transcreve localmente com Parakeet TDT
 
 ## Privacidade e operação offline
 
-- Não há cloud, API key, login, telemetria ou upload de áudio/texto.
-- Configurações, histórico e modelo ficam em `%LOCALAPPDATA%\zspeak`.
+- Reconhecimento de fala 100% local e offline; sem API key nem telemetria.
+- Cloud Sync opcional (conta multi-tenant em `Conta e Nuvem`) sincroniza apenas
+  vocabulário, histórico de textos e preferências — arquivos WAV nunca saem do PC.
+- Configurações, histórico, WAVs locais e modelo ficam em `%LOCALAPPDATA%\zspeak`.
 - O primeiro uso baixa o modelo oficial (~465 MiB compactado), valida tamanho e
   SHA-256 e o extrai. O cache completo usa cerca de 1,2 GiB. Depois disso o app
   funciona sem internet.
-- Áudio capturado existe somente em memória até a transcrição terminar.
 
 ## Instalação
 
-Execute `zspeak-1.0.52-win-x64-setup.exe`. O instalador é por usuário, não pede
+Execute `zspeak-1.0.103-win-x64-setup.exe`. O instalador é por usuário, não pede
 privilégio administrativo e instala em `%LOCALAPPDATA%\Programs\zspeak`.
 
 Depois da abertura, procure o ícone do zspeak na bandeja. Use
@@ -31,8 +32,9 @@ Funcionalidades nativas disponíveis:
 - `Esc` cancela a gravação sem transcrever;
 - colar automaticamente ou apenas copiar para o clipboard;
 - iniciar com o Windows, som de feedback e seleção de microfone;
-- histórico com métricas, cópia, exclusão individual e limpeza completa;
-- vocabulário técnico persistido e aplicado localmente às transcrições.
+- histórico com retenção desacoplada (1.000 textos e 100 WAVs locais), re-transcrição e ação "Corrigir no Vocabulário";
+- vocabulário técnico com aliases, contexto (Global / Apps de dev), matching insensível a acentos, plural opcional e merge automático;
+- sincronização opcional na nuvem (Cloud Sync) com token protegido via DPAPI e preservação de dados/WAVs em expiração de sessão ou logout.
 
 A área de Correção LLM espelha a navegação do macOS, mas fica desativada até um
 runtime LLM local equivalente ser validado para Windows; ela nunca usa cloud.
