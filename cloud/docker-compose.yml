@@ -1,0 +1,53 @@
+services:
+  zspeak-db:
+    image: postgres:16-alpine
+    container_name: zspeak-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-zspeak}
+      POSTGRES_USER: ${POSTGRES_USER:-zspeak}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - /opt/zspeak/pgdata:/var/lib/postgresql/data
+    networks:
+      - zspeak-internal
+    mem_limit: 256m
+    cpus: 0.50
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zspeak} -d ${POSTGRES_DB:-zspeak}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  zspeak-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: zspeak-api
+    restart: unless-stopped
+    depends_on:
+      zspeak-db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 4174
+      TRUST_PROXY: "true"
+      DATABASE_URL: postgres://${POSTGRES_USER:-zspeak}:${POSTGRES_PASSWORD}@zspeak-db:5432/${POSTGRES_DB:-zspeak}
+      ZSPEAK_OTA_LATEST_FILE: /opt/zspeak/ota/latest.json
+      ZSPEAK_ALLOW_PUBLIC_REGISTRATION: ${ZSPEAK_ALLOW_PUBLIC_REGISTRATION:-false}
+      ZSPEAK_REGISTER_INVITE_CODE: ${ZSPEAK_REGISTER_INVITE_CODE:-}
+      ZSPEAK_TOMBSTONE_RETENTION_DAYS: ${ZSPEAK_TOMBSTONE_RETENTION_DAYS:-30}
+    ports:
+      - "127.0.0.1:48741:4174"
+    volumes:
+      - /opt/zspeak/ota:/opt/zspeak/ota:ro
+    networks:
+      - zspeak-internal
+    mem_limit: 192m
+    cpus: 0.50
+
+networks:
+  zspeak-internal:
+    name: zspeak-internal
+    driver: bridge

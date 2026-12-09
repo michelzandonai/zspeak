@@ -162,6 +162,8 @@ footer { color: #9fb2aa; background: var(--night); }
 .auth-dialog input { width: 100%; min-height: 49px; padding: 12px 14px; color: var(--ink); background: white; border: 1px solid #bfc9c1; border-radius: 0; outline: none; }
 .auth-dialog input:focus { border-color: var(--green-dark); box-shadow: 0 0 0 3px rgba(33, 199, 137, .16); }
 .form-error { margin: 0; padding: 10px 12px; color: var(--danger); background: #fff1f0; border-left: 3px solid var(--danger); font-size: .78rem; }
+.form-notice { margin: 0; padding: 12px 14px; color: var(--ink); background: #eef5f0; border-left: 3px solid var(--green-dark); font-size: .82rem; line-height: 1.5; }
+.auth-closed-box { display: grid; gap: 16px; }
 .auth-switch { margin: 22px 0 0; color: var(--muted); text-align: center; font-size: .78rem; }
 .auth-switch button { padding: 0; color: var(--green-dark); border: 0; border-bottom: 1px solid currentColor; background: transparent; font-weight: 750; cursor: pointer; }
 .download-options { display: grid; gap: 1px; margin-top: 28px; background: var(--line); border: 1px solid var(--line); }

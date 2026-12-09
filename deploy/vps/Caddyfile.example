@@ -1,0 +1,93 @@
+# Substitua zspeak.seudominio.com pelo seu subdomínio apontando para a VPS.
+# Defina a variável de ambiente ZSPEAK_OTA_TOKEN fora do Git (ex.: openssl rand -hex 16).
+# Este proxy publica SOMENTE os endpoints reais do Remote Bridge, Cloud Sync e OTA do zspeak.
+# Nenhum shell, terminal, arquivo do sistema ou outra porta do Mac fica acessível.
+
+zspeak.seudominio.com {
+	encode gzip
+
+	# Cabeçalhos defensivos
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# 1. Remote Bridge (túnel SSH reverso do Mac em 127.0.0.1:48731)
+	@remote_bridge {
+		path /v1/ping /v1/transcribe /v1/remote/command /v1/remote/status /v1/remote/result /v1/remote/latest /v1/remote/companion/poll /v1/remote/preview /v1/remote/history
+	}
+
+	handle @remote_bridge {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy 127.0.0.1:48731 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 40s
+			}
+		}
+	}
+
+	# 2. Cloud Sync & Auth API (serviço cloud/ em 127.0.0.1:48741)
+	handle /api/* {
+		request_body {
+			max_size 4MB
+		}
+		reverse_proxy 127.0.0.1:48741 {
+			header_up Host {http.request.host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 30s
+			}
+		}
+	}
+
+	# 3. Manifesto OTA protegido pela mesma autenticação Bearer do Remote Bridge
+	handle /v1/ota/latest {
+		forward_auth 127.0.0.1:48731 {
+			uri /v1/ping
+			header_up Authorization {http.request.header.Authorization}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+		}
+		header Cache-Control "no-store"
+		rewrite * /latest.json
+		root * /opt/zspeak/ota
+		file_server
+	}
+
+	# 4. Canal OTA parametrizável via variável de ambiente ZSPEAK_OTA_TOKEN (NUNCA hardcodar token)
+	handle /ota/{$ZSPEAK_OTA_TOKEN} {
+		redir /ota/{$ZSPEAK_OTA_TOKEN}/ 302
+	}
+
+	@ota_files {
+		path /ota/{$ZSPEAK_OTA_TOKEN}/ /ota/{$ZSPEAK_OTA_TOKEN}/index.html /ota/{$ZSPEAK_OTA_TOKEN}/manifest.plist /ota/{$ZSPEAK_OTA_TOKEN}/ZSpeakIOS.ipa /ota/{$ZSPEAK_OTA_TOKEN}/icon-57.png /ota/{$ZSPEAK_OTA_TOKEN}/icon-512.png /ota/{$ZSPEAK_OTA_TOKEN}/zspeak-android.apk
+	}
+
+	handle @ota_files {
+		header Cache-Control "no-store"
+		uri strip_prefix /ota/{$ZSPEAK_OTA_TOKEN}
+		root * /opt/zspeak/ota
+		file_server
+	}
+
+	# Bloqueia qualquer outra rota
+	handle {
+		header Content-Type "application/json; charset=utf-8"
+		respond `{"ok":false,"error":"Forbidden"}` 403
+	}
+
+	log {
+		output discard
+	}
+}

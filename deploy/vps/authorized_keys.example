@@ -1,0 +1,5 @@
+# Adicione esta linha em /home/zspeak-tunnel/.ssh/authorized_keys na VPS.
+# Garante conta 100% sem shell: o usuário não consegue abrir terminal, PTY, agent nem encaminhar outras portas.
+# Permite somente que o Mac abra o túnel reverso na porta local 48731 dentro da VPS.
+
+restrict,port-forwarding,permitlisten="127.0.0.1:48731",command="/bin/false" ssh-ed25519 AAAA_COLE_AQUI_SUA_CHAVE_PUBLICA_ED25519 zspeak-mac-tunnel

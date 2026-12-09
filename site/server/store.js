@@ -41,7 +41,7 @@ export class JsonStore {
     return this;
   }
 
-  async createUser({ email, name, passwordHash, entitlement = 'zspeak-desktop' }) {
+  async createUser({ email, name, passwordHash, entitlements = ['zspeak-desktop', 'zspeak-mobile'] }) {
     return this.#mutate((data) => {
       const normalizedEmail = normalizeEmail(email);
       if (data.users.some((user) => user.email === normalizedEmail)) return null;
@@ -52,7 +52,7 @@ export class JsonStore {
         email: normalizedEmail,
         name,
         passwordHash,
-        entitlements: entitlement ? [entitlement] : [],
+        entitlements: Array.isArray(entitlements) ? [...entitlements] : [],
         createdAt: now,
       };
       data.users.push(user);

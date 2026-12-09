@@ -1,6 +1,12 @@
 # Site do zspeak
 
-Site local em React com API Node para apresentação do produto e acesso autenticado aos downloads. O áudio, as transcrições, o histórico, o vocabulário e os modelos continuam no aplicativo desktop; a API guarda apenas a conta e a sessão.
+Site em React com API Node para apresentação do produto e acesso autenticado aos downloads. A autenticação é unificada com o backend `cloud/` (PostgreSQL compartilhado, mesma política de senha e cookie `HttpOnly`).
+
+## Modos de autenticação
+
+1. **Unificado via `CLOUD_API_URL` (recomendado na VPS/produção):** defina `CLOUD_API_URL=http://127.0.0.1:48741` (serviço `zspeak-api` de `cloud/`). O site delega `/api/auth/*` ao backend `cloud/` usando `X-Auth-Mode: cookie` (sem expor `token` Bearer no JSON) e valida `/api/downloads` e `/api/entitlements` contra a mesma sessão PostgreSQL.
+2. **Direto via `DATABASE_URL`:** conecta diretamente ao mesmo PostgreSQL de `cloud/` sem usar JSON paralelo.
+3. **Fallback local (apenas dev/testes):** quando nem `CLOUD_API_URL` nem `DATABASE_URL` estão definidos, usa `site/data/zspeak.json` com a mesma política de senha (8+ caracteres, letras e números) e cadastro fechado por padrão (`ZSPEAK_ALLOW_PUBLIC_REGISTRATION=true` ou `ZSPEAK_REGISTER_INVITE_CODE`).
 
 ## Rodar localmente
 
@@ -9,12 +15,11 @@ Requer Node.js 22 ou superior.
 ```bash
 cd site
 npm install
-npm run dev -- --host 127.0.0.1 --port 4173 --strictPort
+CLOUD_API_URL=http://127.0.0.1:48741 npm run dev -- --host 127.0.0.1 --port 4173 --strictPort
 ```
 
 - Site: `http://127.0.0.1:4173`
-- API: `http://127.0.0.1:4174`
-- Dados locais: `site/data/zspeak.json` (ignorado pelo Git)
+- API do site: `http://127.0.0.1:4174`
 
 ## Validar
 
@@ -23,23 +28,12 @@ npm test
 npm run build
 ```
 
-O workflow `CI Site` repete instalação pelo lockfile, auditoria de dependências,
-testes de API/interface e build em cada PR e alteração na `main`.
+## Segurança
 
-As variáveis aceitas estão em `.env.example`. URLs de download só aparecem no catálogo quando uma URL HTTPS explícita é configurada. Até a aprovação do deploy na VPS, nenhum artefato é publicado.
-
-## Segurança do MVP
-
-- senha com `scrypt`;
-- token de sessão persistido apenas como hash;
-- cookie `HttpOnly`, `SameSite=Strict` e `Secure` em produção;
+- senha com `scrypt` e política unificada (8 a 128 caracteres, letras e números);
+- cadastro fechado por padrão (`403 REGISTRATION_CLOSED` ou `403 INVALID_INVITE_CODE` com `timingSafeEqual`);
+- token de sessão persistido apenas como hash SHA-256 e nunca devolvido no JSON em sessões web por cookie;
+- cookie `HttpOnly`, `SameSite=Strict` e `Secure` + prefixo `__Host-` em produção;
 - verificação same-origin para CORS/CSRF;
 - rate limit por IP e por combinação IP/conta;
-- downloads e catálogo protegidos por sessão e entitlement.
-
-O armazenamento JSON suporta uma única instância da API. Falhas de gravação não
-confirmam alterações apenas em memória e falhas ao emitir sessão respondem com
-erro HTTP. A publicação na VPS ainda exige servir `dist/` e encaminhar `/api/`
-para o processo Node no mesmo domínio; este commit não realiza esse deploy.
-
-O workflow antigo do GitHub Pages foi removido porque ele não executa a API Node e não atende ao login obrigatório. A publicação futura deve usar a stack completa na VPS.
+- downloads e catálogo protegidos por sessão e entitlement `zspeak-desktop`.

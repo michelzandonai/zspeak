@@ -42,11 +42,20 @@ const localItems = ['Áudio', 'Texto', 'Histórico', 'Vocabulário', 'Modelos de
 async function api(path, options = {}) {
   const response = await fetch(`${API_URL}${path}`, {
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Auth-Mode': 'cookie',
+      ...(options.headers || {}),
+    },
   });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.message || payload.error || 'Não foi possível concluir agora.');
+  if (!response.ok) {
+    const error = new Error(payload.message || payload.error || 'Não foi possível concluir agora.');
+    error.code = payload.code;
+    error.status = response.status;
+    throw error;
+  }
   return payload;
 }
 
@@ -62,12 +71,35 @@ function Brand() {
 function AuthDialog({ initialMode, onClose, onAuthenticated }) {
   const [mode, setMode] = useState(initialMode);
   const [status, setStatus] = useState({ loading: false, error: '' });
+  const [registrationMode, setRegistrationMode] = useState('open');
+  const [showInviteField, setShowInviteField] = useState(false);
   const titleId = useId();
+
+  useEffect(() => {
+    let active = true;
+    api('/auth/config')
+      .then((config) => {
+        if (!active || !config?.registrationMode) return;
+        setRegistrationMode(config.registrationMode);
+        if (config.registrationMode === 'invite_only') {
+          setShowInviteField(true);
+        }
+      })
+      .catch(() => {
+        // Mantém modo padrão caso /auth/config não esteja disponível em mocks legados.
+      });
+    return () => { active = false; };
+  }, []);
 
   async function handleSubmit(event) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const body = Object.fromEntries(form.entries());
+    if (typeof body.inviteCode === 'string') {
+      const trimmed = body.inviteCode.trim();
+      if (trimmed) body.inviteCode = trimmed;
+      else delete body.inviteCode;
+    }
     setStatus({ loading: true, error: '' });
     try {
       const data = await api(mode === 'register' ? '/auth/register' : '/auth/login', {
@@ -76,9 +108,17 @@ function AuthDialog({ initialMode, onClose, onAuthenticated }) {
       });
       onAuthenticated(data.user);
     } catch (error) {
+      if (error.code === 'INVALID_INVITE_CODE') {
+        setShowInviteField(true);
+      } else if (error.code === 'REGISTRATION_CLOSED') {
+        setRegistrationMode('closed');
+      }
       setStatus({ loading: false, error: error.message });
     }
   }
+
+  const isRegistrationClosed = mode === 'register' && registrationMode === 'closed';
+  const needsInviteCode = mode === 'register' && (registrationMode === 'invite_only' || showInviteField);
 
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
@@ -90,36 +130,61 @@ function AuthDialog({ initialMode, onClose, onAuthenticated }) {
         <p className="kicker">Sua entrada no zspeak</p>
         <h2 id={titleId}>{mode === 'register' ? 'Crie sua conta.' : 'Que bom ter você de volta.'}</h2>
         <p className="auth-intro">A conta libera o acesso. Áudio, transcrições, histórico e vocabulário continuam apenas no seu computador.</p>
-        <form onSubmit={handleSubmit}>
-          {mode === 'register' && (
+        {isRegistrationClosed ? (
+          <div className="auth-closed-box" role="status">
+            <p className="form-notice">Novos cadastros estão temporariamente fechados. Se você já tem uma conta, entre abaixo.</p>
+            {status.error && <p className="form-error" role="alert">{status.error}</p>}
+            <button
+              className="button primary full"
+              type="button"
+              onClick={() => { setMode('login'); setStatus({ loading: false, error: '' }); }}
+            >
+              Entrar na minha conta <ArrowRight size={18} weight="bold" />
+            </button>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit}>
+            {mode === 'register' && (
+              <label>
+                Seu nome
+                <input name="name" autoComplete="name" minLength="2" maxLength="80" required placeholder="Como podemos chamar você?" />
+              </label>
+            )}
             <label>
-              Seu nome
-              <input name="name" autoComplete="name" minLength="2" maxLength="80" required placeholder="Como podemos chamar você?" />
+              E-mail
+              <input name="email" type="email" autoComplete="email" required placeholder="voce@exemplo.com" />
             </label>
-          )}
-          <label>
-            E-mail
-            <input name="email" type="email" autoComplete="email" required placeholder="voce@exemplo.com" />
-          </label>
-          <label>
-            Senha
-            <input
-              name="password"
-              type="password"
-              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-              minLength={mode === 'register' ? 12 : 1}
-              maxLength="128"
-              pattern={mode === 'register' ? '(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9]).{12,128}' : undefined}
-              required
-              placeholder={mode === 'register' ? '12+ caracteres, com maiúscula e número' : 'Sua senha'}
-            />
-          </label>
-          {status.error && <p className="form-error" role="alert">{status.error}</p>}
-          <button className="button primary full" type="submit" disabled={status.loading}>
-            {status.loading ? 'Só um instante…' : mode === 'register' ? 'Criar conta' : 'Entrar'}
-            {!status.loading && <ArrowRight size={18} weight="bold" />}
-          </button>
-        </form>
+            <label>
+              Senha
+              <input
+                name="password"
+                type="password"
+                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                minLength={mode === 'register' ? 8 : 1}
+                maxLength="128"
+                pattern={mode === 'register' ? '(?=.*[a-zA-Z])(?=.*[0-9]).{8,128}' : undefined}
+                required
+                placeholder={mode === 'register' ? '8+ caracteres, com letras e números' : 'Sua senha'}
+              />
+            </label>
+            {needsInviteCode && (
+              <label>
+                Código de convite
+                <input
+                  name="inviteCode"
+                  autoComplete="off"
+                  required={registrationMode === 'invite_only'}
+                  placeholder="Informe o código de convite"
+                />
+              </label>
+            )}
+            {status.error && <p className="form-error" role="alert">{status.error}</p>}
+            <button className="button primary full" type="submit" disabled={status.loading}>
+              {status.loading ? 'Só um instante…' : mode === 'register' ? 'Criar conta' : 'Entrar'}
+              {!status.loading && <ArrowRight size={18} weight="bold" />}
+            </button>
+          </form>
+        )}
         <p className="auth-switch">
           {mode === 'register' ? 'Já tem uma conta?' : 'Ainda não tem conta?'}{' '}
           <button type="button" onClick={() => { setMode(mode === 'register' ? 'login' : 'register'); setStatus({ loading: false, error: '' }); }}>

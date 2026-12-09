@@ -18,7 +18,10 @@ async function listen(server) {
 
 test('proxy local preserva o cadastro same-origin observado pelo navegador', async (context) => {
   const tempDirectory = await mkdtemp(path.join(tmpdir(), 'zspeak-site-proxy-'));
-  const apiServer = await createApp({ dataFile: path.join(tempDirectory, 'data.json') });
+  const apiServer = await createApp({
+    dataFile: path.join(tempDirectory, 'data.json'),
+    allowPublicRegistration: true,
+  });
   const apiOrigin = await listen(apiServer);
   const viteServer = await createViteServer({
     ...viteConfig,
@@ -58,6 +61,6 @@ test('proxy local preserva o cadastro same-origin observado pelo navegador', asy
     }),
   });
 
-  assert.equal(response.status, 200);
+  assert.equal(response.status, 201);
   assert.match(response.headers.get('set-cookie') ?? '', /HttpOnly/);
 });

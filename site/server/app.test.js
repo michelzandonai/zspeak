@@ -1,16 +1,95 @@
 import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, test } from 'node:test';
+import { createCloudApp } from '../../cloud/src/app.js';
 import { createApp } from './app.js';
 import { FixedWindowRateLimiter } from './rate-limiter.js';
-import { JsonStore } from './store.js';
+import { JsonStore, hashSessionToken, normalizeEmail } from './store.js';
 
 let baseUrl;
 let origin;
 let server;
 let temporaryDirectory;
+
+function createInMemoryCloudRepo() {
+  const users = [];
+  const sessions = new Map();
+
+  return {
+    async ping() {},
+    async createUser({ email, name, passwordHash, entitlements = ['zspeak-desktop', 'zspeak-mobile'] }) {
+      const normalized = normalizeEmail(email);
+      if (users.some((u) => u.email === normalized)) return null;
+      const user = {
+        id: randomUUID(),
+        email: normalized,
+        name: name.trim(),
+        password_hash: passwordHash,
+        entitlements,
+        created_at: new Date(),
+      };
+      users.push(user);
+      return {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        entitlements: user.entitlements,
+        createdAt: user.created_at.toISOString(),
+      };
+    },
+    async findUserByEmail(email) {
+      const normalized = normalizeEmail(email);
+      return users.find((u) => u.email === normalized) ?? null;
+    },
+    async findUserById(id) {
+      return users.find((u) => u.id === id) ?? null;
+    },
+    async createSession({ userId, ttlMs, deviceName = null, devicePlatform = 'web', appVersion = null }) {
+      const token = randomBytes(32).toString('base64url');
+      const tokenHash = hashSessionToken(token);
+      const now = new Date();
+      const session = {
+        id: randomUUID(),
+        userId,
+        deviceName,
+        devicePlatform,
+        appVersion,
+        lastSeenAt: now.toISOString(),
+        expiresAt: new Date(Date.now() + ttlMs).toISOString(),
+        createdAt: now.toISOString(),
+        revoked: false,
+      };
+      sessions.set(tokenHash, session);
+      return { token, session };
+    },
+    async authenticateToken(token) {
+      const session = sessions.get(hashSessionToken(token));
+      if (!session || session.revoked || Date.parse(session.expiresAt) <= Date.now()) return null;
+      const user = users.find((u) => u.id === session.userId);
+      if (!user) return null;
+      return {
+        user: {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          entitlements: user.entitlements,
+          createdAt: user.created_at.toISOString(),
+        },
+        session,
+      };
+    },
+    async revokeSessionByToken(token) {
+      const session = sessions.get(hashSessionToken(token));
+      if (!session || session.revoked) return false;
+      session.revoked = true;
+      return true;
+    },
+  };
+}
 
 beforeEach(async () => {
   temporaryDirectory = await mkdtemp(path.join(tmpdir(), 'zspeak-api-'));
@@ -20,6 +99,7 @@ beforeEach(async () => {
   server = await createApp({
     dataFile: path.join(temporaryDirectory, 'data.json'),
     downloadDirectory,
+    allowPublicRegistration: true,
     rateLimit: { limit: 3, windowMs: 60_000 },
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -34,10 +114,10 @@ afterEach(async () => {
 });
 
 function jsonRequest(pathname, body, options = {}) {
-  return fetch(`${baseUrl}${pathname}`, {
+  return fetch(`${options.baseUrl ?? baseUrl}${pathname}`, {
     method: options.method ?? 'POST',
     headers: {
-      Origin: options.origin ?? origin,
+      Origin: options.origin ?? options.baseUrl ?? origin,
       'Content-Type': 'application/json',
       ...(options.cookie ? { Cookie: options.cookie } : {}),
     },
@@ -53,21 +133,22 @@ async function register(overrides = {}, options = {}) {
   return jsonRequest('/api/auth/register', {
     name: 'Michel Zandonai',
     email: 'michel@example.com',
-    password: 'SenhaLocal1234',
+    password: 'SenhaLocal123',
     ...overrides,
   }, options);
 }
 
-test('health é público e cadastro cria sessão HttpOnly', async () => {
+test('health é público e cadastro cria sessão HttpOnly sem expor token no JSON', async () => {
   const health = await fetch(`${baseUrl}/api/health`);
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { status: 'ok' });
 
   const response = await register();
-  assert.equal(response.status, 200);
+  assert.equal(response.status, 201);
   const payload = await response.json();
   assert.equal(payload.user.email, 'michel@example.com');
   assert.equal('passwordHash' in payload.user, false);
+  assert.equal('token' in payload, false);
   assert.match(response.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
 
   const me = await fetch(`${baseUrl}/api/auth/me`, { headers: { Cookie: cookieFrom(response) } });
@@ -75,7 +156,7 @@ test('health é público e cadastro cria sessão HttpOnly', async () => {
   assert.equal((await me.json()).user.name, 'Michel Zandonai');
 
   const persisted = await readFile(path.join(temporaryDirectory, 'data.json'), 'utf8');
-  assert.doesNotMatch(persisted, /SenhaLocal1234/);
+  assert.doesNotMatch(persisted, /SenhaLocal123/);
   assert.doesNotMatch(persisted, new RegExp(cookieFrom(response).split('=')[1]));
   assert.match(persisted, /scrypt\$32768\$8\$1\$/);
 });
@@ -84,6 +165,7 @@ test('cookie de produção usa prefixo __Host e flag Secure', async () => {
   const productionServer = await createApp({
     dataFile: path.join(temporaryDirectory, 'production-data.json'),
     production: true,
+    allowPublicRegistration: true,
   });
   await new Promise((resolve) => productionServer.listen(0, '127.0.0.1', resolve));
   const address = productionServer.address();
@@ -96,10 +178,10 @@ test('cookie de produção usa prefixo __Host e flag Secure', async () => {
       body: JSON.stringify({
         name: 'Pessoa Produção',
         email: 'production@example.com',
-        password: 'SenhaLocal1234',
+        password: 'SenhaLocal123',
       }),
     });
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 201);
     assert.match(response.headers.get('set-cookie'), /^__Host-zspeak_session=/);
     assert.match(response.headers.get('set-cookie'), /; Secure$/);
   } finally {
@@ -107,13 +189,219 @@ test('cookie de produção usa prefixo __Host e flag Secure', async () => {
   }
 });
 
-test('validação e e-mail duplicado são rejeitados', async () => {
-  const invalid = await register({ password: 'fraca' });
-  assert.equal(invalid.status, 422);
+test('política de senha unificada (>=8 chars com letra e número) e e-mail duplicado', async () => {
+  const tooShort = await register({ password: 'abc123' });
+  assert.equal(tooShort.status, 422);
 
-  assert.equal((await register()).status, 200);
-  const duplicate = await register({ email: 'MICHEL@example.com' });
+  // Senha de 8 caracteres com letra + número (mesma política do cloud/) é aceita
+  const valid8 = await register({ password: 'senha123' });
+  assert.equal(valid8.status, 201);
+
+  const duplicate = await register({ email: 'MICHEL@example.com', password: 'senha123' });
   assert.equal(duplicate.status, 409);
+});
+
+test('senha sem números ou sem letras é rejeitada pela política unificada', async () => {
+  const noDigits = await register({ email: 'nodigits@example.com', password: 'apenasletrassemnumero' });
+  assert.equal(noDigits.status, 422);
+
+  const noLetters = await register({ email: 'noletters@example.com', password: '1234567890' });
+  assert.equal(noLetters.status, 422);
+});
+
+test('cadastro fechado por padrão e modo convite no site local', async () => {
+  const closedServer = await createApp({
+    dataFile: path.join(temporaryDirectory, 'closed-data.json'),
+    allowPublicRegistration: false,
+    registerInviteCode: null,
+  });
+  await new Promise((resolve) => closedServer.listen(0, '127.0.0.1', resolve));
+  const closedUrl = `http://127.0.0.1:${closedServer.address().port}`;
+  try {
+    const cfg = await (await fetch(`${closedUrl}/api/auth/config`)).json();
+    assert.equal(cfg.registrationMode, 'closed');
+
+    const res = await register({}, { baseUrl: closedUrl, origin: closedUrl });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).code, 'REGISTRATION_CLOSED');
+  } finally {
+    await new Promise((resolve) => closedServer.close(resolve));
+  }
+
+  const inviteServer = await createApp({
+    dataFile: path.join(temporaryDirectory, 'invite-data.json'),
+    allowPublicRegistration: false,
+    registerInviteCode: 'CONVITE-SITE-123',
+  });
+  await new Promise((resolve) => inviteServer.listen(0, '127.0.0.1', resolve));
+  const inviteUrl = `http://127.0.0.1:${inviteServer.address().port}`;
+  try {
+    const cfg = await (await fetch(`${inviteUrl}/api/auth/config`)).json();
+    assert.equal(cfg.registrationMode, 'invite_only');
+
+    const missing = await register({}, { baseUrl: inviteUrl, origin: inviteUrl });
+    assert.equal(missing.status, 403);
+    assert.equal((await missing.json()).code, 'INVALID_INVITE_CODE');
+
+    const ok = await register({ inviteCode: 'CONVITE-SITE-123' }, { baseUrl: inviteUrl, origin: inviteUrl });
+    assert.equal(ok.status, 201);
+  } finally {
+    await new Promise((resolve) => inviteServer.close(resolve));
+  }
+});
+
+test('autenticação unificada via CLOUD_API_URL delega para cloud/ sem criar JSON paralelo', async () => {
+  const cloudRepo = createInMemoryCloudRepo();
+  const cloudServer = await createCloudApp({
+    repo: cloudRepo,
+    production: false,
+    allowPublicRegistration: false,
+    registerInviteCode: 'CLOUD-INVITE-2026',
+    rateLimiter: new FixedWindowRateLimiter({ limit: 50, windowMs: 60_000 }),
+  });
+  await new Promise((resolve) => cloudServer.listen(0, '127.0.0.1', resolve));
+  const cloudUrl = `http://127.0.0.1:${cloudServer.address().port}`;
+
+  const unusedJsonPath = path.join(temporaryDirectory, 'must-not-exist.json');
+  const downloadDirectory = path.join(temporaryDirectory, 'downloads');
+  const unifiedSite = await createApp({
+    cloudApiUrl: cloudUrl,
+    dataFile: unusedJsonPath,
+    downloadDirectory,
+    production: false,
+  });
+  await new Promise((resolve) => unifiedSite.listen(0, '127.0.0.1', resolve));
+  const siteUrl = `http://127.0.0.1:${unifiedSite.address().port}`;
+
+  try {
+    const health = await fetch(`${siteUrl}/api/health`);
+    assert.equal(health.status, 200);
+    const healthPayload = await health.json();
+    assert.equal(healthPayload.authBackend, 'cloud-http');
+
+    const config = await (await fetch(`${siteUrl}/api/auth/config`)).json();
+    assert.equal(config.registrationMode, 'invite_only');
+    assert.equal(config.passwordPolicy.minLength, 8);
+
+    // Sem convite -> 403 vindo do backend cloud/
+    const blocked = await register(
+      { email: 'unificado@example.com', password: 'senha123' },
+      { baseUrl: siteUrl, origin: siteUrl },
+    );
+    assert.equal(blocked.status, 403);
+    assert.equal((await blocked.json()).code, 'INVALID_INVITE_CODE');
+
+    // Com convite válido -> 201 + cookie HttpOnly, sem token no JSON e sem criar JSON paralelo
+    const reg = await register(
+      { email: 'unificado@example.com', password: 'senha123', inviteCode: 'CLOUD-INVITE-2026' },
+      { baseUrl: siteUrl, origin: siteUrl },
+    );
+    assert.equal(reg.status, 201);
+    const regPayload = await reg.json();
+    assert.equal(regPayload.user.email, 'unificado@example.com');
+    assert.equal('token' in regPayload, false);
+    assert.equal(existsSync(unusedJsonPath), false, 'Modo cloud não deve criar banco JSON paralelo');
+
+    const cookie = cookieFrom(reg);
+    const me = await fetch(`${siteUrl}/api/auth/me`, { headers: { Cookie: cookie } });
+    assert.equal(me.status, 200);
+    assert.equal((await me.json()).user.email, 'unificado@example.com');
+
+    const downloads = await fetch(`${siteUrl}/api/downloads`, { headers: { Cookie: cookie } });
+    assert.equal(downloads.status, 200);
+    const dmg = await fetch(`${siteUrl}/api/downloads/zspeak.dmg`, { headers: { Cookie: cookie } });
+    assert.equal(dmg.status, 200);
+    assert.equal(await dmg.text(), 'artefato de teste');
+
+    // Logout revoga sessão no backend cloud/
+    const logout = await jsonRequest('/api/auth/logout', {}, { baseUrl: siteUrl, origin: siteUrl, cookie });
+    assert.equal(logout.status, 200);
+    assert.equal((await fetch(`${siteUrl}/api/auth/me`, { headers: { Cookie: cookie } })).status, 401);
+
+    // Login novamente contra o mesmo usuário no backend cloud/
+    const login = await jsonRequest(
+      '/api/auth/login',
+      { email: 'unificado@example.com', password: 'senha123' },
+      { baseUrl: siteUrl, origin: siteUrl },
+    );
+    assert.equal(login.status, 200);
+    const loginPayload = await login.json();
+    assert.equal('token' in loginPayload, false);
+    assert.equal(loginPayload.user.email, 'unificado@example.com');
+  } finally {
+    await new Promise((resolve) => unifiedSite.close(resolve));
+    await new Promise((resolve) => cloudServer.close(resolve));
+  }
+});
+
+test('proxy para cloud/ retorna 503 quando backend está indisponível ou dá timeout', async () => {
+  const { createServer } = await import('node:http');
+
+  // 1. Porta fechada (erro de conexão imediato)
+  const closedDummy = createServer();
+  await new Promise((resolve) => closedDummy.listen(0, '127.0.0.1', resolve));
+  const deadPort = closedDummy.address().port;
+  await new Promise((resolve) => closedDummy.close(resolve));
+
+  const siteOffline = await createApp({
+    cloudApiUrl: `http://127.0.0.1:${deadPort}`,
+    downloadDirectory: path.join(temporaryDirectory, 'downloads'),
+    cloudTimeoutMs: 250,
+  });
+  await new Promise((resolve) => siteOffline.listen(0, '127.0.0.1', resolve));
+  const offlineUrl = `http://127.0.0.1:${siteOffline.address().port}`;
+
+  // 2. Servidor que nunca responde (timeout do proxy)
+  const hangingCloud = createServer(() => {
+    // Propositalmente não envia resposta.
+  });
+  await new Promise((resolve) => hangingCloud.listen(0, '127.0.0.1', resolve));
+  const hangingPort = hangingCloud.address().port;
+
+  const siteTimeout = await createApp({
+    cloudApiUrl: `http://127.0.0.1:${hangingPort}`,
+    downloadDirectory: path.join(temporaryDirectory, 'downloads'),
+    cloudTimeoutMs: 120,
+  });
+  await new Promise((resolve) => siteTimeout.listen(0, '127.0.0.1', resolve));
+  const timeoutUrl = `http://127.0.0.1:${siteTimeout.address().port}`;
+
+  try {
+    const endpoints = [
+      () => fetch(`${offlineUrl}/api/health`),
+      () => fetch(`${offlineUrl}/api/auth/config`),
+      () => fetch(`${offlineUrl}/api/auth/me`, { headers: { Cookie: 'zspeak_session=tok123' } }),
+      () => fetch(`${offlineUrl}/api/entitlements`, { headers: { Cookie: 'zspeak_session=tok123' } }),
+      () => fetch(`${offlineUrl}/api/downloads`, { headers: { Cookie: 'zspeak_session=tok123' } }),
+      () => jsonRequest('/api/auth/login', { email: 'a@b.com', password: 'Password123' }, { baseUrl: offlineUrl, origin: offlineUrl }),
+      () => jsonRequest('/api/auth/register', { name: 'A', email: 'a@b.com', password: 'Password123' }, { baseUrl: offlineUrl, origin: offlineUrl }),
+    ];
+    for (const invoke of endpoints) {
+      const res = await invoke();
+      assert.equal(res.status, 503);
+      const body = await res.json();
+      assert.equal(body.code, 'CLOUD_UNAVAILABLE');
+    }
+
+    const timedOutLogin = await jsonRequest(
+      '/api/auth/login',
+      { email: 'a@b.com', password: 'Password123' },
+      { baseUrl: timeoutUrl, origin: timeoutUrl },
+    );
+    assert.equal(timedOutLogin.status, 503);
+    assert.equal((await timedOutLogin.json()).code, 'CLOUD_UNAVAILABLE');
+
+    const timedOutMe = await fetch(`${timeoutUrl}/api/auth/me`, {
+      headers: { Cookie: 'zspeak_session=tok123' },
+    });
+    assert.equal(timedOutMe.status, 503);
+    assert.equal((await timedOutMe.json()).code, 'CLOUD_UNAVAILABLE');
+  } finally {
+    await new Promise((resolve) => siteOffline.close(resolve));
+    await new Promise((resolve) => siteTimeout.close(resolve));
+    hangingCloud.closeAllConnections?.();
+    await new Promise((resolve) => hangingCloud.close(resolve));
+  }
 });
 
 test('login rejeita credenciais inválidas e aceita senha correta', async () => {
@@ -130,7 +418,7 @@ test('login rejeita credenciais inválidas e aceita senha correta', async () => 
 
   const valid = await jsonRequest('/api/auth/login', {
     email: 'michel@example.com',
-    password: 'SenhaLocal1234',
+    password: 'SenhaLocal123',
   });
   assert.equal(valid.status, 200);
   assert.match(valid.headers.get('set-cookie'), /^zspeak_session=/);
@@ -144,7 +432,7 @@ test('entitlements e downloads exigem sessão válida', async () => {
   const registration = await register();
   const cookie = cookieFrom(registration);
   const entitlements = await fetch(`${baseUrl}/api/entitlements`, { headers: { Cookie: cookie } });
-  assert.deepEqual(await entitlements.json(), { entitlements: ['zspeak-desktop'] });
+  assert.deepEqual(await entitlements.json(), { entitlements: ['zspeak-desktop', 'zspeak-mobile'] });
 
   const platforms = await fetch(`${baseUrl}/api/downloads`, { headers: { Cookie: cookie } });
   assert.deepEqual(await platforms.json(), {
@@ -176,7 +464,7 @@ test('origem cruzada e POST sem Origin falham por CORS/CSRF', async () => {
   const missingOrigin = await fetch(`${baseUrl}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: 'michel@example.com', password: 'SenhaLocal1234' }),
+    body: JSON.stringify({ email: 'michel@example.com', password: 'SenhaLocal123' }),
   });
   assert.equal(missingOrigin.status, 403);
 });
@@ -238,6 +526,7 @@ test('catálogo expõe URL somente quando configurada explicitamente', async () 
   const dataFile = path.join(temporaryDirectory, 'configured-data.json');
   const configuredServer = await createApp({
     dataFile,
+    allowPublicRegistration: true,
     downloads: {
       macos: 'https://downloads.example.com/zspeak.dmg',
       windows: 'http://inseguro.example.com/zspeak.exe',
@@ -254,7 +543,7 @@ test('catálogo expõe URL somente quando configurada explicitamente', async () 
       body: JSON.stringify({
         name: 'Pessoa Teste',
         email: 'configured@example.com',
-        password: 'SenhaLocal1234',
+        password: 'SenhaLocal123',
       }),
     });
     const cookie = cookieFrom(registration);
@@ -275,7 +564,7 @@ test('persistência local mantém usuários e sessões após reinício', async (
   const downloadDirectory = path.join(temporaryDirectory, 'downloads');
 
   await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-  server = await createApp({ dataFile, downloadDirectory });
+  server = await createApp({ dataFile, downloadDirectory, allowPublicRegistration: true });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   baseUrl = `http://127.0.0.1:${address.port}`;
@@ -293,7 +582,7 @@ test('falha ao salvar sessão retorna HTTP 500 no cadastro e no login', async (c
     throw new Error('Falha de gravação simulada');
   });
   const loggedErrors = context.mock.method(console, 'error', () => {});
-  server = await createApp({ store });
+  server = await createApp({ store, allowPublicRegistration: true });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   origin = baseUrl;
@@ -305,7 +594,7 @@ test('falha ao salvar sessão retorna HTTP 500 no cadastro e no login', async (c
 
   const login = await jsonRequest('/api/auth/login', {
     email: 'michel@example.com',
-    password: 'SenhaLocal1234',
+    password: 'SenhaLocal123',
   });
   assert.equal(login.status, 500);
   assert.equal(login.headers.get('set-cookie'), null);

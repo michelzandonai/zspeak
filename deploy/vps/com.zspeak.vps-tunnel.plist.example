@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- LaunchAgent opcional do macOS para manter o túnel SSH reverso apenas de saída até a VPS. -->
+<!-- Salve uma cópia em ~/Library/LaunchAgents/com.zspeak.vps-tunnel.plist após preencher usuario, IP/host e chave. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.zspeak.vps-tunnel</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/ssh</string>
+		<string>-N</string>
+		<string>-T</string>
+		<string>-o</string>
+		<string>ExitOnForwardFailure=yes</string>
+		<string>-o</string>
+		<string>ServerAliveInterval=30</string>
+		<string>-o</string>
+		<string>ServerAliveCountMax=3</string>
+		<string>-i</string>
+		<string>/Users/SEU_USUARIO/.ssh/id_zspeak_vps</string>
+		<string>-R</string>
+		<string>127.0.0.1:48731:127.0.0.1:48731</string>
+		<string>zspeak-tunnel@SEU_IP_OU_HOST_VPS</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+</dict>
+</plist>
