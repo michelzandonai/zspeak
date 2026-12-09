@@ -1,9 +1,29 @@
 #!/bin/zsh
 set -euo pipefail
 
+GENERATE_DMG=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dmg)
+      GENERATE_DMG=1
+      shift
+      ;;
+    -h|--help)
+      echo "Uso: $0 [--dmg]"
+      echo "  --dmg  Gera instalador DMG em build/dist/ (mantendo apenas o último DMG)"
+      exit 0
+      ;;
+    *)
+      echo "Argumento inválido: $1 (use --dmg ou --help)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="zspeak"
 DERIVED_DATA_PATH="$ROOT_DIR/build"
+DIST_DIR="$DERIVED_DATA_PATH/dist"
 BUILD_DIR="$DERIVED_DATA_PATH/Build/Products/Release"
 APP_DIR="$ROOT_DIR/build/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -327,23 +347,35 @@ codesign \
 echo "==> Verificando assinatura"
 codesign --verify --deep --strict "$APP_DIR"
 
-echo "==> Gerando DMG"
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CONTENTS_DIR/Info.plist" 2>/dev/null || echo '0.0.0')"
-DMG_PATH="$ROOT_DIR/${APP_NAME}-${VERSION}.dmg"
-STAGING_DIR="$(mktemp -d)"
-cp -R "$APP_DIR" "$STAGING_DIR/"
-ln -s /Applications "$STAGING_DIR/Applications"
-rm -f "$DMG_PATH"
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$STAGING_DIR" \
-  -ov \
-  -format UDZO \
-  "$DMG_PATH"
-rm -rf "$STAGING_DIR"
-
 echo
 echo "App pronto em:"
 echo "  $APP_DIR"
-echo "DMG pronto em:"
-echo "  $DMG_PATH"
+
+if [[ "$GENERATE_DMG" == "1" ]]; then
+  echo "==> Gerando DMG em $DIST_DIR"
+  mkdir -p "$DIST_DIR"
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CONTENTS_DIR/Info.plist" 2>/dev/null || echo '0.0.0')"
+  DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}.dmg"
+  STAGING_DIR="$(mktemp -d)"
+  cp -R "$APP_DIR" "$STAGING_DIR/"
+  ln -s /Applications "$STAGING_DIR/Applications"
+  rm -f "$DMG_PATH"
+  hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$STAGING_DIR" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"
+  rm -rf "$STAGING_DIR"
+
+  # Mantém apenas o último DMG em build/dist/, removendo versões anteriores.
+  old_dmgs=( "$DIST_DIR"/${APP_NAME}-*.dmg(N) )
+  for old_dmg in "${old_dmgs[@]}"; do
+    if [[ "$old_dmg" != "$DMG_PATH" ]]; then
+      rm -f "$old_dmg"
+    fi
+  done
+
+  echo "DMG pronto em:"
+  echo "  $DMG_PATH"
+fi

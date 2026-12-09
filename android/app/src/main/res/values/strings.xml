@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">zspeak</string>
+    <string name="ime_label">zspeak (Voz via Mac)</string>
+    <string name="ime_subtype_label">Português (Brasil) - Voz</string>
+</resources>

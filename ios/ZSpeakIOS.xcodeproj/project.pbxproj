@@ -1,0 +1,618 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+/* Begin PBXBuildFile section */
+		FB08DEECF9AB5284B694614B /* PairingConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC7B58F655A1574BA0326A1E /* PairingConfig.swift */; };
+		FBE3BE0339AA5A4DBA908020 /* PCM16AudioEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AF56F1DD0505A3B88BFB5E5 /* PCM16AudioEncoder.swift */; };
+		E0423C457CC5512AA9789253 /* ZSpeakAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 252D05FA64315E67BEDD5CE6 /* ZSpeakAPIClient.swift */; };
+		2594785016B153F3B28208C9 /* ZSpeakIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A434022520A058B194BE4589 /* ZSpeakIOSApp.swift */; };
+		D559EC1455EC57E297DABD1A /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FD0EFB885B25D9D89FA90EE /* ContentView.swift */; };
+		A1A2122D392A575EAE5BE61B /* CompanionSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58E02DBD151450928CE09304 /* CompanionSessionManager.swift */; };
+		29A22426A05950E1B67F33B7 /* BackgroundAudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 147DF4EA6A3B59A890485AC2 /* BackgroundAudioRecorder.swift */; };
+		86AE147CEFEC576DBC0F94DC /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05C278765CD250728E4270E2 /* QRScannerView.swift */; };
+		6980031BB5BE50D8837BD407 /* PairingConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC7B58F655A1574BA0326A1E /* PairingConfig.swift */; };
+		226E866DE5135400B22C3B2B /* PCM16AudioEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AF56F1DD0505A3B88BFB5E5 /* PCM16AudioEncoder.swift */; };
+		BF89BF0F74145ABE9D853913 /* ZSpeakAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 252D05FA64315E67BEDD5CE6 /* ZSpeakAPIClient.swift */; };
+		17242C0C1EF75C358BCB4D45 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06ED4355533C5A2DA85B9014 /* KeyboardViewController.swift */; };
+		0AA8B65AAE62558BABB1C787 /* KeyboardRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0843B3A295CC54488B0BC87F /* KeyboardRootView.swift */; };
+		22BE854753D259248EE9E4D6 /* KeyboardSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61FC18BE83C85D8689B85A2D /* KeyboardSessionController.swift */; };
+		D32A9F085B8E52F887D856CA /* PairingConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC7B58F655A1574BA0326A1E /* PairingConfig.swift */; };
+		AD4A0BBB14275BB88A80C1BE /* PCM16AudioEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AF56F1DD0505A3B88BFB5E5 /* PCM16AudioEncoder.swift */; };
+		FE39225542B0547681B80667 /* ZSpeakAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 252D05FA64315E67BEDD5CE6 /* ZSpeakAPIClient.swift */; };
+		37A6664DB4B153E990CB458F /* KeyboardSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61FC18BE83C85D8689B85A2D /* KeyboardSessionController.swift */; };
+		84C3E0DDF9845132BBE56F78 /* ZSpeakIOSTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69443F8AEB3D56FD9992B9EB /* ZSpeakIOSTests.swift */; };
+		A6DF8246E9ED58C2BEE267E4 /* ZSpeakKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 26A8F8811E1B5DC68E43C173 /* ZSpeakKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B10000010000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000001 /* Assets.xcassets */; };
+		B10000010000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000001 /* Assets.xcassets */; };
+		B10000010000000000000003 /* BackgroundAudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 147DF4EA6A3B59A890485AC2 /* BackgroundAudioRecorder.swift */; };
+		B10000010000000000000004 /* SharedAudioBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000002 /* SharedAudioBridge.swift */; };
+		B10000010000000000000005 /* SharedAudioBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000002 /* SharedAudioBridge.swift */; };
+		B10000010000000000000006 /* SharedAudioBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000002 /* SharedAudioBridge.swift */; };
+		B10000010000000000000007 /* QWERTYKeyboardEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000003 /* QWERTYKeyboardEngine.swift */; };
+		B10000010000000000000008 /* QWERTYKeyboardEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000003 /* QWERTYKeyboardEngine.swift */; };
+		B10000010000000000000009 /* NativeQWERTYKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000004 /* NativeQWERTYKeyboardView.swift */; };
+		B1000001000000000000000A /* CompanionSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58E02DBD151450928CE09304 /* CompanionSessionManager.swift */; };
+		C10000010000000000000001 /* ZSpeakFluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = C20000010000000000000001 /* ZSpeakFluidAudio */; };
+		D10000010000000000000001 /* LocalSpeechPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000001 /* LocalSpeechPipeline.swift */; };
+		D10000010000000000000002 /* LocalSpeechPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000001 /* LocalSpeechPipeline.swift */; };
+		D10000010000000000000003 /* IOSPTBRTextNormalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000002 /* IOSPTBRTextNormalizer.swift */; };
+		D10000010000000000000004 /* IOSPTBRTextNormalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000002 /* IOSPTBRTextNormalizer.swift */; };
+		D10000010000000000000005 /* IOSVocabularyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000003 /* IOSVocabularyStore.swift */; };
+		D10000010000000000000006 /* IOSVocabularyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000003 /* IOSVocabularyStore.swift */; };
+		D10000010000000000000007 /* LocalLiveTranscriptionSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000004 /* LocalLiveTranscriptionSession.swift */; };
+		D10000010000000000000008 /* LocalLiveTranscriptionSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000004 /* LocalLiveTranscriptionSession.swift */; };
+		D10000010000000000000009 /* LocalASREngineProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000005 /* LocalASREngineProtocol.swift */; };
+		D1000001000000000000000A /* LocalASREngineProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000005 /* LocalASREngineProtocol.swift */; };
+		D1000001000000000000000B /* FluidAudioEngineAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000006 /* FluidAudioEngineAdapter.swift */; };
+		D1000001000000000000000C /* VocabularyManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000007 /* VocabularyManagerView.swift */; };
+		D1000001000000000000000D /* CloudAuthStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000008 /* CloudAuthStore.swift */; };
+		D1000001000000000000000E /* CloudAuthStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000008 /* CloudAuthStore.swift */; };
+		D1000001000000000000000F /* CloudAuthStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000008 /* CloudAuthStore.swift */; };
+		D10000010000000000000010 /* CloudSyncClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000009 /* CloudSyncClient.swift */; };
+		D10000010000000000000011 /* CloudSyncClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000009 /* CloudSyncClient.swift */; };
+		D10000010000000000000012 /* AccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000001000000000000000A /* AccountView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		548191F5F5295123B7AFB26B /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 035501F254BF5FE2A34F5463 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 05B5077FA207562AABC39995;
+			remoteInfo = ZSpeakKeyboard;
+		};
+		08C7A6F6E118525C820606CD /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 035501F254BF5FE2A34F5463 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E478DF0DD53054318E040BF6;
+			remoteInfo = ZSpeakIOS;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		0649362EDD1A50E0BB774FF6 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A6DF8246E9ED58C2BEE267E4 /* ZSpeakKeyboard.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		BC7B58F655A1574BA0326A1E /* PairingConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PairingConfig.swift; path = Shared/PairingConfig.swift; sourceTree = "<group>"; };
+		6AF56F1DD0505A3B88BFB5E5 /* PCM16AudioEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PCM16AudioEncoder.swift; path = Shared/PCM16AudioEncoder.swift; sourceTree = "<group>"; };
+		252D05FA64315E67BEDD5CE6 /* ZSpeakAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ZSpeakAPIClient.swift; path = Shared/ZSpeakAPIClient.swift; sourceTree = "<group>"; };
+		A10000010000000000000002 /* SharedAudioBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SharedAudioBridge.swift; path = Shared/SharedAudioBridge.swift; sourceTree = "<group>"; };
+		A434022520A058B194BE4589 /* ZSpeakIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ZSpeakIOSApp.swift; path = ZSpeakIOS/ZSpeakIOSApp.swift; sourceTree = "<group>"; };
+		8FD0EFB885B25D9D89FA90EE /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ContentView.swift; path = ZSpeakIOS/ContentView.swift; sourceTree = "<group>"; };
+		58E02DBD151450928CE09304 /* CompanionSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CompanionSessionManager.swift; path = ZSpeakIOS/CompanionSessionManager.swift; sourceTree = "<group>"; };
+		147DF4EA6A3B59A890485AC2 /* BackgroundAudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BackgroundAudioRecorder.swift; path = ZSpeakIOS/BackgroundAudioRecorder.swift; sourceTree = "<group>"; };
+		05C278765CD250728E4270E2 /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = QRScannerView.swift; path = ZSpeakIOS/QRScannerView.swift; sourceTree = "<group>"; };
+		7612044363655658ABAF116E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = ZSpeakIOS/Info.plist; sourceTree = "<group>"; };
+		E10000010000000000000001 /* ZSpeakIOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = ZSpeakIOS.entitlements; path = ZSpeakIOS/ZSpeakIOS.entitlements; sourceTree = "<group>"; };
+		06ED4355533C5A2DA85B9014 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KeyboardViewController.swift; path = ZSpeakKeyboard/KeyboardViewController.swift; sourceTree = "<group>"; };
+		0843B3A295CC54488B0BC87F /* KeyboardRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KeyboardRootView.swift; path = ZSpeakKeyboard/KeyboardRootView.swift; sourceTree = "<group>"; };
+		61FC18BE83C85D8689B85A2D /* KeyboardSessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KeyboardSessionController.swift; path = ZSpeakKeyboard/KeyboardSessionController.swift; sourceTree = "<group>"; };
+		A10000010000000000000003 /* QWERTYKeyboardEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = QWERTYKeyboardEngine.swift; path = ZSpeakKeyboard/QWERTYKeyboardEngine.swift; sourceTree = "<group>"; };
+		A10000010000000000000004 /* NativeQWERTYKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NativeQWERTYKeyboardView.swift; path = ZSpeakKeyboard/NativeQWERTYKeyboardView.swift; sourceTree = "<group>"; };
+		B22A2DEA16E952B3851BF4DB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = ZSpeakKeyboard/Info.plist; sourceTree = "<group>"; };
+		E10000010000000000000002 /* ZSpeakKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = ZSpeakKeyboard.entitlements; path = ZSpeakKeyboard/ZSpeakKeyboard.entitlements; sourceTree = "<group>"; };
+		69443F8AEB3D56FD9992B9EB /* ZSpeakIOSTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ZSpeakIOSTests.swift; path = ZSpeakIOSTests/ZSpeakIOSTests.swift; sourceTree = "<group>"; };
+		A10000010000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = Shared/Assets.xcassets; sourceTree = "<group>"; };
+		22327A89CC5B555A87AEFA2D /* ZSpeakIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ZSpeakIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		26A8F8811E1B5DC68E43C173 /* ZSpeakKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = ZSpeakKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		00BCC6F6BBFE5AED9AD29EAD /* ZSpeakIOSTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ZSpeakIOSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		D20000010000000000000001 /* LocalSpeechPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LocalSpeechPipeline.swift; path = ZSpeakIOS/LocalSpeechPipeline.swift; sourceTree = "<group>"; };
+		D20000010000000000000002 /* IOSPTBRTextNormalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = IOSPTBRTextNormalizer.swift; path = ZSpeakIOS/IOSPTBRTextNormalizer.swift; sourceTree = "<group>"; };
+		D20000010000000000000003 /* IOSVocabularyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = IOSVocabularyStore.swift; path = ZSpeakIOS/IOSVocabularyStore.swift; sourceTree = "<group>"; };
+		D20000010000000000000004 /* LocalLiveTranscriptionSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LocalLiveTranscriptionSession.swift; path = ZSpeakIOS/LocalLiveTranscriptionSession.swift; sourceTree = "<group>"; };
+		D20000010000000000000005 /* LocalASREngineProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LocalASREngineProtocol.swift; path = ZSpeakIOS/LocalASREngineProtocol.swift; sourceTree = "<group>"; };
+		D20000010000000000000006 /* FluidAudioEngineAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FluidAudioEngineAdapter.swift; path = ZSpeakIOS/FluidAudioEngineAdapter.swift; sourceTree = "<group>"; };
+		D20000010000000000000007 /* VocabularyManagerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VocabularyManagerView.swift; path = ZSpeakIOS/VocabularyManagerView.swift; sourceTree = "<group>"; };
+		D20000010000000000000008 /* CloudAuthStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CloudAuthStore.swift; path = Shared/CloudAuthStore.swift; sourceTree = "<group>"; };
+		D20000010000000000000009 /* CloudSyncClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CloudSyncClient.swift; path = Shared/CloudSyncClient.swift; sourceTree = "<group>"; };
+		D2000001000000000000000A /* AccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AccountView.swift; path = ZSpeakIOS/AccountView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section (ZSpeakIOS) */
+		5AE9A13A2DE65DD2BA914838 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C10000010000000000000001 /* ZSpeakFluidAudio in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* Begin PBXFrameworksBuildPhase section (ZSpeakKeyboard) */
+		30BABC6028D35529AEF687B1 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* Begin PBXFrameworksBuildPhase section (ZSpeakIOSTests) */
+		A03C194D05FA55718B8D0E21 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		75D18046DD645A8A80071B05 = {
+			isa = PBXGroup;
+			children = (
+				53E5421961A7543993E0C55B /* Shared */,
+				67CFD58A6BF15783A810BDA7 /* ZSpeakIOS */,
+				8813B04282E6567487F12BD7 /* ZSpeakKeyboard */,
+				341195E027F35BB09C55BFDF /* ZSpeakIOSTests */,
+				ECE5C1CB77555575BB10AE4F /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		53E5421961A7543993E0C55B /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				BC7B58F655A1574BA0326A1E /* PairingConfig.swift */,
+				6AF56F1DD0505A3B88BFB5E5 /* PCM16AudioEncoder.swift */,
+				252D05FA64315E67BEDD5CE6 /* ZSpeakAPIClient.swift */,
+				A10000010000000000000002 /* SharedAudioBridge.swift */,
+				D20000010000000000000008 /* CloudAuthStore.swift */,
+				D20000010000000000000009 /* CloudSyncClient.swift */,
+				A10000010000000000000001 /* Assets.xcassets */,
+			);
+			name = Shared;
+			sourceTree = "<group>";
+		};
+		67CFD58A6BF15783A810BDA7 /* ZSpeakIOS */ = {
+			isa = PBXGroup;
+			children = (
+				A434022520A058B194BE4589 /* ZSpeakIOSApp.swift */,
+				8FD0EFB885B25D9D89FA90EE /* ContentView.swift */,
+				58E02DBD151450928CE09304 /* CompanionSessionManager.swift */,
+				147DF4EA6A3B59A890485AC2 /* BackgroundAudioRecorder.swift */,
+				05C278765CD250728E4270E2 /* QRScannerView.swift */,
+				D20000010000000000000001 /* LocalSpeechPipeline.swift */,
+				D20000010000000000000002 /* IOSPTBRTextNormalizer.swift */,
+				D20000010000000000000003 /* IOSVocabularyStore.swift */,
+				D20000010000000000000004 /* LocalLiveTranscriptionSession.swift */,
+				D20000010000000000000005 /* LocalASREngineProtocol.swift */,
+				D20000010000000000000006 /* FluidAudioEngineAdapter.swift */,
+				D20000010000000000000007 /* VocabularyManagerView.swift */,
+				D2000001000000000000000A /* AccountView.swift */,
+				7612044363655658ABAF116E /* AppInfo.plist */,
+				E10000010000000000000001 /* ZSpeakIOS.entitlements */,
+			);
+			name = ZSpeakIOS;
+			sourceTree = "<group>";
+		};
+		8813B04282E6567487F12BD7 /* ZSpeakKeyboard */ = {
+			isa = PBXGroup;
+			children = (
+				06ED4355533C5A2DA85B9014 /* KeyboardViewController.swift */,
+				0843B3A295CC54488B0BC87F /* KeyboardRootView.swift */,
+				61FC18BE83C85D8689B85A2D /* KeyboardSessionController.swift */,
+				A10000010000000000000003 /* QWERTYKeyboardEngine.swift */,
+				A10000010000000000000004 /* NativeQWERTYKeyboardView.swift */,
+				B22A2DEA16E952B3851BF4DB /* KeyboardInfo.plist */,
+				E10000010000000000000002 /* ZSpeakKeyboard.entitlements */,
+			);
+			name = ZSpeakKeyboard;
+			sourceTree = "<group>";
+		};
+		341195E027F35BB09C55BFDF /* ZSpeakIOSTests */ = {
+			isa = PBXGroup;
+			children = (
+				69443F8AEB3D56FD9992B9EB /* ZSpeakIOSTests.swift */,
+			);
+			name = ZSpeakIOSTests;
+			sourceTree = "<group>";
+		};
+		ECE5C1CB77555575BB10AE4F /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				22327A89CC5B555A87AEFA2D /* ZSpeakIOS.app */,
+				26A8F8811E1B5DC68E43C173 /* ZSpeakKeyboard.appex */,
+				00BCC6F6BBFE5AED9AD29EAD /* ZSpeakIOSTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		E478DF0DD53054318E040BF6 /* ZSpeakIOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 614B50C22F005B1F81B9BE13;
+			buildPhases = (
+				357E2C89E1D65EE8B112F5AF /* Sources */,
+				5AE9A13A2DE65DD2BA914838 /* Frameworks */,
+				R10000010000000000000001 /* Resources */,
+				0649362EDD1A50E0BB774FF6 /* Embed Foundation Extensions */,
+			);
+			buildRules = ();
+			dependencies = (
+				39447E03DF395214B83EB9C2 /* PBXTargetDependency */,
+			);
+			name = ZSpeakIOS;
+			packageProductDependencies = (
+				C20000010000000000000001 /* ZSpeakFluidAudio */,
+			);
+			productName = ZSpeakIOS;
+			productReference = 22327A89CC5B555A87AEFA2D /* ZSpeakIOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+		05B5077FA207562AABC39995 /* ZSpeakKeyboard */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CA51A29BB13C5BC587613ED1;
+			buildPhases = (
+				B406369B89F8555283F9E688 /* Sources */,
+				30BABC6028D35529AEF687B1 /* Frameworks */,
+				R10000010000000000000002 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = ZSpeakKeyboard;
+			productName = ZSpeakKeyboard;
+			productReference = 26A8F8811E1B5DC68E43C173 /* ZSpeakKeyboard.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		44EA6F71271450B09DD1214D /* ZSpeakIOSTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F798B04464F55A8E95E73EDE;
+			buildPhases = (
+				9FB884EE486E567286081B0C /* Sources */,
+				A03C194D05FA55718B8D0E21 /* Frameworks */,
+			);
+			buildRules = ();
+			dependencies = (
+				D6695AC2EDB55BAFA2BDE94D /* PBXTargetDependency */,
+			);
+			name = ZSpeakIOSTests;
+			productName = ZSpeakIOSTests;
+			productReference = 00BCC6F6BBFE5AED9AD29EAD /* ZSpeakIOSTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		035501F254BF5FE2A34F5463 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = D301E70734905F9985A603F2;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "pt-BR";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"pt-BR",
+				en,
+				Base,
+			);
+			mainGroup = 75D18046DD645A8A80071B05;
+			packageReferences = (
+				C30000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ZSpeakFluidAudio" */,
+			);
+			productRefGroup = ECE5C1CB77555575BB10AE4F /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				E478DF0DD53054318E040BF6 /* ZSpeakIOS */,
+				05B5077FA207562AABC39995 /* ZSpeakKeyboard */,
+				44EA6F71271450B09DD1214D /* ZSpeakIOSTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		R10000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000010000000000000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		R10000010000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000010000000000000002 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		357E2C89E1D65EE8B112F5AF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FB08DEECF9AB5284B694614B /* PairingConfig.swift in Sources */,
+				FBE3BE0339AA5A4DBA908020 /* PCM16AudioEncoder.swift in Sources */,
+				E0423C457CC5512AA9789253 /* ZSpeakAPIClient.swift in Sources */,
+				B10000010000000000000004 /* SharedAudioBridge.swift in Sources */,
+				2594785016B153F3B28208C9 /* ZSpeakIOSApp.swift in Sources */,
+				D559EC1455EC57E297DABD1A /* ContentView.swift in Sources */,
+				A1A2122D392A575EAE5BE61B /* CompanionSessionManager.swift in Sources */,
+				29A22426A05950E1B67F33B7 /* BackgroundAudioRecorder.swift in Sources */,
+				86AE147CEFEC576DBC0F94DC /* QRScannerView.swift in Sources */,
+				D10000010000000000000001 /* LocalSpeechPipeline.swift in Sources */,
+				D10000010000000000000003 /* IOSPTBRTextNormalizer.swift in Sources */,
+				D10000010000000000000005 /* IOSVocabularyStore.swift in Sources */,
+				D10000010000000000000007 /* LocalLiveTranscriptionSession.swift in Sources */,
+				D10000010000000000000009 /* LocalASREngineProtocol.swift in Sources */,
+				D1000001000000000000000B /* FluidAudioEngineAdapter.swift in Sources */,
+				D1000001000000000000000C /* VocabularyManagerView.swift in Sources */,
+				D1000001000000000000000D /* CloudAuthStore.swift in Sources */,
+				D10000010000000000000010 /* CloudSyncClient.swift in Sources */,
+				D10000010000000000000012 /* AccountView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B406369B89F8555283F9E688 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6980031BB5BE50D8837BD407 /* PairingConfig.swift in Sources */,
+				226E866DE5135400B22C3B2B /* PCM16AudioEncoder.swift in Sources */,
+				BF89BF0F74145ABE9D853913 /* ZSpeakAPIClient.swift in Sources */,
+				B10000010000000000000005 /* SharedAudioBridge.swift in Sources */,
+				D1000001000000000000000E /* CloudAuthStore.swift in Sources */,
+				B10000010000000000000007 /* QWERTYKeyboardEngine.swift in Sources */,
+				B10000010000000000000009 /* NativeQWERTYKeyboardView.swift in Sources */,
+				17242C0C1EF75C358BCB4D45 /* KeyboardViewController.swift in Sources */,
+				0AA8B65AAE62558BABB1C787 /* KeyboardRootView.swift in Sources */,
+				22BE854753D259248EE9E4D6 /* KeyboardSessionController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9FB884EE486E567286081B0C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D32A9F085B8E52F887D856CA /* PairingConfig.swift in Sources */,
+				AD4A0BBB14275BB88A80C1BE /* PCM16AudioEncoder.swift in Sources */,
+				FE39225542B0547681B80667 /* ZSpeakAPIClient.swift in Sources */,
+				B10000010000000000000006 /* SharedAudioBridge.swift in Sources */,
+				B10000010000000000000008 /* QWERTYKeyboardEngine.swift in Sources */,
+				37A6664DB4B153E990CB458F /* KeyboardSessionController.swift in Sources */,
+				B10000010000000000000003 /* BackgroundAudioRecorder.swift in Sources */,
+				B1000001000000000000000A /* CompanionSessionManager.swift in Sources */,
+				D10000010000000000000002 /* LocalSpeechPipeline.swift in Sources */,
+				D10000010000000000000004 /* IOSPTBRTextNormalizer.swift in Sources */,
+				D10000010000000000000006 /* IOSVocabularyStore.swift in Sources */,
+				D10000010000000000000008 /* LocalLiveTranscriptionSession.swift in Sources */,
+				D1000001000000000000000A /* LocalASREngineProtocol.swift in Sources */,
+				D1000001000000000000000F /* CloudAuthStore.swift in Sources */,
+				D10000010000000000000011 /* CloudSyncClient.swift in Sources */,
+				84C3E0DDF9845132BBE56F78 /* ZSpeakIOSTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		39447E03DF395214B83EB9C2 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 05B5077FA207562AABC39995 /* ZSpeakKeyboard */;
+			targetProxy = 548191F5F5295123B7AFB26B /* PBXContainerItemProxy */;
+		};
+		D6695AC2EDB55BAFA2BDE94D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E478DF0DD53054318E040BF6 /* ZSpeakIOS */;
+			targetProxy = 08C7A6F6E118525C820606CD /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		D1A16547C0185521825E9F79 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		116DB7A0A3EC5217B745BBBD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A0F259DB2DB557B09CF6359E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = ZSpeakIOS/ZSpeakIOS.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 203;
+				DEVELOPMENT_TEAM = P4HF2A27DS;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ZSpeakIOS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0.103;
+				PRODUCT_BUNDLE_IDENTIFIER = com.michelzandonai.zspeak.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		40A4C88E37FF51D08EB4E17C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = ZSpeakIOS/ZSpeakIOS.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 203;
+				DEVELOPMENT_TEAM = P4HF2A27DS;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ZSpeakIOS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0.103;
+				PRODUCT_BUNDLE_IDENTIFIER = com.michelzandonai.zspeak.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		BBE8EB0BFD6D5C1EA3090ABA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ZSpeakKeyboard/ZSpeakKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 203;
+				DEVELOPMENT_TEAM = P4HF2A27DS;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ZSpeakKeyboard/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 1.0.103;
+				PRODUCT_BUNDLE_IDENTIFIER = com.michelzandonai.zspeak.ios.keyboard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		1E529DD1B96959B6A67B5B56 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ZSpeakKeyboard/ZSpeakKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 203;
+				DEVELOPMENT_TEAM = P4HF2A27DS;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ZSpeakKeyboard/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 1.0.103;
+				PRODUCT_BUNDLE_IDENTIFIER = com.michelzandonai.zspeak.ios.keyboard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		00440938D41E5270B21E6109 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 203;
+				DEVELOPMENT_TEAM = P4HF2A27DS;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				MARKETING_VERSION = 1.0.103;
+				PRODUCT_BUNDLE_IDENTIFIER = com.michelzandonai.zspeak.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		FD52A363362957189934AB1C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 203;
+				DEVELOPMENT_TEAM = P4HF2A27DS;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				MARKETING_VERSION = 1.0.103;
+				PRODUCT_BUNDLE_IDENTIFIER = com.michelzandonai.zspeak.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		D301E70734905F9985A603F2 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D1A16547C0185521825E9F79 /* Debug */,
+				116DB7A0A3EC5217B745BBBD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		614B50C22F005B1F81B9BE13 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A0F259DB2DB557B09CF6359E /* Debug */,
+				40A4C88E37FF51D08EB4E17C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CA51A29BB13C5BC587613ED1 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BBE8EB0BFD6D5C1EA3090ABA /* Debug */,
+				1E529DD1B96959B6A67B5B56 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F798B04464F55A8E95E73EDE = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00440938D41E5270B21E6109 /* Debug */,
+				FD52A363362957189934AB1C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		C30000010000000000000001 /* XCLocalSwiftPackageReference "Packages/ZSpeakFluidAudio" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/ZSpeakFluidAudio;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C20000010000000000000001 /* ZSpeakFluidAudio */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ZSpeakFluidAudio;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 035501F254BF5FE2A34F5463 /* Project object */;
+}

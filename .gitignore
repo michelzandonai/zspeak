@@ -61,3 +61,18 @@ windows/packages/
 *.user
 *.suo
 .vs/
+
+# Android
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+
+# Cloud backend
+cloud/node_modules/
+
+# Keystores & segredos locais OTA
+*.jks
+*.keystore
+ota.env

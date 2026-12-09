@@ -6,7 +6,8 @@ APP_NAME="zspeak"
 SOURCE_APP="$ROOT_DIR/build/$APP_NAME.app"
 TARGET_APP="/Applications/$APP_NAME.app"
 
-"$ROOT_DIR/scripts/package_app.sh"
+# Por padrão NÃO gera DMG (mantém a raiz limpa); repassa --dmg apenas se explicitamente solicitado.
+"$ROOT_DIR/scripts/package_app.sh" "$@"
 
 echo "==> Instalando em $TARGET_APP"
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true

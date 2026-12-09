@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ZSpeak" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#68A8FF</item>
+        <item name="colorSecondary">#4FD19E</item>
+        <item name="android:windowBackground">#090D14</item>
+        <item name="android:statusBarColor">#090D14</item>
+        <item name="android:navigationBarColor">#090D14</item>
+    </style>
+</resources>
