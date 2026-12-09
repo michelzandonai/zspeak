@@ -13,7 +13,8 @@ struct PTBRTextNormalizerNumberTests {
 
     @Test("Composições de dezena e unidade")
     func composicoesDezenaUnidade() {
-        #expect(itn("preciso de vinte e três reais") == "preciso de 23 reais")
+        #expect(itn("preciso de vinte e três itens") == "preciso de 23 itens")
+        #expect(itn("preciso de vinte e três reais") == "preciso de R$ 23")
         #expect(itn("são quarenta e sete arquivos") == "são 47 arquivos")
         #expect(itn("noventa e nove por aí") == "99 por aí")
     }
@@ -57,7 +58,8 @@ struct PTBRTextNormalizerNumberTests {
     @Test("Centenas exatas isoladas convertem")
     func centenasExatasConvertem() {
         #expect(itn("duzentas pessoas") == "200 pessoas")
-        #expect(itn("quinhentos reais") == "500 reais")
+        #expect(itn("quinhentos arquivos") == "500 arquivos")
+        #expect(itn("quinhentos reais") == "R$ 500")
     }
 
     @Test("Unidades isoladas NÃO convertem (prosa natural)")
@@ -185,6 +187,84 @@ struct PTBRTextNormalizerNumberTests {
         #expect(itn("antes ```sh\ngit checkout vinte\n``` espere trinta segundos") ==
                 "antes ```sh\ngit checkout vinte\n``` espere 30 segundos")
     }
+
+    // MARK: - ITN ancorado por contexto (versões, portas/códigos, moeda)
+
+    @Test("Versões com 'ponto' convertem de forma conservadora")
+    func spokenVersions() {
+        #expect(itn("um ponto zero ponto sete") == "1.0.7")
+        #expect(itn("versão um ponto zero ponto noventa e seis") == "versão 1.0.96")
+        #expect(itn("versão dois ponto cinco") == "versão 2.5")
+        #expect(itn("swift seis ponto um") == "swift 6.1")
+        // Prosa natural com "ponto" permanece intacta
+        #expect(itn("esse é um ponto importante") == "esse é um ponto importante")
+    }
+
+    @Test("Portas e códigos dígito-a-dígito ancorados por contexto")
+    func digitByDigitPortsAndCodes() {
+        #expect(itn("porta oito zero oito zero") == "porta 8080")
+        #expect(itn("erro quatro zero quatro") == "erro 404")
+        #expect(itn("status dois zero zero") == "status 200")
+        #expect(itn("código cinco zero dois") == "código 502")
+        #expect(itn("porta três zero zero zero") == "porta 3000")
+        #expect(itn("porta oito zero") == "porta 80")
+    }
+
+    @Test("Valores com moeda (reais) convertem de forma conservadora sem afetar adjetivo 'real'")
+    func spokenCurrency() {
+        #expect(itn("cinco reais") == "R$ 5")
+        #expect(itn("um real") == "R$ 1")
+        #expect(itn("dois reais") == "R$ 2")
+        #expect(itn("cem reais") == "R$ 100")
+        #expect(itn("cinco reais e cinquenta centavos") == "R$ 5,50")
+        #expect(itn("um real e cinco centavos") == "R$ 1,05")
+        // Idempotência
+        #expect(itn("R$ 5") == "R$ 5")
+        #expect(itn("R$ 5,50") == "R$ 5,50")
+        // Adjetivo "real" não pode virar moeda
+        #expect(itn("uma real necessidade") == "uma real necessidade")
+        #expect(itn("um real problema") == "um real problema")
+    }
+}
+
+@Suite("PTBRTextNormalizer - limpeza determinística instantânea")
+struct PTBRTextNormalizerCleanupTests {
+
+    private func clean(_ text: String) -> String {
+        PTBRTextNormalizer.normalize(text, options: .init(convertNumbers: false, capitalizeSentences: false))
+    }
+
+    @Test("Remove gaguejos literais e pontos espúrios")
+    func removesLiteralStutters() {
+        #expect(clean("A A gente precisa testar") == "A gente precisa testar")
+        #expect(clean("depende de de fato funcionar") == "depende de fato funcionar")
+        #expect(clean("veio do do servidor") == "veio do servidor")
+        #expect(clean("serve para para validar") == "serve para validar")
+        #expect(clean("estava nos nos logs") == "estava nos logs")
+        #expect(clean("para o. O sistema subir") == "para o sistema subir")
+        #expect(clean("estava no. No. arquivo") == "estava no arquivo")
+    }
+
+    @Test("Corrige pontuação malformada preservando reticências")
+    func fixesMalformedPunctuation() {
+        #expect(clean("isso funciona.?") == "isso funciona?")
+        #expect(clean("será?.") == "será?")
+        #expect(clean("ótimo.. vamos lá") == "ótimo. vamos lá")
+        #expect(clean("espera... vou conferir") == "espera... vou conferir")
+    }
+
+    @Test("Corrige siglas curtas ancoradas por contexto PT-BR")
+    func fixesAnchoredShortAcronyms() {
+        #expect(clean("chamar a PI de pagamentos") == "chamar a API de pagamentos")
+        #expect(clean("erro na PI local") == "erro na API local")
+        #expect(clean("integrar VMCP no agente") == "integrar via MCP no agente")
+        #expect(clean("melhorar a parte de A do produto") == "melhorar a parte de IA do produto")
+        #expect(clean("central de A rodando local") == "central de IA rodando local")
+        // Não interfere em português legítimo ou literais técnicos
+        #expect(clean("parte de a gente testar") == "parte de a gente testar")
+        #expect(clean("o pi vale 3,14") == "o pi vale 3,14")
+        #expect(clean("rode `a PI` e `de de`") == "rode `a PI` e `de de`")
+    }
 }
 
 @Suite("PTBRTextNormalizer - capitalização de frases")
@@ -227,6 +307,21 @@ struct PTBRTextNormalizerCapitalizationTests {
         )
         #expect(result == text)
     }
+
+    @Test("Protege tokens mixed-case e termos lowercase conhecidos ou informados")
+    func protegeMixedCaseELowercase() {
+        #expect(cap("macOS é rápido. iPhone sincroniza. topP ajusta.") == "macOS é rápido. iPhone sincroniza. topP ajusta.")
+        #expect(cap("zspeak roda local. xcodebuild compila.") == "zspeak roda local. xcodebuild compila.")
+        let custom = PTBRTextNormalizer.normalize(
+            "minhaCLI executa. git pull atualiza.",
+            options: .init(
+                convertNumbers: false,
+                capitalizeSentences: true,
+                protectedTokens: ["minhaCLI", "git pull"]
+            )
+        )
+        #expect(custom == "minhaCLI executa. git pull atualiza.")
+    }
 }
 
 @Suite("TextNormalizationSettings")
@@ -234,9 +329,9 @@ struct TextNormalizationSettingsTests {
 
     @Test("Habilitado por default; chave desliga")
     func toggle() {
-        let suite = "zspeak-itn-tests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+        let isolated = TestUserDefaults(prefix: "zspeak-itn-tests")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
 
         #expect(TextNormalizationSettings.isEnabled(defaults) == true)
         defaults.set(false, forKey: TextNormalizationSettings.enabledKey)

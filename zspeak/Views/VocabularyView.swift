@@ -12,13 +12,57 @@ struct VocabularyView: View {
     let appState: AppState
     @Bindable var store: VocabularyStore
 
+    private enum ContextFilter: String, CaseIterable, Identifiable {
+        case all
+        case global
+        case dev
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .all: return "Todos contextos"
+            case .global: return "Global"
+            case .dev: return "Apps de dev"
+            }
+        }
+    }
+
+    private enum StatusFilter: String, CaseIterable, Identifiable {
+        case all
+        case enabled
+        case disabled
+        case warnings
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .all: return "Todos"
+            case .enabled: return "Ativos"
+            case .disabled: return "Inativos"
+            case .warnings: return "Alertas"
+            }
+        }
+    }
+
+    private struct AliasFocusTarget: Hashable {
+        let entryID: UUID
+        let index: Int
+    }
+
     @State private var entryToDelete: VocabularyEntry?
     @State private var applyError: String?
     @State private var searchText: String = ""
+    @State private var contextFilter: ContextFilter = .all
+    @State private var statusFilter: StatusFilter = .all
     @State private var expandedIDs: Set<UUID> = []
     /// Modal de criação de termo — substitui o fluxo antigo que criava uma
     /// entrada vazia no fim da lista, fora da tela.
     @State private var showingNewTermSheet = false
+    @State private var quickCorrectionDraft: String?
+    @State private var customDevBundleIDs: [String] = FocusedAppContext.customDevBundleIDs()
+    @State private var newDevBundleID: String = ""
+    @State private var isDevAppsExpanded = false
+    @FocusState private var focusedAlias: AliasFocusTarget?
 
     /// Token incrementado a cada mutação do snapshot de entries. Usado com `.task(id:)`
     /// para disparar um único debounce de 300ms por rajada de edições.
@@ -38,25 +82,29 @@ struct VocabularyView: View {
                 emptyStateSection
             } else {
                 addTermSection
+                collisionWarningsBanner
+                filtersSection
 
-                ForEach(filteredIndices, id: \.self) { index in
-                    entrySection(at: index)
+                ForEach(filteredEntryIDs, id: \.self) { entryID in
+                    entrySection(for: entryID)
                 }
 
-                if !filteredIndices.isEmpty && filteredIndices.count < store.entries.count {
+                if !filteredEntryIDs.isEmpty && filteredEntryIDs.count < store.entries.count {
                     Section {
-                        Text("Mostrando \(filteredIndices.count) de \(store.entries.count) termos")
+                        Text("Mostrando \(filteredEntryIDs.count) de \(store.entries.count) termos")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                if filteredIndices.isEmpty && !searchText.isEmpty {
+                if filteredEntryIDs.isEmpty && (!searchText.isEmpty || contextFilter != .all || statusFilter != .all) {
                     Section {
                         ContentUnavailableView.search(text: searchText)
                     }
                 }
             }
+
+            customDevAppsSection
 
             if let applyError {
                 Section {
@@ -69,8 +117,8 @@ struct VocabularyView: View {
         .formStyle(.grouped)
         .zsAppSurface()
         .navigationTitle("Vocabulário")
-        .navigationSubtitle("Termos, aliases e pesos do biasing local")
-        .searchable(text: $searchText, placement: .toolbar, prompt: "Buscar termo ou alias")
+        .navigationSubtitle("Termos, aliases, guarda PT-BR e apps de dev")
+        .searchable(text: $searchText, placement: .toolbar, prompt: "Buscar termo ou alias (ignora acentos)")
         .toolbar {
             ToolbarItem {
                 Button {
@@ -81,16 +129,34 @@ struct VocabularyView: View {
             }
         }
         .sheet(isPresented: $showingNewTermSheet) {
-            NewVocabularyTermSheet { term, aliases, weight, context in
+            NewVocabularyTermSheet(vocabularyStore: store) { term, aliases, weight, context in
                 addEntryFromSheet(term: term, aliases: aliases, weight: weight, context: context)
             }
         }
+        .sheet(isPresented: .init(
+            get: { quickCorrectionDraft != nil },
+            set: { if !$0 { quickCorrectionDraft = nil } }
+        )) {
+            QuickVocabularyCorrectionSheet(
+                sourceText: quickCorrectionDraft ?? "",
+                suggestedContext: appState.isFocusedAppDevContext ? .dev : .global,
+                vocabularyStore: store
+            ) { alias, term, context in
+                let aliases = alias.isEmpty ? [] : [alias]
+                addEntryFromSheet(term: term, aliases: aliases, weight: 10, context: context)
+            }
+        }
         .onAppear {
+            customDevBundleIDs = FocusedAppContext.customDevBundleIDs()
+            consumePendingDraftIfNeeded()
             // Faxina de entradas em branco criadas pelo fluxo antigo (cliques
             // repetidos em "Adicionar termo" sem feedback visual).
             if store.removeEmptyEntries() > 0 {
                 scheduleAutosave()
             }
+        }
+        .onChange(of: appState.pendingVocabularyCorrectionDraft) { _, _ in
+            consumePendingDraftIfNeeded()
         }
         .alert("Apagar termo?", isPresented: .init(
             get: { entryToDelete != nil },
@@ -154,37 +220,212 @@ struct VocabularyView: View {
     }
 
     @ViewBuilder
-    private func entrySection(at index: Int) -> some View {
-        let entry = store.entries[index]
-        let isExpanded = Binding<Bool>(
-            get: { expandedIDs.contains(entry.id) },
-            set: { newValue in
-                if newValue { expandedIDs.insert(entry.id) }
-                else { expandedIDs.remove(entry.id) }
-            }
-        )
-
-        Section {
-            DisclosureGroup(isExpanded: isExpanded) {
-                expandedBody(for: index)
-            } label: {
-                collapsedLabel(for: index)
+    private var collisionWarningsBanner: some View {
+        let warnings = store.globalCollisionWarnings()
+        if !warnings.isEmpty {
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(warnings.count) termo\(warnings.count == 1 ? "" : "s") global\(warnings.count == 1 ? "" : "is") com risco de colisão em PT-BR")
+                            .font(.callout.weight(.semibold))
+                        Text("Termos globais próximos de palavras comuns podem gerar falsos positivos. Considere movê-los para \"Apps de dev\".")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(statusFilter == .warnings ? "Mostrar todos" : "Ver alertas") {
+                        statusFilter = statusFilter == .warnings ? .all : .warnings
+                    }
+                    .controlSize(.small)
+                }
             }
         }
-        .listRowBackground(
-            isExpanded.wrappedValue
-                ? RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.clear))
-                : nil
+    }
+
+    @ViewBuilder
+    private var filtersSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                Picker("Contexto", selection: $contextFilter) {
+                    ForEach(ContextFilter.allCases) { filter in
+                        Text(filter.title).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Picker("Status", selection: $statusFilter) {
+                    ForEach(StatusFilter.allCases) { filter in
+                        Text(filter.title).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+        }
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+    }
+
+    @ViewBuilder
+    private var customDevAppsSection: some View {
+        Section {
+            DisclosureGroup(isExpanded: $isDevAppsExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("IDEs, terminais e apps de IA populares (Antigravity, Claude Desktop, ChatGPT, Cursor, Windsurf, VS Code, Xcode, Terminal) já são reconhecidos como \"Apps de dev\" automaticamente.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        if let currentApp = TextInserter.previousApp,
+                           let bundleID = currentApp.bundleIdentifier,
+                           !bundleID.isEmpty {
+                            let appTitle = currentApp.localizedName ?? bundleID
+                            Button {
+                                if FocusedAppContext.addDevBundleID(bundleID) {
+                                    customDevBundleIDs = FocusedAppContext.customDevBundleIDs()
+                                }
+                            } label: {
+                                Label("Adicionar app atual (\(appTitle))", systemImage: "plus.app")
+                            }
+                            .controlSize(.small)
+                            .disabled(FocusedAppContext.isDevApp(bundleID: bundleID, appName: currentApp.localizedName))
+                        }
+                        Spacer()
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("Bundle ID (ex.: com.empresa.ide)", text: $newDevBundleID)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { addCustomDevBundleID() }
+                        Button("Adicionar") {
+                            addCustomDevBundleID()
+                        }
+                        .controlSize(.small)
+                        .disabled(newDevBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if customDevBundleIDs.isEmpty {
+                        Text("Nenhum app customizado adicionado.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(customDevBundleIDs, id: \.self) { bundleID in
+                            HStack {
+                                Image(systemName: "terminal")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(bundleID)
+                                    .font(.callout.monospaced())
+                                Spacer()
+                                Button(role: .destructive) {
+                                    FocusedAppContext.removeDevBundleID(bundleID)
+                                    customDevBundleIDs = FocusedAppContext.customDevBundleIDs()
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Remover \(bundleID)")
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            } label: {
+                HStack(spacing: 8) {
+                    ZSRowLabel(
+                        "Apps de dev customizados",
+                        systemImage: "terminal.fill",
+                        color: .blue,
+                        subtitle: "Define em quais apps o vocabulário .dev fica ativo"
+                    )
+                    Spacer()
+                    if !customDevBundleIDs.isEmpty {
+                        ZSStatusChip(text: "\(customDevBundleIDs.count)", tone: .info)
+                    }
+                }
+            }
+        } header: {
+            Text("Contexto Apps de dev")
+        }
+    }
+
+    private func addCustomDevBundleID() {
+        let trimmed = newDevBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if FocusedAppContext.addDevBundleID(trimmed) {
+            customDevBundleIDs = FocusedAppContext.customDevBundleIDs()
+        }
+        newDevBundleID = ""
+    }
+
+    private func consumePendingDraftIfNeeded() {
+        guard let draft = appState.pendingVocabularyCorrectionDraft else { return }
+        appState.pendingVocabularyCorrectionDraft = nil
+        quickCorrectionDraft = draft
+    }
+
+    @ViewBuilder
+    private func entrySection(for entryID: UUID) -> some View {
+        if let entry = store.entries.first(where: { $0.id == entryID }) {
+            let isExpanded = Binding<Bool>(
+                get: { expandedIDs.contains(entryID) },
+                set: { newValue in
+                    if newValue { expandedIDs.insert(entryID) }
+                    else { expandedIDs.remove(entryID) }
+                }
+            )
+
+            Section {
+                DisclosureGroup(isExpanded: isExpanded) {
+                    expandedBody(for: entryID)
+                } label: {
+                    collapsedLabel(for: entry)
+                }
+            }
+            .listRowBackground(
+                isExpanded.wrappedValue
+                    ? RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.clear))
+                    : nil
+            )
+        }
+    }
+
+    private func bindingForEntry(_ entryID: UUID) -> Binding<VocabularyEntry>? {
+        guard store.entries.contains(where: { $0.id == entryID }) else { return nil }
+        return Binding(
+            get: {
+                store.entries.first(where: { $0.id == entryID })
+                    ?? VocabularyEntry(id: entryID, term: "")
+            },
+            set: { updated in
+                if let idx = store.entries.firstIndex(where: { $0.id == entryID }) {
+                    store.entries[idx] = updated
+                }
+            }
         )
     }
 
-    /// Row colapsada: termo, badge de contexto dev, resumo (aliases · peso) e
-    /// switch inline — habilita/desabilita sem precisar expandir.
+    /// Row colapsada: termo, badge de contexto dev, alerta de colisão PT-BR,
+    /// resumo (aliases · peso) e switch inline.
     @ViewBuilder
-    private func collapsedLabel(for index: Int) -> some View {
-        let entry = store.entries[index]
+    private func collapsedLabel(for entry: VocabularyEntry) -> some View {
+        let warning = entry.isEnabled
+            ? store.collisionWarning(for: entry.term, aliases: entry.aliases, context: entry.context)
+            : nil
+        let isEnabledBinding = Binding<Bool>(
+            get: { store.entries.first(where: { $0.id == entry.id })?.isEnabled ?? entry.isEnabled },
+            set: { newValue in
+                if let idx = store.entries.firstIndex(where: { $0.id == entry.id }) {
+                    store.entries[idx].isEnabled = newValue
+                }
+            }
+        )
 
         HStack(spacing: 8) {
             Text(entry.term.isEmpty ? "(sem nome)" : entry.term)
@@ -196,13 +437,17 @@ struct VocabularyView: View {
                 ZSStatusChip(text: "Dev", tone: .info, systemImage: "terminal")
             }
 
+            if warning != nil {
+                ZSStatusChip(text: "Colisão PT-BR", tone: .warning, systemImage: "exclamationmark.triangle.fill")
+            }
+
             Spacer()
 
             Text(collapsedSummary(for: entry))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Toggle("", isOn: $store.entries[index].isEnabled)
+            Toggle("", isOn: isEnabledBinding)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .labelsHidden()
@@ -220,102 +465,155 @@ struct VocabularyView: View {
     }
 
     @ViewBuilder
-    private func expandedBody(for index: Int) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Termo
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Termo")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Termo correto", text: $store.entries[index].term)
-                    .textFieldStyle(.roundedBorder)
-            }
+    private func expandedBody(for entryID: UUID) -> some View {
+        if let entryBinding = bindingForEntry(entryID) {
+            let entry = entryBinding.wrappedValue
+            let warning = store.collisionWarning(
+                for: entry.term,
+                aliases: entry.aliases,
+                context: entry.context
+            )
 
-            Divider()
-
-            // Aliases
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Aliases")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                ForEach(store.entries[index].aliases.indices, id: \.self) { aliasIndex in
-                    HStack {
-                        TextField("Alias", text: $store.entries[index].aliases[aliasIndex])
-                            .textFieldStyle(.roundedBorder)
-                        Button {
-                            guard aliasIndex < store.entries[index].aliases.count else { return }
-                            store.entries[index].aliases.remove(at: aliasIndex)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 12) {
+                if let warning {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(warning.reason)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button("Mover para Apps de dev") {
+                                if let idx = store.entries.firstIndex(where: { $0.id == entryID }) {
+                                    store.entries[idx].context = .dev
+                                }
+                            }
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.borderless)
                     }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.orange.opacity(0.12))
+                    )
                 }
 
-                Button {
-                    store.entries[index].aliases.append("")
-                } label: {
-                    Label("Adicionar alias", systemImage: "plus.circle")
-                        .font(.callout)
-                }
-                .buttonStyle(.borderless)
-            }
-
-            Divider()
-
-            // Peso via slider 1–20
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Peso")
+                // Termo
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Termo")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(String(format: "%.0f", store.entries[index].weight))
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .frame(minWidth: 24, alignment: .trailing)
+                    TextField("Termo correto", text: entryBinding.term)
+                        .textFieldStyle(.roundedBorder)
                 }
-                Slider(
-                    value: $store.entries[index].weight,
-                    in: 1...20,
-                    step: 1
-                )
-                Text("Valores maiores aumentam a probabilidade do modelo preferir este termo.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
 
-            Divider()
+                Divider()
 
-            // Contexto: onde o termo participa (global ou só apps de dev)
-            VStack(alignment: .leading, spacing: 4) {
-                Picker("Contexto", selection: $store.entries[index].context) {
-                    ForEach(VocabularyEntryContext.allCases, id: \.self) { context in
-                        Text(context.label).tag(context)
+                // Aliases (com ID estável por par entryID+offset e auto-foco no novo campo)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Aliases")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    let aliasPositions = Array(entry.aliases.indices)
+                    ForEach(aliasPositions, id: \.self) { aliasIndex in
+                        let aliasBinding = Binding<String>(
+                            get: {
+                                guard let current = store.entries.first(where: { $0.id == entryID }),
+                                      aliasIndex < current.aliases.count else { return "" }
+                                return current.aliases[aliasIndex]
+                            },
+                            set: { newValue in
+                                guard let idx = store.entries.firstIndex(where: { $0.id == entryID }),
+                                      aliasIndex < store.entries[idx].aliases.count else { return }
+                                store.entries[idx].aliases[aliasIndex] = newValue
+                            }
+                        )
+                        HStack {
+                            TextField("Alias", text: aliasBinding)
+                                .textFieldStyle(.roundedBorder)
+                                .focused($focusedAlias, equals: AliasFocusTarget(entryID: entryID, index: aliasIndex))
+                            Button {
+                                guard let idx = store.entries.firstIndex(where: { $0.id == entryID }),
+                                      aliasIndex < store.entries[idx].aliases.count else { return }
+                                store.entries[idx].aliases.remove(at: aliasIndex)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
-                }
-                .pickerStyle(.segmented)
-                Text("Em \"Apps de dev\", o termo só é aplicado ditando em terminal, IDE ou editor de código.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
 
-            Divider()
-
-            HStack {
-                Spacer()
-                Button(role: .destructive) {
-                    entryToDelete = store.entries[index]
-                } label: {
-                    Label("Apagar", systemImage: "trash")
+                    Button {
+                        guard let idx = store.entries.firstIndex(where: { $0.id == entryID }) else { return }
+                        store.entries[idx].aliases.append("")
+                        let newIndex = store.entries[idx].aliases.count - 1
+                        Task { @MainActor in
+                            focusedAlias = AliasFocusTarget(entryID: entryID, index: newIndex)
+                        }
+                    } label: {
+                        Label("Adicionar alias", systemImage: "plus.circle")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.borderless)
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.red)
+
+                Divider()
+
+                // Peso via slider 1–20
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Peso")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(String(format: "%.0f", entry.weight))
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .frame(minWidth: 24, alignment: .trailing)
+                    }
+                    Slider(
+                        value: entryBinding.weight,
+                        in: 1...20,
+                        step: 1
+                    )
+                    Text("Valores maiores aumentam a probabilidade do modelo preferir este termo.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                // Contexto: onde o termo participa (global ou só apps de dev)
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Contexto", selection: entryBinding.context) {
+                        ForEach(VocabularyEntryContext.allCases, id: \.self) { context in
+                            Text(context.label).tag(context)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Em \"Apps de dev\", o termo só é aplicado ditando em terminal, IDE ou app de IA.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                HStack {
+                    Spacer()
+                    Button(role: .destructive) {
+                        entryToDelete = entry
+                    } label: {
+                        Label("Apagar", systemImage: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.red)
+                }
             }
+            .padding(.vertical, 4)
         }
-        .padding(.vertical, 4)
     }
 
     // MARK: - Ações
@@ -328,16 +626,38 @@ struct VocabularyView: View {
         }
     }
 
-    /// Índices dos entries que batem com a busca atual. Sem filtro → todos.
-    private var filteredIndices: [Int] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else {
-            return Array(store.entries.indices)
-        }
-        return store.entries.indices.filter { idx in
-            let entry = store.entries[idx]
-            if entry.term.lowercased().contains(query) { return true }
-            return entry.aliases.contains { $0.lowercased().contains(query) }
+    private func normalizeSearch(_ text: String) -> String {
+        text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt-BR"))
+    }
+
+    /// IDs estáveis dos entries que batem com a busca diacritic-insensitive e filtros de contexto/status.
+    private var filteredEntryIDs: [UUID] {
+        let query = normalizeSearch(searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+        return store.entries.compactMap { entry in
+            switch contextFilter {
+            case .all: break
+            case .global: if entry.context != .global { return nil }
+            case .dev: if entry.context != .dev { return nil }
+            }
+
+            switch statusFilter {
+            case .all: break
+            case .enabled: if !entry.isEnabled { return nil }
+            case .disabled: if entry.isEnabled { return nil }
+            case .warnings:
+                guard entry.isEnabled,
+                      store.collisionWarning(for: entry.term, aliases: entry.aliases, context: entry.context) != nil else {
+                    return nil
+                }
+            }
+
+            if !query.isEmpty {
+                let matchesTerm = normalizeSearch(entry.term).contains(query)
+                let matchesAlias = entry.aliases.contains { normalizeSearch($0).contains(query) }
+                guard matchesTerm || matchesAlias else { return nil }
+            }
+
+            return entry.id
         }
     }
 
@@ -377,8 +697,17 @@ struct VocabularyView: View {
 /// Modal de criação de termo com todos os campos e validação: "Adicionar" só
 /// habilita com termo preenchido — impossível criar entradas em branco.
 struct NewVocabularyTermSheet: View {
+    let vocabularyStore: VocabularyStore?
     /// Callback com (termo, aliases, peso, contexto) já validados/aparados.
     let onAdd: (String, [String], Float, VocabularyEntryContext) -> Void
+
+    init(
+        vocabularyStore: VocabularyStore? = nil,
+        onAdd: @escaping (String, [String], Float, VocabularyEntryContext) -> Void
+    ) {
+        self.vocabularyStore = vocabularyStore
+        self.onAdd = onAdd
+    }
 
     @Environment(\.dismiss) private var dismiss
 
@@ -389,6 +718,15 @@ struct NewVocabularyTermSheet: View {
 
     private var trimmedTerm: String {
         term.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var liveCollisionWarning: VocabularyCollisionWarning? {
+        guard !trimmedTerm.isEmpty else { return nil }
+        return PTBRVocabularyGuard.globalCollisionWarning(
+            forTerm: trimmedTerm,
+            aliases: VocabularyStore.parseAliasesInput(aliasesText),
+            context: entryContext
+        )
     }
 
     var body: some View {
@@ -433,8 +771,24 @@ struct NewVocabularyTermSheet: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                if let warning = liveCollisionWarning {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(warning.reason)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button("Mudar para Apps de dev") {
+                                entryContext = .dev
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
             } footer: {
-                Text("Em \"Apps de dev\", o termo só é aplicado ditando em terminal, IDE ou editor de código.")
+                Text("Em \"Apps de dev\", o termo só é aplicado ditando em terminal, IDE ou app de IA.")
             }
 
             Section {

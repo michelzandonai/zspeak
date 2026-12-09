@@ -5,21 +5,6 @@ import Foundation
 import Testing
 @testable import zspeak
 
-// Keys usadas pelo ActivationKeyManager no UserDefaults
-private let kActivationKey = "activationKey"
-private let kActivationMode = "activationMode"
-private let kEscapeToCancel = "escapeToCancel"
-private let kCustomShortcutDescription = "customShortcutDescription"
-
-/// Limpa as keys do UserDefaults usadas pelo ActivationKeyManager
-private func cleanDefaults() {
-    let defaults = UserDefaults.standard
-    defaults.removeObject(forKey: kActivationKey)
-    defaults.removeObject(forKey: kActivationMode)
-    defaults.removeObject(forKey: kEscapeToCancel)
-    defaults.removeObject(forKey: kCustomShortcutDescription)
-}
-
 // MARK: - Defaults do ActivationKeyManager
 
 @Suite("ActivationKeyManager defaults")
@@ -28,25 +13,47 @@ struct ActivationKeyManagerDefaultsTests {
     @Test("Default selectedKey é .rightCommand")
     @MainActor
     func testDefaultSelectedKey() {
-        cleanDefaults()
-        let manager = ActivationKeyManager()
+        let isolated = TestUserDefaults(prefix: "com.zspeak.tests.activation")
+        defer { isolated.cleanup() }
+        let manager = ActivationKeyManager(userDefaults: isolated.defaults)
         #expect(manager.selectedKey == .rightCommand)
     }
 
     @Test("Default activationMode é .toggle")
     @MainActor
     func testDefaultActivationMode() {
-        cleanDefaults()
-        let manager = ActivationKeyManager()
+        let isolated = TestUserDefaults(prefix: "com.zspeak.tests.activation")
+        defer { isolated.cleanup() }
+        let manager = ActivationKeyManager(userDefaults: isolated.defaults)
         #expect(manager.activationMode == .toggle)
     }
 
     @Test("Default escapeToCancel é true")
     @MainActor
     func testDefaultEscapeToCancel() {
-        cleanDefaults()
-        let manager = ActivationKeyManager()
+        let isolated = TestUserDefaults(prefix: "com.zspeak.tests.activation")
+        defer { isolated.cleanup() }
+        let manager = ActivationKeyManager(userDefaults: isolated.defaults)
         #expect(manager.escapeToCancel == true)
+    }
+
+    @Test("Persiste modo Híbrido e tecla customizada no UserDefaults isolado")
+    @MainActor
+    func testPersistsHybridModeAndCustomKey() {
+        let isolated = TestUserDefaults(prefix: "com.zspeak.tests.activation")
+        defer { isolated.cleanup() }
+
+        let manager = ActivationKeyManager(userDefaults: isolated.defaults)
+        manager.activationMode = .hybrid
+        manager.selectedKey = .custom
+        manager.customShortcutDescription = "⌥Space"
+
+        let reloaded = ActivationKeyManager(userDefaults: isolated.defaults)
+        #expect(reloaded.activationMode == .hybrid)
+        #expect(reloaded.selectedKey == .custom)
+        #expect(reloaded.customShortcutDescription == "⌥Space")
+        #expect(ActivationMode.hybrid.displayName == "Híbrido")
+        #expect(ActivationMode.hybrid.descriptionText.contains("300 ms"))
     }
 }
 
@@ -63,12 +70,13 @@ struct UniquenessTests {
                 "Encontrados rawValues duplicados em ActivationKey")
     }
 
-    @Test("Todos os ActivationMode cases têm rawValues únicos")
+    @Test("Todos os ActivationMode cases têm rawValues únicos e incluem .hybrid")
     func testAllActivationModesHaveUniqueRawValues() {
         let rawValues = ActivationMode.allCases.map(\.rawValue)
         let uniqueValues = Set(rawValues)
         #expect(rawValues.count == uniqueValues.count,
                 "Encontrados rawValues duplicados em ActivationMode")
+        #expect(ActivationMode.allCases.contains(.hybrid))
     }
 }
 

@@ -242,17 +242,17 @@ struct MicrophoneManagerTests {
 
     // MARK: - Bloqueio de microfones
 
-    /// UserDefaults isolado por teste — sem corrida com testes paralelos nem
-    /// vazamento de bloqueios para o app real do usuário.
-    private func isolatedManager(_ suiteName: String) -> MicrophoneManager {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        return MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+    /// UserDefaults isolado por teste via `TestUserDefaults` — sem corrida nem .plist órfão.
+    private func isolatedManager(_ prefix: String) -> (manager: MicrophoneManager, cleanup: () -> Void) {
+        let isolated = TestUserDefaults(prefix: prefix)
+        let manager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: isolated.defaults)
+        return (manager, { isolated.cleanup() })
     }
 
     @Test("connectedMicrophones exclui bloqueados")
     func connectedMicrophones_excluiBloqueados() {
-        let manager = isolatedManager("mic-tests-blocked-1")
+        let (manager, cleanup) = isolatedManager("mic-tests-blocked-1")
+        defer { cleanup() }
         manager.useSystemDefault = false
         manager.microphones = [
             MicrophoneInfo(id: "mic-A", name: "Mic A", isConnected: true),
@@ -270,9 +270,9 @@ struct MicrophoneManagerTests {
 
     @Test("Bloqueados persistem em UserDefaults entre instâncias")
     func bloqueadosPersistemEntreInstancias() {
-        let suiteName = "mic-tests-blocked-2"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        let isolated = TestUserDefaults(prefix: "mic-tests-blocked-2")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
 
         let manager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
         manager.setBlocked("mic-persistente", blocked: true)
@@ -283,7 +283,8 @@ struct MicrophoneManagerTests {
 
     @Test("Candidatos: padrão do sistema não bloqueado usa só o default")
     func candidatos_padraoDoSistemaLivre() {
-        let manager = isolatedManager("mic-tests-blocked-3")
+        let (manager, cleanup) = isolatedManager("mic-tests-blocked-3")
+        defer { cleanup() }
         manager.useSystemDefault = true
         manager.systemDefaultUIDProvider = { "mic-default" }
         manager.microphones = [
@@ -295,7 +296,8 @@ struct MicrophoneManagerTests {
 
     @Test("Candidatos: padrão do sistema BLOQUEADO redireciona para o primeiro permitido")
     func candidatos_padraoBloqueadoRedireciona() {
-        let manager = isolatedManager("mic-tests-blocked-4")
+        let (manager, cleanup) = isolatedManager("mic-tests-blocked-4")
+        defer { cleanup() }
         manager.useSystemDefault = true
         manager.systemDefaultUIDProvider = { "mic-bloqueado" }
         manager.microphones = [
@@ -309,7 +311,8 @@ struct MicrophoneManagerTests {
 
     @Test("Candidatos: ordem de prioridade tenta preferido e cai para o default livre")
     func candidatos_prioridadeComFallbackDefault() {
-        let manager = isolatedManager("mic-tests-blocked-5")
+        let (manager, cleanup) = isolatedManager("mic-tests-blocked-5")
+        defer { cleanup() }
         manager.useSystemDefault = false
         manager.systemDefaultUIDProvider = { "mic-default" }
         manager.microphones = [
@@ -322,7 +325,8 @@ struct MicrophoneManagerTests {
 
     @Test("Candidatos: default bloqueado usa o segundo permitido como fallback")
     func candidatos_defaultBloqueadoFallbackSegundo() {
-        let manager = isolatedManager("mic-tests-blocked-6")
+        let (manager, cleanup) = isolatedManager("mic-tests-blocked-6")
+        defer { cleanup() }
         manager.useSystemDefault = false
         manager.systemDefaultUIDProvider = { "mic-default" }
         manager.microphones = [
@@ -337,7 +341,8 @@ struct MicrophoneManagerTests {
 
     @Test("Candidatos: todos bloqueados retorna vazio — captura deve falhar com mensagem")
     func candidatos_todosBloqueadosRetornaVazio() {
-        let manager = isolatedManager("mic-tests-blocked-7")
+        let (manager, cleanup) = isolatedManager("mic-tests-blocked-7")
+        defer { cleanup() }
         manager.useSystemDefault = true
         manager.systemDefaultUIDProvider = { "mic-A" }
         manager.microphones = [
@@ -363,9 +368,9 @@ struct MicrophoneManagerTests {
 
     @Test("Nome do microfone padrão acompanha o HAL ao conectar AirPods")
     func defaultNameTracksHALRoute() {
-        let suiteName = "mic-hal-name-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = TestUserDefaults(prefix: "mic-hal-name")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         let manager = MicrophoneManager(defaults: defaults)
         manager.microphones = [
             MicrophoneInfo(id: "macbook", name: "MacBook", isConnected: true),
@@ -379,9 +384,9 @@ struct MicrophoneManagerTests {
 
     @Test("Reconectar preserva prioridade e bloqueios do microfone")
     func refreshPreservesPreferencesAcrossReconnect() {
-        let suiteName = "mic-reconnect-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = TestUserDefaults(prefix: "mic-reconnect")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         defaults.set(["airpods", "macbook"], forKey: "microphonePriorityOrder")
         let manager = MicrophoneManager(defaults: defaults)
         manager.useSystemDefault = false
@@ -403,4 +408,126 @@ struct MicrophoneManagerTests {
         #expect(manager.isBlocked("airpods"))
         #expect(manager.recordingCandidateUIDs() == ["macbook", nil])
     }
+
+    @Test("Mudanças de rota/wake coalescem via debounce em um único callback de re-aquecimento")
+    func routeAndWakeChangesDebounceIntoSingleCallback() async throws {
+        let isolated = TestUserDefaults(prefix: "mic-route-debounce")
+        defer { isolated.cleanup() }
+        // `observeSystemEvents: false` evita interferência de eventos HAL disparados em
+        // paralelo pelos testes de hardware real (`AudioCaptureTests`).
+        let manager = MicrophoneManager(
+            skipBundlePermissionCheck: true,
+            defaults: isolated.defaults,
+            observeSystemEvents: false
+        )
+
+        manager.connectedDevicesProvider = { [] }
+        manager.routeChangeDebounceNanoseconds = 40_000_000 // 40 ms
+        var callbackCount = 0
+        manager.onRouteOrWakeChange = { callbackCount += 1 }
+
+        manager.notifyRouteOrWakeChange()
+        manager.notifyRouteOrWakeChange()
+        manager.notifyRouteOrWakeChange()
+
+        try await waitUntilOnMain(timeout: .seconds(5), interval: .milliseconds(10)) {
+            callbackCount >= 1
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(callbackCount == 1)
+    }
+
+    @Test("AudioCapture aplica idle cool-down configurável e re-aquecimento com debounce")
+    func audioCaptureIdleCooldownAndDebouncedRewarm() async throws {
+        let isolated = TestUserDefaults(prefix: "audio-idle-cooldown")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 0)
+        defaults.set(AudioCapture.recommendedBluetoothIdleCooldownSeconds, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)
+        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 60)
+        defaults.set(-10, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)
+        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 0)
+
+        let invalidatedCount = AtomicInt()
+        let cooldownLock = NSLock()
+        nonisolated(unsafe) var currentIdleCooldown: TimeInterval = 0.05 // 50 ms para a fase 1
+        let engineSpy = LightweightAudioEngineFactory()
+        let capture = AudioCapture(
+            engineFactory: { engineSpy.makeEngine() },
+            systemDefaultUIDProvider: { "bluetooth-headset" },
+            idleCooldownProvider: {
+                cooldownLock.withLock { currentIdleCooldown }
+            },
+            rewarmDebounce: .milliseconds(30),
+            onHotWindowInvalidated: { invalidatedCount.increment() }
+        )
+
+        // 1. Idle cool-down encerra hot-window automaticamente após inatividade (preserva A2DP)
+        try await capture.warmUp()
+        #expect(await capture.isHot == true)
+        try await waitUntil(timeout: .seconds(5), interval: .milliseconds(10)) {
+            await capture.isHot == false
+        }
+
+        // Desliga o auto cool-down curto nas fases seguintes para evitar corrida entre
+        // o timer de 50 ms e a verificação de re-aquecimento/invalidação sob carga paralela.
+        cooldownLock.withLock { currentIdleCooldown = 0 }
+
+        // 2. Re-aquecimento com debounce coalescido
+        await capture.scheduleDebouncedWarmUp(deviceUID: nil, delay: .milliseconds(25))
+        await capture.scheduleDebouncedWarmUp(deviceUID: nil, delay: .milliseconds(25))
+        try await waitUntil(timeout: .seconds(5), interval: .milliseconds(10)) {
+            await capture.isHot == true
+        }
+
+        // 3. Invalidação por config change dispara callback com debounce
+        await capture.simulateConfigurationChange()
+        try await waitUntil(timeout: .seconds(5), interval: .milliseconds(10)) {
+            invalidatedCount.current == 1
+        }
+        await capture.coolDown()
+
+        // 4. Regressão P0: rajada de scheduleDebouncedWarmUp cancelados nunca pode ressuscitar
+        // um hot-window desmontado nem derrubar o callback de invalidação de uma geração mais nova.
+        for _ in 0..<5 {
+            await capture.scheduleDebouncedWarmUp(deviceUID: nil, delay: .milliseconds(1))
+        }
+        await capture.coolDown()
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await capture.isHot == false)
+
+        // 5. Regressão P0: config change durante hot-window cancela rewarmTask pendente
+        // para não engolir onHotWindowInvalidated nem reaquecer device obsoleto.
+        try await capture.warmUp()
+        #expect(await capture.isHot == true)
+        let beforeInvalidated = invalidatedCount.current
+        await capture.scheduleDebouncedWarmUp(deviceUID: nil, delay: .milliseconds(5))
+        await capture.simulateConfigurationChange()
+        try await waitUntil(timeout: .seconds(5), interval: .milliseconds(10)) {
+            invalidatedCount.current == beforeInvalidated + 1
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await capture.isHot == false)
+    }
+}
+
+private final class LightweightAudioEngineFactory: @unchecked Sendable {
+    func makeEngine() -> any AudioCaptureEngine {
+        LightweightAudioEngine()
+    }
+}
+
+private final class LightweightAudioEngine: NSObject, AudioCaptureEngine, @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    var isRunning: Bool { lock.withLock { running } }
+    var inputFormat: AVAudioFormat { AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)! }
+    var configurationChangeSource: AnyObject { self }
+    func setVoiceProcessingEnabled(_ enabled: Bool) throws {}
+    func installInputTap(_ block: @escaping AVAudioNodeTapBlock) {}
+    func removeInputTap() {}
+    func prepare() {}
+    func start() throws { lock.withLock { running = true } }
+    func stop() { lock.withLock { running = false } }
 }

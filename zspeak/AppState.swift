@@ -2,6 +2,39 @@ import SwiftUI
 import AppKit
 import FluidAudio
 
+/// Aviso transitório exibido no mini-overlay do tray e no overlay principal
+/// (erros fora do Modo Prompt, troca de fonte `⌃⌥A`, re-colagem etc.).
+struct OverlayNotice: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case info
+        case warning
+        case error
+    }
+
+    let id: UUID
+    let message: String
+    let kind: Kind
+    let symbolName: String
+
+    init(
+        id: UUID = UUID(),
+        message: String,
+        kind: Kind,
+        symbolName: String? = nil
+    ) {
+        self.id = id
+        self.message = message
+        self.kind = kind
+        self.symbolName = symbolName ?? {
+            switch kind {
+            case .info: return "info.circle.fill"
+            case .warning: return "exclamationmark.triangle.fill"
+            case .error: return "exclamationmark.triangle.fill"
+            }
+        }()
+    }
+}
+
 /// Façade do estado global do app.
 ///
 /// `AppState` não contém mais lógica de negócio: ele instancia os controllers
@@ -34,6 +67,9 @@ final class AppState {
     /// entradas em lote: janela "Transcrever Arquivo", lista da pasta de
     /// downloads, menu Serviços do Finder e "Abrir com".
     let fileQueue = FileTranscriptionQueue()
+
+    /// Servidor HTTP/long-poll local/Tailscale que atende o app e teclado do iPhone.
+    let remoteBridgeServer = RemoteBridgeServer()
 
     // MARK: - Stores externos (setados por App.swift)
 
@@ -75,6 +111,27 @@ final class AppState {
     var isRecordingOrPreparing: Bool { recordingController.isRecordingOrPreparing }
     /// Âncora do timer de gravação (1º sample da sessão atual).
     var recordingStartedAt: Date? { recordingController.recordingStartedAt }
+    /// Duração decorrida da gravação atual em segundos.
+    var currentRecordingDuration: TimeInterval { recordingController.currentRecordingDuration }
+    /// Latência medida entre hotkey e primeiro sample (ms).
+    var lastCaptureStartLatencyMs: Int? { recordingController.lastCaptureStartLatencyMs }
+    /// Latência da transcrição ASR no último ditado (ms).
+    var lastTranscriptionLatencyMs: Int? { recordingController.lastTranscriptionLatencyMs }
+    /// Indica que o 1º ESC foi pressionado numa gravação longa (>5s) e aguarda confirmação.
+    var isAwaitingEscapeConfirmation: Bool = false
+    /// Toast transitório (2–3s) para erros, troca de fonte `⌃⌥A` e feedback de atalhos.
+    var transientNotice: OverlayNotice?
+    /// Texto pré-preenchido para abrir o fluxo "Corrigir no Vocabulário" a partir do tray.
+    var pendingVocabularyCorrectionDraft: String?
+    /// Feedback visual da fila de arquivos (ex.: "Copiado para o clipboard").
+    var fileQueueCopiedNotice: String?
+    /// Indica se há erro recente para badge de aviso no selo `ZS` do menu bar.
+    var hasRecentError: Bool {
+        if let msg = errorMessage, !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return transientNotice?.kind == .error
+    }
     var isModelReady: Bool {
         get { recordingController.isModelReady }
         set { recordingController.isModelReady = newValue }
@@ -118,6 +175,15 @@ final class AppState {
             if llmCoordinator.errorMessage != errorMessage {
                 llmCoordinator.errorMessage = errorMessage
             }
+            if let message = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !message.isEmpty {
+                showTransientNotice(
+                    OverlayNotice(message: message, kind: .error),
+                    duration: .seconds(3.2)
+                )
+            } else if transientNotice?.kind == .error {
+                dismissTransientNotice()
+            }
         }
     }
 
@@ -137,6 +203,10 @@ final class AppState {
     var llmCorrectionEnabled: Bool {
         get { llmCoordinator.llmCorrectionEnabled }
         set { llmCoordinator.llmCorrectionEnabled = newValue }
+    }
+    var autoCorrectionMinDurationSeconds: TimeInterval {
+        get { llmCoordinator.autoCorrectionMinDurationSeconds }
+        set { llmCoordinator.autoCorrectionMinDurationSeconds = newValue }
     }
 
     // Tradução da seleção — delega para o coordenador dedicado
@@ -166,6 +236,10 @@ final class AppState {
     private let selectedTextReader: SelectedTextReader
     /// Trim de fala pré-ASR via Silero VAD, com fallback interno para RMS.
     private let speechVADTrimmer = VADSpeechTrimmer()
+    @ObservationIgnored
+    private var transientNoticeTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var fileQueueNoticeTask: Task<Void, Never>?
 
     // MARK: - Init
 
@@ -192,7 +266,8 @@ final class AppState {
             includesSystemAudio: { UserDefaults.standard.bool(forKey: RecordingAudioCapture.systemAudioEnabledKey) },
             includesMicrophone: { UserDefaults.standard.bool(forKey: RecordingAudioCapture.microphoneWithSystemAudioKey) },
             setRecordingSource: { system in
-                UserDefaults.standard.set(false, forKey: RecordingAudioCapture.microphoneWithSystemAudioKey)
+                // Preserva `microphoneWithSystemAudioKey` configurada em Ajustes:
+                // alternar a fonte via `⌃⌥A` só muda `captureSystemAudio`.
                 UserDefaults.standard.set(system, forKey: RecordingAudioCapture.systemAudioEnabledKey)
             }
         )
@@ -206,6 +281,20 @@ final class AppState {
             },
             textInserter: inserter
         )
+        self.fileCoordinator.transcribeLongFile = { [asr] url, onProgress in
+            try await asr.transcribeFileDiskBacked(
+                url: url,
+                vocabularyScope: .dev,
+                onProgress: onProgress
+            )
+        }
+        self.fileCoordinator.transcribeLongSamples = { [asr] samples, onProgress in
+            try await asr.transcribeLongForm(
+                samples,
+                vocabularyScope: .dev,
+                onProgress: onProgress
+            )
+        }
         self.selectionTranslationCoordinator = SelectionTranslationCoordinator(
             llmManager: llm,
             selectionReader: selectionReader
@@ -215,6 +304,54 @@ final class AppState {
         // apagaria o texto recém-colado da gravação nova.
         self.recordingController.onRecordingWillStart = { [weak self] in
             self?.llmCoordinator.cancelActiveCorrection()
+            self?.isAwaitingEscapeConfirmation = false
+        }
+        self.recordingController.onRecordingEnded = { [weak self] in
+            self?.isAwaitingEscapeConfirmation = false
+        }
+        self.recordingController.onRecordingSourceChanged = { [weak self] label in
+            self?.showTransientNotice(
+                OverlayNotice(
+                    message: "Fonte: \(label)",
+                    kind: .info,
+                    symbolName: "waveform"
+                ),
+                duration: .seconds(2.4)
+            )
+        }
+        self.recordingController.shouldRunLivePreview = { [weak self] in
+            TrayLivePreview.isEnabled()
+                || (self?.promptModeManager?.isEnabled == true)
+                || UserDefaults.standard.bool(forKey: "overlayResultExpanded")
+        }
+        self.recordingController.autoPolishTranscription = { [weak self] text, duration, recordID, targetAppName in
+            guard let self else { return nil }
+            return await self.llmCoordinator.autoPolishIfEligible(
+                text: text,
+                duration: duration,
+                recordID: recordID,
+                targetAppName: targetAppName
+            )
+        }
+
+        // Contexto do app focado para injeção no prompt do LLM.
+        self.llmCoordinator.focusedAppContextProvider = { [weak self] in
+            let appName = TextInserter.previousApp?.localizedName
+            let isDev = self?.isFocusedAppDevContext ?? false
+            return (appName: appName, isDevContext: isDev)
+        }
+
+        // Re-aquecimento automático com debounce após mudança de rota HAL,
+        // conexão/desconexão de microfone ou wake do sistema.
+        micManager.onRouteOrWakeChange = { [weak self] in
+            self?.scheduleDebouncedWarmUpAudioCapture()
+        }
+        Task { [weak self, audio] in
+            await audio.setOnHotWindowInvalidated { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.scheduleDebouncedWarmUpAudioCapture()
+                }
+            }
         }
 
         // Pipeline pré-ASR: high-pass (antes do VAD — rumble falseia a
@@ -248,10 +385,24 @@ final class AppState {
         // pelo didSet e os closures finais são instalados. O hook temporário abaixo
         // espelha `lastTranscription` entre controllers mesmo antes do store chegar.
         recordingController.persistTranscription = { [weak self] text, modelName, duration, app, samples in
-            self?.persistRecordingRecord(text: text, modelName: modelName, duration: duration, targetAppName: app, samples: samples)
+            self?.persistRecordingRecord(
+                text: text,
+                modelName: modelName,
+                duration: duration,
+                targetAppName: app,
+                samples: samples,
+                origin: .local
+            )
         }
         fileCoordinator.persistTranscription = { [weak self] text, modelName, duration, app, samples in
-            self?.persistRecordingRecord(text: text, modelName: modelName, duration: duration, targetAppName: app, samples: samples)
+            self?.persistRecordingRecord(
+                text: text,
+                modelName: modelName,
+                duration: duration,
+                targetAppName: app,
+                samples: samples,
+                origin: .file
+            )
         }
         fileCoordinator.updateSpeakerNamesInStore = { [weak self] id, names in
             self?.store?.updateSpeakerNames(recordID: id, names: names)
@@ -268,6 +419,170 @@ final class AppState {
         }
 
         wireFileQueue()
+        wireRemoteBridge()
+    }
+
+    // MARK: - Servidor remoto (iPhone)
+
+    private func wireRemoteBridge() {
+        remoteBridgeServer.transcribeSamples = { [weak self] samples, sourceApp in
+            guard let self else { throw Transcriber.TranscriberError.notInitialized }
+            return try await self.transcribeRemoteSamples(samples, sourceApp: sourceApp)
+        }
+        remoteBridgeServer.transcribeDeviceSamples = { [weak self] samples, sourceApp, device in
+            guard let self else { throw Transcriber.TranscriberError.notInitialized }
+            return try await self.transcribeRemoteSamples(
+                samples,
+                sourceApp: sourceApp,
+                deviceName: device.name,
+                devicePlatform: device.platform
+            )
+        }
+        remoteBridgeServer.transcribePreviewSamples = { [weak self] samples in
+            guard let self else { throw Transcriber.TranscriberError.notInitialized }
+            return try await self.transcribeRemotePreviewSamples(samples)
+        }
+        remoteBridgeServer.statusProvider = { [weak self] in
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+            return (Transcriber.modelName, self?.isModelReady ?? false, version)
+        }
+        remoteBridgeServer.historyProvider = { [weak self] offset, limit in
+            let allRecords = (self?.store?.records ?? []).sorted { $0.timestamp > $1.timestamp }
+            let total = allRecords.count
+            let start = min(offset, total)
+            let end = min(start + limit, total)
+            let items = allRecords[start..<end].map { record in
+                RemoteHistoryItem(
+                    id: record.id.uuidString,
+                    text: record.text,
+                    timestampEpochSeconds: record.timestamp.timeIntervalSince1970,
+                    durationSeconds: record.duration,
+                    processingMs: nil,
+                    sourceApp: record.targetAppName,
+                    origin: record.origin.rawValue
+                )
+            }
+            return RemoteHistoryResponse(
+                ok: true,
+                items: items,
+                offset: offset,
+                limit: limit,
+                total: total,
+                hasMore: end < total
+            )
+        }
+    }
+
+    /// Executa prévia rápida durante a fala (sem histórico, sem CTC e sem sobrescrever `lastTranscription`).
+    func transcribeRemotePreviewSamples(_ samples: [Float]) async throws -> RemoteTranscriptionOutcome {
+        guard isModelReady else {
+            throw Transcriber.TranscriberError.notInitialized
+        }
+
+        let started = ContinuousClock.now
+        let sanitized = AudioFileTranscriber.sanitizeSamples(samples)
+        let durationSeconds = Double(sanitized.count) / 16_000.0
+        guard sanitized.count >= 4_800 else {
+            return RemoteTranscriptionOutcome(text: "", durationSeconds: durationSeconds, processingMs: 0)
+        }
+
+        let filtered = SpeechSignalConditioner.highPassIfEnabled(sanitized)
+        let asrSamples = AudioFileTranscriber.prepareSamplesForASR(filtered, addBoundaryPadding: true)
+        let rawText = try await transcriber.transcribePreview(asrSamples)
+        let outcome = vocabularyStore?.applyReplacementsWithMetadata(to: rawText, categories: [.global])
+        var text = outcome?.text ?? rawText
+        if TextNormalizationSettings.isEnabled() {
+            text = PTBRTextNormalizer.normalize(
+                text,
+                options: .init(
+                    convertNumbers: true,
+                    capitalizeSentences: true,
+                    protectedRanges: outcome?.replacedRanges ?? [],
+                    protectedTokens: vocabularyStore?.caseSensitiveProtectedTerms(categories: [.global]) ?? []
+                )
+            )
+        }
+
+        let elapsed = ContinuousClock.now - started
+        let ms = max(1, Int(elapsed.components.seconds) * 1000 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+        return RemoteTranscriptionOutcome(
+            text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            durationSeconds: durationSeconds,
+            processingMs: ms
+        )
+    }
+
+    /// Executa o mesmo pipeline de áudio de alta fidelidade do Mac sobre áudio recebido do mobile,
+    /// salvando com origem `.mobile` sem sobrescrever a última transcrição local do Mac.
+    func transcribeRemoteSamples(
+        _ samples: [Float],
+        sourceApp: String = "Mobile",
+        deviceName: String? = nil,
+        devicePlatform: String? = nil
+    ) async throws -> RemoteTranscriptionOutcome {
+        guard isModelReady else {
+            throw Transcriber.TranscriberError.notInitialized
+        }
+
+        let started = ContinuousClock.now
+        let sanitized = AudioFileTranscriber.sanitizeSamples(samples)
+        let durationSeconds = Double(sanitized.count) / 16_000.0
+        guard !sanitized.isEmpty else {
+            return RemoteTranscriptionOutcome(text: "", durationSeconds: 0, processingMs: 0)
+        }
+
+        let filtered = SpeechSignalConditioner.highPassIfEnabled(sanitized)
+        let trimResult = await speechVADTrimmer.trimForASR(filtered)
+            ?? SpeechSampleTrimmer.trimForASR(filtered)
+        let conditioned = SpeechSignalConditioner.normalizingLoudnessIfEnabled(trimResult)
+
+        guard conditioned.samples.count >= 2_400 else {
+            let elapsed = ContinuousClock.now - started
+            let ms = max(1, Int(elapsed.components.seconds) * 1000 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+            return RemoteTranscriptionOutcome(text: "", durationSeconds: durationSeconds, processingMs: ms)
+        }
+
+        let asrSamples = AudioFileTranscriber.prepareSamplesForASR(
+            conditioned.samples,
+            addBoundaryPadding: true
+        )
+
+        let rawText = try await transcriber.transcribe(asrSamples, vocabularyScope: .global)
+        let outcome = vocabularyStore?.applyReplacementsWithMetadata(to: rawText, categories: [.global])
+        var text = outcome?.text ?? rawText
+        if TextNormalizationSettings.isEnabled() {
+            text = PTBRTextNormalizer.normalize(
+                text,
+                options: .init(
+                    convertNumbers: true,
+                    capitalizeSentences: true,
+                    protectedRanges: outcome?.replacedRanges ?? [],
+                    protectedTokens: vocabularyStore?.caseSensitiveProtectedTerms(categories: [.global]) ?? []
+                )
+            )
+        }
+
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedText.isEmpty {
+            _ = store?.addRecord(
+                text: trimmedText,
+                modelName: Transcriber.modelName,
+                duration: durationSeconds,
+                targetAppName: sourceApp,
+                samples: sanitized,
+                origin: .mobile,
+                deviceName: deviceName,
+                devicePlatform: devicePlatform
+            )
+        }
+
+        let elapsed = ContinuousClock.now - started
+        let ms = max(1, Int(elapsed.components.seconds) * 1000 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+        return RemoteTranscriptionOutcome(
+            text: trimmedText,
+            durationSeconds: durationSeconds,
+            processingMs: ms
+        )
     }
 
     // MARK: - Fila de arquivos
@@ -301,6 +616,20 @@ final class AppState {
             }
             guard !text.isEmpty else { return }
             self.textInserter.copyToClipboard(text)
+            let message = succeededIDs.count == 1
+                ? "Transcrição copiada para o clipboard"
+                : "\(succeededIDs.count) transcrições copiadas para o clipboard"
+            self.showFileQueueCopiedNotice(message)
+        }
+    }
+
+    private func showFileQueueCopiedNotice(_ message: String) {
+        fileQueueNoticeTask?.cancel()
+        fileQueueCopiedNotice = message
+        fileQueueNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled else { return }
+            self?.fileQueueCopiedNotice = nil
         }
     }
 
@@ -340,39 +669,91 @@ final class AppState {
         // se o store muda após init (ex: testes).
     }
 
+    /// Categorias de vocabulário ativas para o app em foco atual (usando bundleID, nome e customizações).
+    func focusedAppCategories(defaults: UserDefaults = .standard) -> Set<VocabularyEntryContext> {
+        FocusedAppContext.categories(
+            forBundleID: TextInserter.previousApp?.bundleIdentifier,
+            appName: TextInserter.previousApp?.localizedName,
+            defaults: defaults
+        )
+    }
+
+    /// True quando o app destino está classificado como contexto `.dev`.
+    var isFocusedAppDevContext: Bool {
+        focusedAppCategories().contains(.dev)
+    }
+
+    /// Exibe toast/banner temporário no mini-overlay do tray e no overlay principal.
+    func showTransientNotice(_ notice: OverlayNotice, duration: Duration = .seconds(2.8)) {
+        transientNoticeTask?.cancel()
+        transientNotice = notice
+        let noticeID = notice.id
+        transientNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self else { return }
+            if self.transientNotice?.id == noticeID {
+                self.transientNotice = nil
+            }
+        }
+    }
+
+    /// Dispensa manualmente o toast transitório (ex.: via ESC ou clique).
+    func dismissTransientNotice() {
+        transientNoticeTask?.cancel()
+        transientNoticeTask = nil
+        transientNotice = nil
+    }
+
     private func wireVocabularyHook() {
         // Gravação por mic: o vocabulário respeita o app de DESTINO do paste
         // (salvo no início da gravação) — jargão dev só participa quando o
-        // texto vai para terminal/IDE. Depois do vocabulário roda o ITN PT-BR;
-        // capitalização de frase fica DESLIGADA em apps de dev ("git status"
-        // não pode virar "Git status" no terminal).
+        // texto vai para terminal/IDE/app de IA. Depois do vocabulário roda o
+        // ITN PT-BR protegendo os spans/termos case-sensitive substituídos;
+        // capitalização de frase fica DESLIGADA em apps de dev.
         recordingController.applyVocabularyReplacements = { [weak self] text in
-            let categories = FocusedAppContext.categories(
-                forBundleID: TextInserter.previousApp?.bundleIdentifier
-            )
-            var result = text
-            if let store = self?.vocabularyStore {
-                result = store.applyReplacements(to: result, categories: categories)
-            }
+            let categories = self?.focusedAppCategories() ?? [.global]
+            let outcome = self?.vocabularyStore?.applyReplacementsWithMetadata(to: text, categories: categories)
+            var result = outcome?.text ?? text
+            let protectedRanges = outcome?.replacedRanges ?? []
+            let protectedTokens = self?.vocabularyStore?.caseSensitiveProtectedTerms(categories: categories) ?? []
             if TextNormalizationSettings.isEnabled() {
                 result = PTBRTextNormalizer.normalize(result, options: .init(
                     convertNumbers: true,
-                    capitalizeSentences: !categories.contains(.dev)
+                    capitalizeSentences: !categories.contains(.dev),
+                    protectedRanges: protectedRanges,
+                    protectedTokens: protectedTokens
                 ))
             }
             return result
         }
-        // Transcrição de arquivo: sem app de destino definido — vocabulário
-        // completo (comportamento histórico) e capitalização ligada.
+        // Transcrição de arquivo: `FileTranscriptionCoordinator.postProcessResult`
+        // já aplica `PTBRTextNormalizer.normalize` depois deste hook, usando
+        // `applyVocabularyReplacementsWithMetadata` + `protectedTokensProvider`
+        // para proteger termos customizados lowercase/mixed-case (evita dupla normalização).
         fileCoordinator.applyVocabularyReplacements = { [weak self] text in
-            var result = self?.vocabularyStore?.applyReplacements(to: text) ?? text
-            if TextNormalizationSettings.isEnabled() {
-                result = PTBRTextNormalizer.normalize(result, options: .init(
-                    convertNumbers: true,
-                    capitalizeSentences: true
-                ))
-            }
-            return result
+            self?.vocabularyStore?.applyReplacements(to: text) ?? text
+        }
+        fileCoordinator.applyVocabularyReplacementsWithMetadata = { [weak self] text in
+            self?.vocabularyStore?.applyReplacementsWithMetadata(to: text)
+                ?? VocabularyReplacements.ReplacementOutcome(text: text, replacedRanges: [], replacedTerms: [])
+        }
+        fileCoordinator.protectedTokensProvider = { [weak self] in
+            self?.vocabularyStore?.caseSensitiveProtectedTerms() ?? []
+        }
+        // Hooks de vocabulário do LLMCoordinator: injeta termos ativos no prompt
+        // e reaplica substituições determinísticas sobre a saída do LLM.
+        llmCoordinator.vocabularyTermsProvider = { [weak self] in
+            guard let self, let store = self.vocabularyStore else { return [] }
+            let categories = self.focusedAppCategories()
+            return store.entries
+                .filter { $0.isEnabled && categories.contains($0.context) }
+                .map { $0.term.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        llmCoordinator.postProcessLLMOutput = { [weak self] text in
+            guard let self, let store = self.vocabularyStore else { return text }
+            let categories = self.focusedAppCategories()
+            return store.applyReplacements(to: text, categories: categories)
         }
     }
 
@@ -395,14 +776,16 @@ final class AppState {
         modelName: String,
         duration: Double,
         targetAppName: String?,
-        samples: [Float]?
+        samples: [Float]?,
+        origin: TranscriptionOrigin = .local
     ) -> UUID? {
         let newID = store?.addRecord(
             text: text,
             modelName: modelName,
             duration: duration,
             targetAppName: targetAppName,
-            samples: samples
+            samples: samples,
+            origin: origin
         )
         // Sincroniza input do LLM
         llmCoordinator.lastTranscription = text
@@ -440,6 +823,131 @@ final class AppState {
 
     func coolDownAudioCapture() async {
         await recordingController.coolDownAudioCapture()
+    }
+
+    /// Agenda re-aquecimento do hot-window com debounce após eventos de rota/wake.
+    func scheduleDebouncedWarmUpAudioCapture(delay: Duration? = nil) {
+        guard state == .idle, isModelReady else { return }
+        let captureSystem = UserDefaults.standard.bool(forKey: RecordingAudioCapture.systemAudioEnabledKey)
+        let includeMic = UserDefaults.standard.bool(forKey: RecordingAudioCapture.microphoneWithSystemAudioKey)
+        guard !captureSystem || includeMic else {
+            Task { await audioCapture.coolDown() }
+            return
+        }
+        guard microphoneManager.isPermissionGranted else { return }
+        microphoneManager.refreshDevices()
+        guard let firstCandidate = microphoneManager.recordingCandidateUIDs().first else { return }
+        Task {
+            await audioCapture.scheduleDebouncedWarmUp(deviceUID: firstCandidate, delay: delay)
+        }
+    }
+
+    /// Re-cola ou copia a última transcrição via atalho global (`.repasteLastTranscription`).
+    func repasteLastTranscription() {
+        let candidate = lastTranscription.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = !candidate.isEmpty
+            ? candidate
+            : (store?.records.first?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        guard !text.isEmpty else {
+            showTransientNotice(
+                OverlayNotice(message: "Nenhuma transcrição recente para re-colar.", kind: .warning),
+                duration: .seconds(2.2)
+            )
+            return
+        }
+        TextInserter.saveFocusedApp()
+        if TextInserter.isClipboardOnlyMode() || !accessibilityGranted {
+            textInserter.copyOnly(text)
+            showTransientNotice(
+                OverlayNotice(
+                    message: "Última transcrição copiada para o clipboard.",
+                    kind: .info,
+                    symbolName: "doc.on.clipboard.fill"
+                ),
+                duration: .seconds(2.4)
+            )
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let inserted = await self.textInserter.insert(text)
+            if inserted {
+                self.showTransientNotice(
+                    OverlayNotice(
+                        message: "Última transcrição re-colada.",
+                        kind: .info,
+                        symbolName: "doc.on.clipboard.fill"
+                    ),
+                    duration: .seconds(2.0)
+                )
+            } else {
+                self.textInserter.copyOnly(text)
+                self.errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.pasteFailedCopiedToClipboard)
+            }
+        }
+    }
+
+    /// Re-transcreve um áudio WAV salvo no histórico usando o vocabulário e
+    /// normalizador atuais, salvando o novo resultado vinculado ao registro original.
+    func retranscribeHistoryRecord(_ record: TranscriptionRecord) async throws -> String {
+        guard isModelReady else {
+            throw ZSpeakUserError.asrModelNotReady
+        }
+        guard let audioURL = store?.audioURL(for: record) else {
+            throw AudioFileTranscriber.TranscriberError.audioLoadFailed("Áudio WAV não encontrado em disco.")
+        }
+        let data = try Data(contentsOf: audioURL)
+        let rawSamples = try BenchmarkStore.decodeWAV(data)
+        guard !rawSamples.isEmpty else {
+            throw AudioFileTranscriber.TranscriberError.emptyAudio
+        }
+
+        let filtered = SpeechSignalConditioner.highPassIfEnabled(rawSamples)
+        let trimmed = await speechVADTrimmer.trimForASR(filtered)
+            ?? SpeechSampleTrimmer.trimForASR(filtered)
+        let conditioned = SpeechSignalConditioner.normalizingLoudnessIfEnabled(trimmed)
+        let asrSamples = AudioFileTranscriber.prepareSamplesForASR(
+            conditioned.samples.isEmpty ? rawSamples : conditioned.samples,
+            addBoundaryPadding: true
+        )
+
+        let categories = FocusedAppContext.categories(
+            forBundleID: nil,
+            appName: record.targetAppName
+        )
+        let scope: VocabularyEntryContext = categories.contains(.dev) ? .dev : .global
+        let rawText = try await transcriber.transcribe(asrSamples, vocabularyScope: scope)
+        let outcome = vocabularyStore?.applyReplacementsWithMetadata(to: rawText, categories: categories)
+        var finalText = outcome?.text ?? rawText
+        if TextNormalizationSettings.isEnabled() {
+            finalText = PTBRTextNormalizer.normalize(
+                finalText,
+                options: .init(
+                    convertNumbers: true,
+                    capitalizeSentences: !categories.contains(.dev),
+                    protectedRanges: outcome?.replacedRanges ?? [],
+                    protectedTokens: vocabularyStore?.caseSensitiveProtectedTerms(categories: categories) ?? []
+                )
+            )
+        }
+        finalText = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finalText.isEmpty else {
+            throw ZSpeakUserError.noSpeechDetected
+        }
+
+        let newID = store?.addRecord(
+            text: finalText,
+            modelName: "\(Transcriber.modelName) (re-transcrição)",
+            duration: record.duration,
+            targetAppName: record.targetAppName,
+            samples: nil,
+            sourceRecordID: record.id,
+            origin: record.origin
+        )
+        lastTranscription = finalText
+        lastTranscriptionRecordID = newID
+        textInserter.copyOnly(finalText)
+        return finalText
     }
 
     // MARK: - Audio level (UI)
@@ -498,6 +1006,9 @@ final class AppState {
     func applyPrompt() { llmCoordinator.applyPrompt() }
     func applyPromptFromClipboard() { llmCoordinator.applyPromptFromClipboard() }
     func applyPromptToTextInput(_ raw: String) { llmCoordinator.applyPromptToTextInput(raw) }
+    func applyPromptToFileText(_ raw: String, prompt: CorrectionPrompt? = nil, sourceRecordID: UUID? = nil) {
+        llmCoordinator.applyPromptToFileText(raw, prompt: prompt, sourceRecordID: sourceRecordID)
+    }
     func applyPromptToLast(_ prompt: CorrectionPrompt) { llmCoordinator.applyPromptToLast(prompt) }
 
     func translateSelection() { selectionTranslationCoordinator.translateSelection() }

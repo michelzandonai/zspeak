@@ -4,27 +4,34 @@ import os.log
 
 private let logger = Logger(subsystem: "com.zspeak", category: "LLMCoordinator")
 
+/// Modo de entrega do resultado gerado pelo LLM.
+enum LLMDeliveryMode: Sendable, Equatable {
+    /// Substitui o último texto colado no app externo (fluxo de ditado ao vivo).
+    case replaceLastPaste
+    /// Apenas atualiza `lastLLMResult` e copia para o clipboard (sem enviar backspaces
+    /// nem tentar colar no app em foco — usado para entrada manual, clipboard e arquivos).
+    case copyToClipboardOnly
+}
+
 /// Coordena o pipeline de correção pós-transcrição via LLM local.
 ///
 /// Responsabilidades:
 /// - Download / load / delete do modelo (via `LLMCorrecting`)
 /// - Keep-alive (evita unload durante Modo Prompt)
-/// - Aplicação de prompts (arbitrário, clipboard, última transcrição)
-/// - Integração com `TextInserter` para substituir o texto já colado
+/// - Aplicação de prompts (arbitrário, clipboard, arquivo, última transcrição)
+/// - Polimento automático opcional em ditados longos (`>= 15s`, desligado por padrão)
+/// - Injeção de contexto (termos do vocabulário + app focado) e reaplicação pós-LLM
+/// - Integração segura com `TextInserter` (com fallback para clipboard + erro visível)
 /// - Persistência da correção no histórico (via hook)
-///
-/// Mantém estado observável:
-/// - `isApplyingPrompt` — spinner no overlay
-/// - `lastLLMResult` / `lastLLMPromptName` — preview streaming
-/// - `lastTranscription` / `lastTranscriptionRecordID` — input do LLM
-/// - `errorMessage` — feedback de erro para o overlay
-///
-/// NÃO conhece o pipeline de gravação nem o de arquivo — quem alimenta
-/// `lastTranscription` é o `AppState` (que sincroniza a partir do
-/// `RecordingController` e do `FileTranscriptionCoordinator`).
 @MainActor
 @Observable
 final class LLMCoordinator {
+
+    // MARK: - Constantes de preferência
+
+    static let autoCorrectionEnabledKey = "llmCorrectionEnabled"
+    static let autoCorrectionMinDurationKey = "llmAutoCorrectionMinDurationSeconds"
+    static let defaultAutoCorrectionMinDurationSeconds: TimeInterval = 15.0
 
     // MARK: - Estado público observável
 
@@ -56,15 +63,29 @@ final class LLMCoordinator {
     /// Setado externamente pelo `AppState`.
     var accessibilityGranted: Bool = false
 
-    /// Toggle global — persiste em UserDefaults.
-    var llmCorrectionEnabled: Bool = UserDefaults.standard.bool(forKey: "llmCorrectionEnabled") {
-        didSet { UserDefaults.standard.set(llmCorrectionEnabled, forKey: "llmCorrectionEnabled") }
+    /// Polimento automático opcional apenas em ditados longos (`>= autoCorrectionMinDurationSeconds`).
+    /// Desligado por padrão para preservar latência zero nos ditados curtos.
+    var llmCorrectionEnabled: Bool {
+        didSet { userDefaults.set(llmCorrectionEnabled, forKey: Self.autoCorrectionEnabledKey) }
+    }
+
+    /// Duração mínima (em segundos) para acionar o polimento automático quando `llmCorrectionEnabled == true`.
+    var autoCorrectionMinDurationSeconds: TimeInterval {
+        didSet {
+            let clamped = max(1.0, autoCorrectionMinDurationSeconds)
+            if clamped != autoCorrectionMinDurationSeconds {
+                autoCorrectionMinDurationSeconds = clamped
+            }
+            userDefaults.set(clamped, forKey: Self.autoCorrectionMinDurationKey)
+        }
     }
 
     // MARK: - Dependências injetadas
 
     private let llmManager: any LLMCorrecting
     private let textInserter: any TextInserting
+    @ObservationIgnored
+    private let userDefaults: UserDefaults
 
     /// Fornecido pelo `AppState`: acesso ao prompt atualmente ativo no store.
     var activePromptProvider: (@MainActor () -> CorrectionPrompt?)?
@@ -73,32 +94,185 @@ final class LLMCoordinator {
     /// ligando-o ao record original via `sourceRecordID`.
     var persistLLMResult: (@MainActor (_ text: String, _ modelName: String, _ targetAppName: String?, _ sourceRecordID: UUID?) -> Void)?
 
+    /// Fornecido pelo `AppState`: lista compacta dos termos customizados do vocabulário
+    /// ativos para o contexto atual (injetados no prompt do LLM).
+    var vocabularyTermsProvider: (@MainActor () -> [String])?
+
+    /// Fornecido pelo `AppState`: nome e classificação `.dev` do app alvo em foco.
+    var focusedAppContextProvider: (@MainActor () -> (appName: String?, isDevContext: Bool))?
+
+    /// Fornecido pelo `AppState`: reaplica substituições de vocabulário na saída do LLM
+    /// para garantir que grafias customizadas não sejam desfeitas pelo modelo.
+    var postProcessLLMOutput: (@MainActor (String) -> String)?
+
     // MARK: - Tasks
 
-    /// Task que aplica o prompt LLM na última transcrição. Cancelada quando o
-    /// usuário dispara uma nova aplicação.
     private var llmCorrectionTask: Task<Void, Never>?
     private var llmCorrectionRunID: UUID?
     private var llmWatchdogTask: Task<Void, Never>?
 
-    /// Tempo máximo de uma correção antes do watchdog cancelar. Sem ele, um
-    /// travamento do MLX deixava `isApplyingPrompt` true para sempre (spinner
-    /// eterno + auto-apply do Modo Prompt bloqueado).
+    /// Tempo máximo de uma correção antes do watchdog cancelar.
     private nonisolated static let correctionTimeoutSeconds: Int = 120
 
-    /// Timeout proporcional ao output esperado: texto longo tem `maxTokens`
-    /// escalado e, a ~20 tok/s no MLX local, uma correção legítima de 6k
-    /// tokens leva vários minutos — o timeout fixo cancelaria exatamente o
-    /// caso que o `maxTokens` escalado passou a suportar.
+    /// Timeout proporcional ao output esperado.
     nonisolated static func correctionTimeout(forMaxTokens maxTokens: Int) -> Int {
         max(correctionTimeoutSeconds, maxTokens / 20)
     }
 
     // MARK: - Init
 
-    init(llmManager: any LLMCorrecting, textInserter: any TextInserting) {
+    init(
+        llmManager: any LLMCorrecting,
+        textInserter: any TextInserting,
+        userDefaults: UserDefaults = .standard
+    ) {
         self.llmManager = llmManager
         self.textInserter = textInserter
+        self.userDefaults = userDefaults
+
+        self.llmCorrectionEnabled = userDefaults.bool(forKey: Self.autoCorrectionEnabledKey)
+        if userDefaults.object(forKey: Self.autoCorrectionMinDurationKey) != nil {
+            let stored = userDefaults.double(forKey: Self.autoCorrectionMinDurationKey)
+            self.autoCorrectionMinDurationSeconds = stored >= 1.0 ? stored : Self.defaultAutoCorrectionMinDurationSeconds
+        } else {
+            self.autoCorrectionMinDurationSeconds = Self.defaultAutoCorrectionMinDurationSeconds
+        }
+    }
+
+    // MARK: - Polimento automático (ditados longos >= 15s)
+
+    /// Indica se o ditado atual é elegível para polimento automático via LLM.
+    /// Exige `llmCorrectionEnabled == true`, duração `>= autoCorrectionMinDurationSeconds`
+    /// e um prompt ativo configurado.
+    func shouldAutoPolish(duration: TimeInterval) -> Bool {
+        guard llmCorrectionEnabled else { return false }
+        guard duration >= autoCorrectionMinDurationSeconds else { return false }
+        return activePromptProvider?() != nil
+    }
+
+    /// Timeout máximo do polimento automático (em segundos) para impedir que um
+    /// travamento do MLX bloqueie a entrega da transcrição ASR ao usuário.
+    static var autoPolishTimeoutSeconds: TimeInterval = 30.0
+
+    /// Executa polimento automático via LLM caso o ditado atinja o threshold configurado
+    /// e o modelo local esteja disponível (`.ready` ou `.downloaded`).
+    ///
+    /// Participa do mesmo controle de `llmCorrectionTask` / `llmCorrectionRunID` / watchdog
+    /// de `applyPromptToLast`, evitando corridas de estado e garantindo timeout seguro.
+    /// Retorna o texto polido em caso de sucesso, ou `nil` quando não elegível / indisponível /
+    /// cancelado / timeout / erro — preservando a transcrição ASR original.
+    func autoPolishIfEligible(
+        text: String,
+        duration: TimeInterval,
+        recordID: UUID? = nil,
+        targetAppName: String? = nil
+    ) async -> String? {
+        guard shouldAutoPolish(duration: duration),
+              let prompt = activePromptProvider?() else {
+            return nil
+        }
+
+        let trimmedInput = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInput.isEmpty else { return nil }
+
+        let currentState = await llmManager.modelState
+        switch currentState {
+        case .ready, .downloaded:
+            break
+        case .notDownloaded, .downloading, .loading, .error:
+            logger.debug("autoPolishIfEligible: modelo LLM indisponível (\(String(describing: currentState))) — mantendo texto ASR")
+            return nil
+        }
+
+        // Cancela qualquer execução anterior e registra runID dedicado para evitar corridas
+        llmCorrectionTask?.cancel()
+        llmWatchdogTask?.cancel()
+        let runID = UUID()
+        llmCorrectionRunID = runID
+
+        isApplyingPrompt = true
+        lastLLMPromptName = prompt.name
+        lastLLMResult = ""
+
+        let effectiveSystemPrompt = buildEffectiveSystemPrompt(for: prompt)
+        let maxTokens = max(
+            LLMGenerationProfile.correctionMaxTokens,
+            (trimmedInput.count * 2) / 3
+        )
+        let timeoutSeconds = max(0.05, Self.autoPolishTimeoutSeconds)
+
+        let workerTask = Task<String?, Never> { [weak self] in
+            guard let self else { return nil }
+            do {
+                let corrected = try await self.llmManager.correct(
+                    text: trimmedInput,
+                    systemPrompt: effectiveSystemPrompt,
+                    maxTokens: maxTokens,
+                    onPartial: { [weak self] partial in
+                        Task { @MainActor in
+                            guard let self, self.llmCorrectionRunID == runID else { return }
+                            self.lastLLMResult = partial
+                        }
+                    }
+                )
+                if Task.isCancelled { return nil }
+                guard self.llmCorrectionRunID == runID else { return nil }
+
+                let finalOutput = self.applyPostProcessing(to: corrected)
+                guard !finalOutput.isEmpty else { return nil }
+
+                let selectedModel = await self.llmManager.selectedModel
+                if Task.isCancelled { return nil }
+                guard self.llmCorrectionRunID == runID else { return nil }
+
+                self.persistLLMResult?(
+                    finalOutput,
+                    "LLM \(selectedModel.shortName): \(prompt.name)",
+                    targetAppName ?? TextInserter.previousApp?.localizedName,
+                    recordID
+                )
+                self.lastLLMResult = finalOutput
+                self.lastLLMPromptName = prompt.name
+                logger.info("Polimento automático '\(prompt.name)' aplicado (\(String(format: "%.1f", duration))s, \(finalOutput.count) chars)")
+                return finalOutput
+            } catch is CancellationError {
+                logger.debug("autoPolishIfEligible cancelado")
+                return nil
+            } catch {
+                logger.error("autoPolishIfEligible falhou: \(error.localizedDescription)")
+                return nil
+            }
+        }
+
+        // Propaga cancelamento de `cancelActiveCorrection()` / nova chamada de `applyPromptToLast()`
+        let cancellationHandle = Task<Void, Never> {
+            await withTaskCancellationHandler {
+                _ = await workerTask.value
+            } onCancel: {
+                workerTask.cancel()
+            }
+        }
+        llmCorrectionTask = cancellationHandle
+        llmWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            guard !Task.isCancelled else { return }
+            guard let self, self.llmCorrectionRunID == runID else { return }
+            workerTask.cancel()
+            cancellationHandle.cancel()
+            logger.error("autoPolishIfEligible: watchdog disparou após \(timeoutSeconds)s — mantendo texto ASR")
+        }
+
+        let polishedOutput = await workerTask.value
+
+        if llmCorrectionRunID == runID {
+            isApplyingPrompt = false
+            llmCorrectionRunID = nil
+            llmCorrectionTask = nil
+            llmWatchdogTask?.cancel()
+            llmWatchdogTask = nil
+        }
+
+        return polishedOutput
     }
 
     // MARK: - Aplicação de prompts
@@ -109,10 +283,11 @@ final class LLMCoordinator {
             errorMessage = "Nenhum prompt ativo."
             return
         }
-        applyPromptToLast(prompt)
+        applyPromptToLast(prompt, deliveryMode: .replaceLastPaste)
     }
 
-    /// Usa o texto atual do clipboard como input do LLM e aplica o prompt ativo.
+    /// Usa o texto atual do clipboard como input do LLM e aplica o prompt ativo
+    /// sem acionar `replaceLastPaste`.
     func applyPromptFromClipboard() {
         guard let raw = NSPasteboard.general.string(forType: .string) else {
             errorMessage = "Clipboard vazio."
@@ -121,7 +296,9 @@ final class LLMCoordinator {
         applyPromptToTextInput(raw)
     }
 
-    /// Aplica o prompt ativo num texto arbitrário fornecido pelo usuário.
+    /// Aplica o prompt ativo num texto arbitrário fornecido pelo usuário (TextInputBlock/clipboard).
+    /// Zera `lastPastedCount` e usa `.copyToClipboardOnly` — NUNCA envia backspaces
+    /// (`replaceLastPaste`) para o app em foco.
     func applyPromptToTextInput(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
@@ -132,20 +309,47 @@ final class LLMCoordinator {
             errorMessage = "Nenhum prompt ativo."
             return
         }
-        // Define como input do LLM — texto colado não tem record de gravação associado
+
+        // Entrada manual/clipboard nunca deve substituir um paste anterior via Backspace
+        TextInserter.resetLastPaste()
         lastTranscription = text
         lastTranscriptionRecordID = nil
         lastLLMResult = nil
         lastLLMPromptName = nil
-        applyPromptToLast(prompt)
+        applyPromptToLast(prompt, deliveryMode: .copyToClipboardOnly)
     }
 
-    /// Aplica um prompt específico na última transcrição, substituindo o texto colado.
+    /// Aplica um prompt (ou o prompt ativo) sobre o texto transcrito de um arquivo de áudio.
+    /// Zera `lastPastedCount` e entrega apenas via `lastLLMResult` + clipboard (sem tentar
+    /// colar ou enviar backspaces na janela do próprio zspeak).
+    func applyPromptToFileText(_ raw: String, prompt: CorrectionPrompt? = nil, sourceRecordID: UUID? = nil) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            errorMessage = "Texto do arquivo vazio."
+            return
+        }
+        guard let targetPrompt = prompt ?? activePromptProvider?() else {
+            errorMessage = "Nenhum prompt ativo."
+            return
+        }
+
+        TextInserter.resetLastPaste()
+        lastTranscription = text
+        lastTranscriptionRecordID = sourceRecordID
+        lastLLMResult = nil
+        lastLLMPromptName = nil
+        applyPromptToLast(targetPrompt, deliveryMode: .copyToClipboardOnly)
+    }
+
+    /// Aplica um prompt específico na última transcrição.
     ///
     /// Se já existe uma correção LLM em andamento, ela é cancelada antes de
     /// iniciar a nova — evita que dois streams compitam pelo `lastLLMResult`
     /// e pelo clipboard.
-    func applyPromptToLast(_ prompt: CorrectionPrompt) {
+    func applyPromptToLast(
+        _ prompt: CorrectionPrompt,
+        deliveryMode: LLMDeliveryMode = .replaceLastPaste
+    ) {
         guard !lastTranscription.isEmpty else {
             errorMessage = "Nenhuma transcrição para processar."
             return
@@ -156,8 +360,16 @@ final class LLMCoordinator {
         let runID = UUID()
         llmCorrectionRunID = runID
 
-        // Re-salva o app em foco atual (pode ter mudado desde a transcrição)
-        TextInserter.saveFocusedApp()
+        // NÃO sobrescreve `TextInserter.previousApp` quando ele já aponta para o app
+        // de destino do ditado (evita sobrescrever com o próprio zspeak ao clicar no overlay).
+        // Só captura o app em foco se ainda não houver `previousApp` salvo e se não for o próprio zspeak.
+        if deliveryMode == .replaceLastPaste, TextInserter.previousApp == nil {
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            let selfPID = ProcessInfo.processInfo.processIdentifier
+            if let frontmost, frontmost.processIdentifier != selfPID {
+                TextInserter.previousApp = frontmost
+            }
+        }
 
         isApplyingPrompt = true
         errorMessage = nil
@@ -165,11 +377,9 @@ final class LLMCoordinator {
         lastLLMPromptName = prompt.name
         let originalID = lastTranscriptionRecordID
         let originalText = lastTranscription
+        let effectiveSystemPrompt = buildEffectiveSystemPrompt(for: prompt)
 
-        // maxTokens fixo em 1024 truncava silenciosamente textos longos
-        // (arquivo de 10 min): o LLM parava no meio da frase e o replace
-        // apagava o texto completo, colando só o truncado. Escala com o
-        // tamanho do input (~1 token ≈ 3 chars em PT-BR, com folga de 2×).
+        // Escala maxTokens com o tamanho do input para não truncar textos longos.
         let maxTokens = max(
             LLMGenerationProfile.correctionMaxTokens,
             (originalText.count * 2) / 3
@@ -190,7 +400,7 @@ final class LLMCoordinator {
             do {
                 let corrected = try await llmManager.correct(
                     text: originalText,
-                    systemPrompt: prompt.systemPrompt,
+                    systemPrompt: effectiveSystemPrompt,
                     maxTokens: maxTokens,
                     onPartial: { [weak self] partial in
                         Task { @MainActor in
@@ -204,25 +414,37 @@ final class LLMCoordinator {
                 if Task.isCancelled { return }
                 guard llmCorrectionRunID == runID else { return }
 
-                let trimmed = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = applyPostProcessing(to: corrected)
                 if !trimmed.isEmpty {
                     let selectedModel = await llmManager.selectedModel
-                    if accessibilityGranted {
-                        _ = await textInserter.replaceLastPaste(trimmed)
-                    } else {
+
+                    switch deliveryMode {
+                    case .replaceLastPaste:
+                        if accessibilityGranted {
+                            let replaced = await textInserter.replaceLastPaste(trimmed)
+                            if !replaced {
+                                textInserter.copyToClipboard(trimmed)
+                                errorMessage = "Não foi possível substituir automaticamente no app ativo. Texto corrigido copiado para o clipboard."
+                                logger.warning("applyPromptToLast: replaceLastPaste retornou false — fallback para clipboard")
+                            }
+                        } else {
+                            textInserter.copyToClipboard(trimmed)
+                            errorMessage = "Texto corrigido copiado para o clipboard. Ative Acessibilidade para substituir automaticamente."
+                        }
+                    case .copyToClipboardOnly:
                         textInserter.copyToClipboard(trimmed)
                     }
 
                     persistLLMResult?(
                         trimmed,
                         "LLM \(selectedModel.shortName): \(prompt.name)",
-                        TextInserter.previousApp?.localizedName,
+                        deliveryMode == .replaceLastPaste ? TextInserter.previousApp?.localizedName : nil,
                         originalID
                     )
 
                     lastLLMResult = trimmed
                     lastLLMPromptName = prompt.name
-                    logger.info("Prompt '\(prompt.name)' aplicado: \(trimmed.count) chars")
+                    logger.info("Prompt '\(prompt.name)' aplicado (\(String(describing: deliveryMode))): \(trimmed.count) chars")
                 } else {
                     errorMessage = "LLM retornou vazio."
                 }
@@ -230,7 +452,8 @@ final class LLMCoordinator {
                 logger.debug("applyPromptToLast cancelado")
             } catch {
                 if !Task.isCancelled && llmCorrectionRunID == runID {
-                    errorMessage = "Erro ao aplicar prompt: \(error.localizedDescription)"
+                    let friendly = ErrorMapper.friendlyMessage(for: error)
+                    errorMessage = "Erro ao aplicar prompt: \(friendly)"
                     logger.error("applyPromptToLast falhou: \(error.localizedDescription)")
                 }
             }
@@ -245,11 +468,6 @@ final class LLMCoordinator {
     }
 
     /// Cancela a correção em andamento sem aplicar o resultado.
-    ///
-    /// Chamado quando uma nova gravação começa: a correção antiga não pode
-    /// mais substituir o paste — o `lastPastedCount` já aponta para o texto da
-    /// NOVA gravação, e o replace tardio apagaria esse texto para colar a
-    /// correção do anterior.
     func cancelActiveCorrection() {
         guard llmCorrectionTask != nil || llmCorrectionRunID != nil else { return }
         llmCorrectionTask?.cancel()
@@ -259,6 +477,32 @@ final class LLMCoordinator {
         llmCorrectionRunID = nil
         isApplyingPrompt = false
         logger.info("cancelActiveCorrection: correção descartada por nova gravação")
+    }
+
+    // MARK: - Composição de Contexto e Pós-processamento
+
+    private func buildEffectiveSystemPrompt(for prompt: CorrectionPrompt) -> String {
+        let terms = vocabularyTermsProvider?() ?? []
+        let appContext = focusedAppContextProvider?()
+        let focusedName = appContext?.appName ?? TextInserter.previousApp?.localizedName
+        let isDev = appContext?.isDevContext ?? false
+
+        let context = LLMCorrectionContext(
+            promptID: prompt.id,
+            vocabularyTerms: terms,
+            focusedAppName: focusedName,
+            isDevContext: isDev
+        )
+        return LLMCorrectionManager.composeSystemPrompt(
+            basePrompt: prompt.systemPrompt,
+            context: context
+        )
+    }
+
+    private func applyPostProcessing(to rawOutput: String) -> String {
+        let sanitized = LLMCorrectionManager.sanitizedLLMOutput(rawOutput)
+        let withVocabulary = postProcessLLMOutput?(sanitized) ?? sanitized
+        return withVocabulary.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - Gerenciamento do modelo
@@ -275,7 +519,7 @@ final class LLMCoordinator {
         do {
             try await llmManager.downloadModel()
         } catch {
-            errorMessage = "Erro no download do modelo LLM: \(error.localizedDescription)"
+            errorMessage = "Erro no download do modelo LLM: \(ErrorMapper.friendlyMessage(for: error))"
             logger.error("Erro no download do modelo LLM: \(error.localizedDescription)")
         }
         return await llmManager.modelState
@@ -301,7 +545,7 @@ final class LLMCoordinator {
         do {
             try await llmManager.loadModel()
         } catch {
-            errorMessage = "Erro ao carregar modelo LLM: \(error.localizedDescription)"
+            errorMessage = "Erro ao carregar modelo LLM: \(ErrorMapper.friendlyMessage(for: error))"
             logger.error("Erro ao carregar modelo LLM: \(error.localizedDescription)")
         }
         return await llmManager.modelState
@@ -317,7 +561,7 @@ final class LLMCoordinator {
                 do {
                     try await manager.loadModel()
                 } catch {
-                    self?.errorMessage = "Erro ao preparar Modo Prompt: \(error.localizedDescription)"
+                    self?.errorMessage = "Erro ao preparar Modo Prompt: \(ErrorMapper.friendlyMessage(for: error))"
                     logger.error("preloadAndKeepAlive falhou: \(error.localizedDescription)")
                 }
             }

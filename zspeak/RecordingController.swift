@@ -54,6 +54,10 @@ final class RecordingController {
     var lastTranscription: String = ""
     var liveTranscriptionPreview: String = ""
     var lastTranscriptionRecordID: UUID?
+    /// Latência medida entre o press do atalho e o 1º sample da captura (ms).
+    private(set) var lastCaptureStartLatencyMs: Int?
+    /// Latência medida da transcrição ASR no último ditado (ms).
+    private(set) var lastTranscriptionLatencyMs: Int?
     /// Exposto para leitura direta pelo façade — o setter é compartilhado via
     /// `reportError` (`AppState` observa e espelha no `errorMessage` público).
     var errorMessage: String? {
@@ -72,12 +76,20 @@ final class RecordingController {
         state == .preparing || state == .recording
     }
 
+    /// Duração decorrida (em segundos) desde o primeiro sample da gravação atual.
+    var currentRecordingDuration: TimeInterval {
+        guard state == .recording, let startedAt = recordingStartedAt else { return 0 }
+        return max(0, Date().timeIntervalSince(startedAt))
+    }
+
     // MARK: - Dependências injetadas
 
     let microphoneManager: MicrophoneManager
     private let audioCapture: any AudioCapturing
     private let transcriber: any Transcribing
     private let textInserter: any TextInserting
+    @ObservationIgnored
+    private let userDefaults: UserDefaults
     private let includesSystemAudio: @MainActor () -> Bool
     private let includesMicrophone: @MainActor () -> Bool
     private let setRecordingSource: @MainActor (Bool) -> Void
@@ -86,6 +98,8 @@ final class RecordingController {
     /// - `applyVocabularyReplacements`: pós-transcrição, aplica substituições alias→term.
     /// - `shouldDeferInsertionAfterTranscription`: quando true, não cola/copia a
     ///   transcrição bruta; deixa o Modo Prompt inserir apenas o resultado da LLM.
+    /// - `shouldRunLivePreview`: decide se o preview ao vivo deve rodar durante a sessão.
+    /// - `autoPolishTranscription`: polimento automático opcional via LLM em ditados longos.
     /// - `persistTranscription`: persiste o record no histórico e retorna o UUID gerado.
     var applyVocabularyReplacements: (@MainActor (String) -> String)?
     /// Trim de fala pré-ASR. `nil` (default) usa o gate RMS (`SpeechSampleTrimmer`);
@@ -93,11 +107,18 @@ final class RecordingController {
     /// quando o modelo está indisponível ou não encontra fala confiável.
     var trimSpeechForASR: (@Sendable ([Float]) async -> SpeechTrimResult)?
     var shouldDeferInsertionAfterTranscription: (@MainActor () -> Bool)?
+    var shouldRunLivePreview: (@MainActor () -> Bool)?
+    var autoPolishTranscription: (@MainActor (_ text: String, _ duration: TimeInterval, _ recordID: UUID?, _ targetAppName: String?) async -> String?)?
     var persistTranscription: (@MainActor (_ text: String, _ modelName: String, _ duration: Double, _ targetAppName: String?, _ samples: [Float]?) -> UUID?)?
     /// Chamado no início de cada gravação. O `AppState` usa para cancelar uma
     /// correção LLM em andamento — o replace tardio dela apagaria o texto da
     /// gravação nova (o alvo do backspace mudou).
     var onRecordingWillStart: (@MainActor () -> Void)?
+    /// Notifica o façade quando a gravação encerra (stop ou cancel) para limpar
+    /// estados transitórios como confirmação pendente de duplo ESC.
+    var onRecordingEnded: (@MainActor () -> Void)?
+    /// Notifica o façade quando o usuário troca a fonte de gravação (ex.: `⌃⌥A`).
+    var onRecordingSourceChanged: (@MainActor (_ label: String) -> Void)?
 
     // MARK: - Tasks internas
 
@@ -135,6 +156,7 @@ final class RecordingController {
         transcriber: any Transcribing,
         textInserter: any TextInserting,
         microphoneManager: MicrophoneManager,
+        userDefaults: UserDefaults = .standard,
         includesSystemAudio: @escaping @MainActor () -> Bool = { false },
         includesMicrophone: @escaping @MainActor () -> Bool = { true },
         setRecordingSource: @escaping @MainActor (Bool) -> Void = { _ in }
@@ -143,6 +165,7 @@ final class RecordingController {
         self.transcriber = transcriber
         self.textInserter = textInserter
         self.microphoneManager = microphoneManager
+        self.userDefaults = userDefaults
         self.includesSystemAudio = includesSystemAudio
         self.includesMicrophone = includesMicrophone
         self.setRecordingSource = setRecordingSource
@@ -157,7 +180,7 @@ final class RecordingController {
             await warmUpAudioCapture()
             isModelReady = true
         } catch {
-            errorMessage = "Erro ao carregar modelos: \(error.localizedDescription)"
+            errorMessage = "Erro ao carregar modelos: \(ErrorMapper.friendlyMessage(for: error))"
         }
     }
 
@@ -225,6 +248,7 @@ final class RecordingController {
         guard state == .recording else {
             setRecordingSource(targetSystem)
             sourceSelectionRevision += 1
+            onRecordingSourceChanged?(recordingSourceLabel)
             Task { await warmUpAudioCapture() }
             return
         }
@@ -259,9 +283,10 @@ final class RecordingController {
                 setRecordingSource(targetSystem)
                 sourceSelectionRevision += 1
                 errorMessage = nil
+                onRecordingSourceChanged?(recordingSourceLabel)
             } catch {
                 guard !Task.isCancelled, recordingSessionID == sessionID else { return }
-                errorMessage = "Não foi possível trocar a fonte: \(error.localizedDescription)"
+                errorMessage = "Não foi possível trocar a fonte: \(ErrorMapper.friendlyMessage(for: error))"
             }
             if state == .recording, let sessionID, recordingSessionID == sessionID {
                 monitorCapture(sessionID: sessionID, startupGrace: .seconds(Self.firstSampleTimeoutSeconds))
@@ -289,11 +314,12 @@ final class RecordingController {
         state = .idle
         recordingTask = nil
         taskToCancel?.cancel()
+        onRecordingEnded?()
         Task {
             await taskToCancel?.value
             guard recordingSessionID == sessionID else { return }
             _ = await audioCapture.stop()
-            await cancelLiveTranscription()
+            await cancelLiveTranscriptionImmediately()
             recordingSessionID = nil
             // Repreparar engine para economizar cold start na próxima gravação.
             await warmUpAudioCapture()
@@ -305,7 +331,7 @@ final class RecordingController {
     private func startRecording() {
         guard isModelReady else {
             logger.error("startRecording: modelo não pronto")
-            errorMessage = "Modelo ainda carregando, aguarde..."
+            errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.asrModelNotReady)
             return
         }
 
@@ -326,6 +352,7 @@ final class RecordingController {
         recordingIncludesSystemAudio = sessionIncludesSystemAudio
         recordingIncludesMicrophone = sessionIncludesMicrophone
         recordingStartedAt = nil
+        lastCaptureStartLatencyMs = nil
         errorMessage = nil
         TextInserter.saveFocusedApp()
         liveTranscriptionPreview = ""
@@ -348,11 +375,12 @@ final class RecordingController {
                 guard self.state == .preparing else { return }
                 guard self.recordingSessionID == sessionID else { return }
                 self.recordingStartedAt = Date()
+                let elapsed = (CFAbsoluteTimeGetCurrent() - tStartRec) * 1000
+                self.lastCaptureStartLatencyMs = max(0, Int(elapsed.rounded()))
                 self.state = .recording
                 if self.playRecordingSounds {
                     self.startChime?.play()
                 }
-                let elapsed = (CFAbsoluteTimeGetCurrent() - tStartRec) * 1000
                 logger.info("t=\(String(format: "%.0f", elapsed), privacy: .public)ms 1º sample → .recording + chime")
             }
         }
@@ -495,10 +523,15 @@ final class RecordingController {
     private func stopRecording() {
         captureMonitoringTask?.cancel()
         captureMonitoringTask = nil
+        onRecordingEnded?()
         let taskToStop = recordingTask
         let sessionID = recordingSessionID
+        let focusedBundleID = TextInserter.previousApp?.bundleIdentifier
+        let focusedAppName = TextInserter.previousApp?.localizedName
         let vocabularyScope: VocabularyEntryContext = FocusedAppContext.categories(
-            forBundleID: TextInserter.previousApp?.bundleIdentifier
+            forBundleID: focusedBundleID,
+            appName: focusedAppName,
+            defaults: userDefaults
         ).contains(.dev) ? .dev : .global
         state = .processing
 
@@ -510,7 +543,9 @@ final class RecordingController {
                 }
 
                 let samples = await audioCapture.stop()
-                _ = await finishLiveTranscription()
+                // Encerra o live preview de forma não-bloqueante: o preview será
+                // descartado em favor do batch final, então não deve travar VAD/ASR.
+                await cancelLiveTranscriptionImmediately()
                 if recordingSessionID == sessionID {
                     recordingSessionID = nil
                 }
@@ -540,23 +575,20 @@ final class RecordingController {
                     // Feedback explícito: antes o descarte era silencioso e o
                     // usuário via a waveform mexer sem receber texto nenhum.
                     if samples.count > 16_000 {
-                        errorMessage = "Nenhuma fala detectada na gravação."
+                        errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.noSpeechDetected)
                     }
                     await warmUpAudioCapture()
                     return
                 }
 
-                // O ASR do FluidAudio exige >= 1 s de áudio e se beneficia de
-                // silêncio genuíno nas bordas em falas curtas. Sem o padding,
-                // qualquer fala contínua entre 0,2 e 1,0 s falhava com
-                // `invalidAudioData` e o texto era perdido.
+                // Mantém boundary padding de 250ms SEMPRE ligado no ditado (inclusive >8s)
+                // para proteger ataque/final de fala após o trim do VAD.
                 let asrSamples = AudioFileTranscriber.prepareSamplesForASR(
                     trimResult.samples,
-                    addBoundaryPadding: AudioFileTranscriber.shouldApplyPlainBoundaryPadding(
-                        sampleCount: trimResult.samples.count
-                    )
+                    addBoundaryPadding: true
                 )
 
+                let asrStartedAt = CFAbsoluteTimeGetCurrent()
                 let rawText = try await PerfSignposter.measure(.asrTranscribe, metadata: [
                     "source": recordingIncludesSystemAudio ? "microphone_and_system" : "microphone",
                     "samples_in": "\(samples.count)",
@@ -565,6 +597,7 @@ final class RecordingController {
                 ]) {
                     try await transcriber.transcribe(asrSamples, vocabularyScope: vocabularyScope)
                 }
+                lastTranscriptionLatencyMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - asrStartedAt) * 1000).rounded()))
 
                 // Aplica vocabulário customizado (substituições alias → term) via hook
                 let text = applyVocabularyReplacements?(rawText) ?? rawText
@@ -576,31 +609,43 @@ final class RecordingController {
                     return
                 }
 
+                let durationSeconds = Double(samples.count) / 16000.0
                 lastTranscription = text
                 let newID = persistTranscription?(
                     text,
                     Transcriber.modelName,
-                    Double(samples.count) / 16000.0,
-                    TextInserter.previousApp?.localizedName,
+                    durationSeconds,
+                    focusedAppName,
                     samples
                 )
                 lastTranscriptionRecordID = newID
 
                 let shouldDeferInsertion = shouldDeferInsertionAfterTranscription?() ?? false
+                var textToDeliver = text
+                if !shouldDeferInsertion,
+                   let polished = await autoPolishTranscription?(text, durationSeconds, newID, focusedAppName),
+                   !polished.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    textToDeliver = polished
+                }
+
                 if shouldDeferInsertion {
                     // Modo Prompt: não cola a transcrição bruta. Zera o contador
                     // para o LLM inserir direto o primeiro resultado, sem apagar
                     // um paste antigo por engano.
-                    TextInserter.lastPastedCount = 0
+                    TextInserter.resetLastPaste()
                     logger.info("Modo Prompt ativo: transcrição bruta não será inserida antes da LLM")
+                } else if TextInserter.isClipboardOnlyMode(userDefaults: userDefaults) {
+                    // Preferência explícita "Apenas copiar para o clipboard": não simula ⌘V
+                    // e não exige permissão de Acessibilidade.
+                    textInserter.copyOnly(textToDeliver)
                 } else if accessibilityGranted {
-                    let inserted = await textInserter.insert(text)
+                    let inserted = await textInserter.insert(textToDeliver)
                     if !inserted {
-                        textInserter.copyToClipboard(text)
-                        errorMessage = "Falha ao inserir automaticamente. Texto copiado para o clipboard."
+                        textInserter.copyOnly(textToDeliver)
+                        errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.pasteFailedCopiedToClipboard)
                     }
                 } else {
-                    textInserter.copyToClipboard(text)
+                    textInserter.copyOnly(textToDeliver)
                     errorMessage = "Transcrição copiada para o clipboard. Ative Acessibilidade para colar automaticamente."
                 }
 
@@ -609,16 +654,30 @@ final class RecordingController {
                 await warmUpAudioCapture()
             } catch {
                 state = .idle
-                await cancelLiveTranscription()
-                errorMessage = "Erro na transcricao: \(error.localizedDescription)"
+                await cancelLiveTranscriptionImmediately()
+                errorMessage = "Erro na transcrição: \(ErrorMapper.friendlyMessage(for: error))"
                 await warmUpAudioCapture()
             }
         }
     }
 
+    private func isLivePreviewEnabledForCurrentSession() -> Bool {
+        if let shouldRunLivePreview {
+            return shouldRunLivePreview()
+        }
+        return TrayLivePreview.isEnabled(defaults: userDefaults)
+            || userDefaults.bool(forKey: "overlayResultExpanded")
+    }
+
     private func prepareLiveTranscriptionIfNeeded(sessionID: UUID) -> (@Sendable ([Float]) -> Void)? {
+        TextInserter.resetLastPaste()
+        guard isLivePreviewEnabledForCurrentSession() else {
+            liveTranscriptionSessionID = nil
+            liveAudioPipe = nil
+            return nil
+        }
+
         let pipe = LiveAudioChunkPipe()
-        TextInserter.lastPastedCount = 0
         liveTranscriptionSessionID = sessionID
         liveAudioPipe = pipe
 
@@ -635,6 +694,7 @@ final class RecordingController {
                 // best-effort por definição — pode ceder CPU.
                 let pumpTask = Task(priority: .utility) { [pipe, liveSession] in
                     for await samples in pipe.stream {
+                        if Task.isCancelled { break }
                         await liveSession.append(samples)
                     }
                 }
@@ -642,7 +702,7 @@ final class RecordingController {
                 await MainActor.run {
                     guard let self, self.liveTranscriptionSessionID == sessionID else {
                         pumpTask.cancel()
-                        Task { await liveSession.cancel() }
+                        Task { await liveSession.cancelImmediately() }
                         return
                     }
                     self.liveTranscriptionSession = liveSession
@@ -670,50 +730,32 @@ final class RecordingController {
         liveTranscriptionPreview = trimmed
     }
 
-    private func finishLiveTranscription() async -> String? {
+    /// Encerra o live preview de forma não-bloqueante via `cancelImmediately()`:
+    /// fecha o pipe, cancela pump/start pendentes e dispara `cancelImmediately()`
+    /// sem aguardar inferência CoreML em voo que seria descartada.
+    private func cancelLiveTranscriptionImmediately() async {
         liveAudioPipe?.finish()
+        let startTask = liveTranscriptionStartTask
+        let pumpTask = liveAudioPumpTask
+        let session = liveTranscriptionSession
 
-        guard liveTranscriptionSession != nil || liveAudioPumpTask != nil else {
-            liveTranscriptionStartTask?.cancel()
-            liveTranscriptionStartTask = nil
-            liveTranscriptionSessionID = nil
-            liveAudioPipe = nil
-            return nil
-        }
-
-        await liveTranscriptionStartTask?.value
+        // Limpa sessionID antes de qualquer suspensão para descartar entregas tardias.
+        liveTranscriptionSessionID = nil
+        liveTranscriptionSession = nil
         liveTranscriptionStartTask = nil
-        guard let liveTranscriptionSession else { return nil }
-        // Fecha o preview ANTES de drenar o pipe. A cauda já foi preservada
-        // por audioCapture.stop(); só o batch final precisa transcrevê-la.
-        // Drenar primeiro disparava previews extras enquanto o usuário esperava.
-        defer {
-            liveAudioPumpTask = nil
-            liveAudioPipe = nil
-        }
-        do {
-            let text = try await liveTranscriptionSession.finish()
-            await liveAudioPumpTask?.value
-            return text
-        } catch {
-            await liveAudioPumpTask?.value
-            logger.error("finishLiveTranscription: falhou (\(error.localizedDescription, privacy: .public))")
-            return nil
+        liveAudioPumpTask = nil
+        liveAudioPipe = nil
+
+        startTask?.cancel()
+        pumpTask?.cancel()
+
+        if let session {
+            await session.cancelImmediately()
         }
     }
 
     private func cancelLiveTranscription() async {
-        liveAudioPipe?.finish()
-        guard liveTranscriptionSession != nil || liveAudioPumpTask != nil else {
-            liveTranscriptionStartTask?.cancel()
-            clearLiveTranscriptionState()
-            return
-        }
-
-        await liveTranscriptionStartTask?.value
-        liveTranscriptionStartTask = nil
-        await liveTranscriptionSession?.cancel()
-        await liveAudioPumpTask?.value
+        await cancelLiveTranscriptionImmediately()
         clearLiveTranscriptionState()
     }
 
@@ -769,6 +811,6 @@ final class RecordingController {
     }
 
     private var playRecordingSounds: Bool {
-        UserDefaults.standard.bool(forKey: SettingsKey.playRecordingSounds)
+        userDefaults.bool(forKey: SettingsKey.playRecordingSounds)
     }
 }

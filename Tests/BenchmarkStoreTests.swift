@@ -579,7 +579,11 @@ struct BenchmarkStoreTests {
         let benchmarkDir = tmpDir.appendingPathComponent("benchmark", isDirectory: true)
         try FileManager.default.createDirectory(at: benchmarkDir, withIntermediateDirectories: true)
 
-        let historyStore = TranscriptionStore(baseDirectory: historyDir)
+        let isolatedDefaults = TestUserDefaults(prefix: "com.zspeak.tests.bench.limit")
+        defer { isolatedDefaults.cleanup() }
+        let historyStore = TranscriptionStore(baseDirectory: historyDir, userDefaults: isolatedDefaults.defaults)
+        // Drena o cleanupOrphanAudioFiles() enfileirado no init antes de gravar WAVs diretamente no disco.
+        StorePersistQueue.shared(forFileAt: historyDir.appendingPathComponent("history.json")).sync { }
         for index in 0..<25 {
             let fileName = "history-\(index).wav"
             try placeWAV(in: historyDir, fileName: fileName)
@@ -650,5 +654,128 @@ struct BenchmarkStoreTests {
 
         // Segundo import não deve duplicar (mesmo audioFileName já existe no audio/)
         #expect(benchmarkStore.fixtures.count == 1)
+    }
+
+    // MARK: - Regressão de boot, higiene de órfãos e revisão explícita
+
+    @Test("Regressão boot: importFromHistory antes de loadFixturesAsync não sobrescreve fixtures.json")
+    func testImportFromHistoryBeforeAsyncLoadPreservesExistingFixtures() async throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let historyDir = tmpDir.appendingPathComponent("history", isDirectory: true)
+        try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
+        let benchmarkDir = tmpDir.appendingPathComponent("benchmark", isDirectory: true)
+        try FileManager.default.createDirectory(at: benchmarkDir, withIntermediateDirectories: true)
+
+        // 1. Popula 2 fixtures preexistentes no disco
+        try placeWAV(in: benchmarkDir, fileName: "existing-1.wav")
+        try placeWAV(in: benchmarkDir, fileName: "existing-2.wav")
+        let initialStore = BenchmarkStore(baseDirectory: benchmarkDir)
+        initialStore.addFixture(name: "Existente 1", expectedText: "texto 1", audioFileName: "existing-1.wav", duration: 1.0)
+        initialStore.addFixture(name: "Existente 2", expectedText: "texto 2", audioFileName: "existing-2.wav", duration: 1.5)
+        // Drena persistência antes de simular restart
+        _ = initialStore.audioURL(for: initialStore.fixtures[0])
+
+        // 2. Cria um novo registro no histórico
+        let isolatedDefaults = TestUserDefaults(prefix: "com.zspeak.tests.bench.boot")
+        defer { isolatedDefaults.cleanup() }
+        let historyStore = TranscriptionStore(baseDirectory: historyDir, userDefaults: isolatedDefaults.defaults)
+        historyStore.addRecord(text: "novo ditado no boot", modelName: "Test", duration: 1.2, targetAppName: nil, samples: [0.1, 0.2, 0.3])
+
+        // 3. Simula ZSpeakApp.init(): BenchmarkStore com deferLoad=true recebe importFromHistory ANTES de loadFixturesAsync()
+        let rebootedStore = BenchmarkStore(baseDirectory: benchmarkDir, deferLoad: true)
+        let imported = rebootedStore.importFromHistory(historyStore: historyStore)
+
+        #expect(imported == 1)
+        #expect(rebootedStore.fixtures.count == 3)
+        let texts = Set(rebootedStore.fixtures.map(\.expectedText))
+        #expect(texts == Set(["texto 1", "texto 2", "novo ditado no boot"]))
+
+        // 4. Recarrega do disco e confirma que nada foi perdido
+        await rebootedStore.loadFixturesAsync()
+        let reloaded = BenchmarkStore(baseDirectory: benchmarkDir)
+        #expect(reloaded.fixtures.count == 3)
+    }
+
+    @Test("cleanupOrphanAudioFiles remove WAVs órfãos e preserva os referenciados")
+    func testCleanupOrphanAudioFilesRemovesUnreferencedWAVs() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        try placeWAV(in: tmpDir, fileName: "referenced.wav")
+        try placeWAV(in: tmpDir, fileName: "orphan-1.wav")
+        try placeWAV(in: tmpDir, fileName: "orphan-2.wav")
+
+        let store = makeStore(in: tmpDir)
+        store.addFixture(name: "Válida", expectedText: "ok", audioFileName: "referenced.wav", duration: 1.0)
+        _ = store.audioURL(for: store.fixtures[0])
+
+        // Simula chamada em instância lazy (deferLoad=true) para garantir load antes do cleanup
+        let lazyStore = BenchmarkStore(baseDirectory: tmpDir, deferLoad: true)
+        let statsBefore = lazyStore.orphanAudioFilesStats()
+        #expect(statsBefore.count == 2)
+        #expect(statsBefore.totalBytes > 0)
+
+        let removed = lazyStore.cleanupOrphanAudioFiles()
+        #expect(removed == 2)
+        #expect(lazyStore.orphanAudioFilesStats().count == 0)
+
+        let audioDir = tmpDir.appendingPathComponent("audio", isDirectory: true)
+        #expect(FileManager.default.fileExists(atPath: audioDir.appendingPathComponent("referenced.wav").path))
+        #expect(!FileManager.default.fileExists(atPath: audioDir.appendingPathComponent("orphan-1.wav").path))
+        #expect(!FileManager.default.fileExists(atPath: audioDir.appendingPathComponent("orphan-2.wav").path))
+    }
+
+    @Test("Revisão explícita: importFromHistory entra não revisado; markReviewed/promoteFromHistory e onlyReviewed")
+    func testExplicitReviewFlowForBenchmarkFixtures() async throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let historyDir = tmpDir.appendingPathComponent("history", isDirectory: true)
+        try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
+        let benchmarkDir = tmpDir.appendingPathComponent("benchmark", isDirectory: true)
+        try FileManager.default.createDirectory(at: benchmarkDir, withIntermediateDirectories: true)
+
+        let isolatedDefaults = TestUserDefaults(prefix: "com.zspeak.tests.bench.review")
+        defer { isolatedDefaults.cleanup() }
+        let historyStore = TranscriptionStore(baseDirectory: historyDir, userDefaults: isolatedDefaults.defaults)
+        historyStore.addRecord(text: "paste arquitetural", modelName: "Test", duration: 1.0, targetAppName: nil, samples: [0.1, 0.2])
+        historyStore.addRecord(text: "WeSpeaker local", modelName: "Test", duration: 1.0, targetAppName: nil, samples: [0.3, 0.4])
+
+        let store = BenchmarkStore(baseDirectory: benchmarkDir)
+        let imported = store.importFromHistory(historyStore: historyStore, limit: 1)
+        #expect(imported == 1)
+
+        // Importado do histórico entra como NÃO revisado (não vira gabarito definitivo automaticamente)
+        let unreviewed = try #require(store.fixtures.first)
+        #expect(store.isReviewed(unreviewed) == false)
+        #expect(store.reviewedFixtures.isEmpty)
+        #expect(store.unreviewedFixtures.count == 1)
+
+        // Promove explicitamente o outro registro já com texto revisado
+        let otherRecord = try #require(historyStore.records.last)
+        let promoted = try #require(store.promoteFromHistory(
+            record: otherRecord,
+            historyStore: historyStore,
+            reviewedExpectedText: "parte arquitetural"
+        ))
+        #expect(store.isReviewed(promoted) == true)
+        #expect(store.reviewedFixtures.count == 1)
+
+        // Avaliando apenas revisadas, ignora o texto ASR cru não revisado
+        let summaryOnlyReviewed = await store.evaluateProfile(name: "revisadas", onlyReviewed: true) { _ in
+            "parte arquitetural"
+        }
+        #expect(summaryOnlyReviewed.fixtureCount == 1)
+        #expect(summaryOnlyReviewed.averageWordErrorRate == 0)
+
+        // Marca a primeira como revisada com texto corrigido e verifica persistência
+        store.markReviewed(fixtureID: unreviewed.id, expectedText: "zspeak local")
+        #expect(store.isReviewed(unreviewed) == true)
+
+        let reloaded = BenchmarkStore(baseDirectory: benchmarkDir)
+        #expect(reloaded.reviewedFixtures.count == 2)
+        #expect(reloaded.fixtures.first { $0.id == unreviewed.id }?.expectedText == "zspeak local")
     }
 }

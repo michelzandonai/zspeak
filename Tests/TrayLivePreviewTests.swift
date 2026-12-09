@@ -109,8 +109,9 @@ struct TrayLivePreviewTests {
 
     @Test("Defaults: habilitado por padrão, largura com default e piso")
     func defaultsGates() {
-        let defaults = UserDefaults(suiteName: "tray-live-preview-tests")!
-        defaults.removePersistentDomain(forName: "tray-live-preview-tests")
+        let isolated = TestUserDefaults(prefix: "tray-live-preview-tests")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
 
         #expect(TrayLivePreview.isEnabled(defaults: defaults))
         #expect(TrayLivePreview.maxWidth(defaults: defaults) == TrayLivePreview.defaultMaxWidth)
@@ -124,7 +125,15 @@ struct TrayLivePreviewTests {
         // Valor absurdo cai no piso — nem o placeholder caberia abaixo dele.
         defaults.set(40.0, forKey: TrayLivePreview.maxWidthDefaultsKey)
         #expect(TrayLivePreview.maxWidth(defaults: defaults) == TrayLivePreview.minimumMaxWidth)
+    }
 
-        defaults.removePersistentDomain(forName: "tray-live-preview-tests")
+    @Test("Badge de aviso aparece no selo ZS quando há erro recente em idle")
+    func warningBadgeInIdle() {
+        let badge = TrayLivePreview.compactBadge(state: .idle, hasWarning: true)
+        #expect(badge.text == "ZS")
+        #expect(badge.symbolName == "exclamationmark.triangle.fill")
+        #expect(badge.isWarningBadge)
+        #expect(badge.length == TrayLivePreview.compactBadgeLength)
+        #expect(TrayLivePreview.accessibilityLabel(for: .idle, hasWarning: true).contains("erro recente"))
     }
 }

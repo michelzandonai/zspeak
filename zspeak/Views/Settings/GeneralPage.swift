@@ -19,11 +19,16 @@ enum PasteMode: String, CaseIterable, Identifiable {
 
 /// Página Geral — toggles amplos que afetam o app inteiro.
 struct GeneralPage: View {
-    @AppStorage("pasteMode") private var pasteModeRaw: String = PasteMode.instant.rawValue
+    @Environment(TranscriptionStore.self) private var store: TranscriptionStore?
+
+    @AppStorage(TextInserter.pasteModeKey) private var pasteModeRaw: String = PasteMode.instant.rawValue
+    @AppStorage(TextInserter.keepTranscriptionInClipboardKey) private var keepTranscriptionInClipboard: Bool = false
     @AppStorage("playRecordingSounds") private var playRecordingSounds: Bool = false
     @AppStorage("showOverlayLatency") private var showOverlayLatency: Bool = false
     // Mesma chave/default de TrayLivePreview.isEnabled (ausente = ligado).
     @AppStorage(TrayLivePreview.enabledDefaultsKey) private var trayModeEnabled: Bool = true
+    @AppStorage(TranscriptionStoreRetention.limitKey) private var historyRetentionLimit: Int = TranscriptionStoreRetention.defaultLimit
+    @AppStorage(TranscriptionStoreRetention.audioLimitKey) private var historyAudioRetentionLimit: Int = TranscriptionStoreRetention.defaultAudioLimit
 
     private var pasteMode: Binding<PasteMode> {
         Binding(
@@ -50,10 +55,47 @@ struct GeneralPage: View {
                 } label: {
                     ZSRowLabel("Após a transcrição", systemImage: "doc.on.clipboard.fill", color: .blue)
                 }
+
+                Toggle(isOn: $keepTranscriptionInClipboard) {
+                    ZSRowLabel(
+                        "Sempre manter transcrição no clipboard",
+                        systemImage: "clipboard.fill",
+                        color: .teal,
+                        subtitle: "Não restaura o clipboard anterior após colar"
+                    )
+                }
             } header: {
                 Text("Inserção de texto")
             } footer: {
-                Text("\"Colar automaticamente\" simula ⌘+V no app ativo (precisa de Acessibilidade). \"Apenas copiar\" deixa o texto no clipboard para você colar quando quiser.")
+                Text("\"Colar automaticamente\" simula ⌘+V no app ativo (precisa de Acessibilidade). Se o campo focado não for editável ou a opção acima estiver ligada, o texto permanece no clipboard para ⌘V manual.")
+            }
+
+            Section {
+                Picker(selection: $historyRetentionLimit) {
+                    ForEach(TranscriptionStoreRetention.options, id: \.self) { limit in
+                        Text(TranscriptionStoreRetention.label(for: limit)).tag(limit)
+                    }
+                } label: {
+                    ZSRowLabel("Histórico de texto", systemImage: "text.bubble.fill", color: .cyan, subtitle: "Registros leves salvos em history.json")
+                }
+                .onChange(of: historyRetentionLimit) { _, _ in
+                    store?.applyRetentionLimit()
+                }
+
+                Picker(selection: $historyAudioRetentionLimit) {
+                    ForEach(TranscriptionStoreRetention.audioOptions, id: \.self) { limit in
+                        Text(TranscriptionStoreRetention.audioLabel(for: limit)).tag(limit)
+                    }
+                } label: {
+                    ZSRowLabel("Áudios WAV salvos", systemImage: "waveform.circle.fill", color: .purple, subtitle: "Rotação independente do histórico de texto")
+                }
+                .onChange(of: historyAudioRetentionLimit) { _, _ in
+                    store?.applyRetentionLimit()
+                }
+            } header: {
+                Text("Retenção e armazenamento")
+            } footer: {
+                Text("Os textos permanecem buscáveis mesmo depois que os WAVs antigos são rotacionados para economizar espaço em disco.")
             }
 
             Section {

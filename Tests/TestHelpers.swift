@@ -25,6 +25,7 @@ func waitUntil(
         if await condition() { return }
         try await Task.sleep(for: interval)
     }
+    if await condition() { return }
     Issue.record("Timeout: condição não foi satisfeita em \(timeout)")
 }
 
@@ -40,6 +41,7 @@ func waitUntilOnMain(
         if condition() { return }
         try await Task.sleep(for: interval)
     }
+    if condition() { return }
     Issue.record("Timeout: condição não foi satisfeita em \(timeout)")
 }
 
@@ -143,6 +145,45 @@ func withRealAudioDevice<T>(
     await RealAudioDeviceLock.shared.acquire()
     defer {
         Task { await RealAudioDeviceLock.shared.release() }
+    }
+    return try await body()
+}
+
+// MARK: - Exclusão mútua de estado estático do TextInserter / NSPasteboard.general
+
+/// Mutex global para testes que leem ou alteram propriedades estáticas de `TextInserter`
+/// (`clipboardRestoreDelay`, `pendingClipboardRestore`, `lastPastedCount`, `previousApp`)
+/// ou `NSPasteboard.general`. `.serialized` só serializa dentro da mesma `@Suite`;
+/// suítes distintas rodam em paralelo no Swift Testing e precisam deste lock.
+actor TextInserterTestLock {
+    static let shared = TextInserterTestLock()
+    private var isHeld = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !isHeld {
+            isHeld = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            isHeld = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
+func withTextInserterLock<T>(
+    isolation: isolated (any Actor)? = #isolation,
+    _ body: () async throws -> T
+) async rethrows -> T {
+    await TextInserterTestLock.shared.acquire()
+    defer {
+        Task { await TextInserterTestLock.shared.release() }
     }
     return try await body()
 }

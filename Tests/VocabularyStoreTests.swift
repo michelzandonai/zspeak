@@ -31,7 +31,8 @@ struct VocabularyStoreTests {
         #expect(store.entries.count > 4)
 
         let claude = try #require(store.entries.first { $0.term == "Claude Code" })
-        #expect(claude.aliases == ["cloud code"])
+        #expect(claude.aliases.contains("cloud code"))
+        #expect(claude.aliases.contains("Clot Code"))
         #expect(claude.isEnabled == true)
         #expect(claude.weight == 10.0)
 
@@ -43,6 +44,37 @@ struct VocabularyStoreTests {
         #expect(gitPull.isEnabled == true)
         #expect(gitPull.context == .dev)
         #expect(claude.context == .global)
+
+        // Novos termos reais semeados na v8
+        let zspeak = try #require(store.entries.first { $0.term == "zspeak" })
+        #expect(zspeak.context == .global)
+        #expect(zspeak.aliases.contains("Zpeak"))
+        #expect(zspeak.aliases.contains("WeSpeaker"))
+        #expect(zspeak.aliases.contains("z-speak"))
+
+        #expect(store.entries.contains { $0.term == "Parakeet Ultra" })
+        #expect(!store.entries.contains { $0.term == "Parakeet TDT" })
+        #expect(store.entries.contains { $0.term == "Antigravity" && $0.aliases.contains("anti-gravity") })
+        #expect(store.entries.contains { $0.term == "Swarm" && $0.aliases.contains("suarme") })
+        #expect(store.entries.contains { $0.term == "MCP" })
+        #expect(store.entries.contains { $0.term == "cache" && $0.aliases.contains("cash") })
+        #expect(store.entries.contains { $0.term == "Design System" && $0.aliases.contains("design City") })
+        #expect(store.entries.contains { $0.term == "Nano Banana" && $0.aliases.contains("nono banana") })
+
+        // Termos tóxicos removidos de .global na v8
+        #expect(!store.entries.contains { $0.term == "paste" })
+        #expect(!store.entries.contains { $0.term == "Microphone" })
+        #expect(!store.entries.contains { $0.term == "WeSpeaker" })
+        #expect(!store.entries.contains { $0.term == "notarização" })
+        #expect(!store.entries.contains { $0.term == "diarização" })
+        #expect(!store.entries.contains { $0.term == "latência" })
+        #expect(!store.entries.contains { $0.term == "speaker" })
+
+        // Jargão técnico legítimo movido para .dev
+        for devTerm in ["main", "remote", "prompt", "ANE", "pyannote", "VADManager", "MenuBarExtra", "NSPasteboard", "RTFx", "WER", "CER", "HEAD", "OPUS", "WAV"] {
+            let entry = try #require(store.entries.first { $0.term == devTerm }, "Esperado \(devTerm)")
+            #expect(entry.context == .dev, "\(devTerm) deveria estar em .dev")
+        }
 
         let branch = try #require(store.entries.first { $0.term == "branch" })
         #expect(branch.aliases.isEmpty)
@@ -67,7 +99,6 @@ struct VocabularyStoreTests {
         #expect(llm.aliases.contains("l l m"))
 
         #expect(store.entries.contains { $0.term == "FluidAudio" })
-        #expect(store.entries.contains { $0.term == "Parakeet TDT" })
         #expect(store.entries.contains { $0.term == "Silero VAD" })
         #expect(store.entries.contains { $0.term == "macOS" })
 
@@ -92,18 +123,18 @@ struct VocabularyStoreTests {
         #expect(store.entries.contains { $0.term == "branch stage" } == false)
     }
 
-    @Test("addEntry adiciona ao final")
+    @Test("addEntry adiciona novo termo ao final")
     func testAddEntryAppendsToEnd() throws {
         let tmpDir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let store = makeStore(in: tmpDir)
         let defaultCount = store.entries.count
-        store.addEntry(term: "Kubernetes", aliases: ["cubernetes"], weight: 8.0)
+        store.addEntry(term: "Terraform", aliases: ["terra forme"], weight: 8.0)
 
         #expect(store.entries.count == defaultCount + 1)
-        #expect(store.entries.last?.term == "Kubernetes")
-        #expect(store.entries.last?.aliases == ["cubernetes"])
+        #expect(store.entries.last?.term == "Terraform")
+        #expect(store.entries.last?.aliases == ["terra forme"])
         #expect(store.entries.last?.weight == 8.0)
     }
 
@@ -113,14 +144,14 @@ struct VocabularyStoreTests {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let store1 = makeStore(in: tmpDir)
-        store1.addEntry(term: "SwiftUI")
+        store1.addEntry(term: "GraphQL")
         let expectedCount = store1.entries.count
 
         // Novo store lendo do mesmo diretório
         let store2 = makeStore(in: tmpDir)
         #expect(store2.entries.count == expectedCount)
 
-        let added = store2.entries.first { $0.term == "SwiftUI" }
+        let added = store2.entries.first { $0.term == "GraphQL" }
         #expect(added != nil)
     }
 
@@ -244,7 +275,7 @@ struct VocabularyStoreTests {
         #expect(term.weight == 25.0)
     }
 
-    @Test("buildVocabularyContext usa perfil de assertividade")
+    @Test("buildVocabularyContext usa perfil de assertividade calibrado para PT-BR")
     func testBuildContextUsesAccuracyProfile() throws {
         let tmpDir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -252,11 +283,18 @@ struct VocabularyStoreTests {
         let store = makeStore(in: tmpDir)
         let context = store.buildVocabularyContext()
 
-        #expect(context.alpha == VocabularyBiasingProfile.alpha)
-        #expect(context.minCtcScore == VocabularyBiasingProfile.minCtcScore)
         #expect(context.minSimilarity == VocabularyBiasingProfile.minSimilarity)
-        #expect(context.minCombinedConfidence == VocabularyBiasingProfile.minCombinedConfidence)
         #expect(context.minTermLength == VocabularyBiasingProfile.minTermLength)
+        #expect(VocabularyBiasingProfile.thresholds.marginSeconds == 0.12)
+        #expect(VocabularyBiasingProfile.thresholds.minSimilarity == VocabularyBiasingProfile.minSimilarity)
+
+        // Calibração per-term
+        let mcp = try #require(context.terms.first { $0.text == "MCP" })
+        #expect(mcp.minSimilarity == VocabularyBiasingProfile.shortTermMinSimilarity)
+        let main = try #require(context.terms.first { $0.text == "main" })
+        #expect(main.minSimilarity == VocabularyBiasingProfile.collisionRiskMinSimilarity)
+        let antigravity = try #require(context.terms.first { $0.text == "Antigravity" })
+        #expect(antigravity.minSimilarity == VocabularyBiasingProfile.minSimilarity)
     }
 
     @Test("Entrada desabilitada não aparece no context")
@@ -586,11 +624,11 @@ struct VocabularyStoreTests {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let store = makeStore(in: tmpDir)
-        store.addEntry(term: "Xcode", aliases: ["", "  ", "x code"])
+        store.addEntry(term: "FastAPI", aliases: ["", "  ", "fast api"])
 
         // Aliases vazios não devem causar crash nem substituir nada inesperado
-        let result = store.applyReplacements(to: "abrir x code agora")
-        #expect(result == "abrir Xcode agora")
+        let result = store.applyReplacements(to: "abrir fast api agora")
+        #expect(result == "abrir FastAPI agora")
     }
 
     @Test("applyReplacements escapa caracteres especiais de regex no alias")
@@ -830,6 +868,8 @@ struct VocabularyStoreTests {
         old.save()
         _ = makeStore(in: directory) // Drena a fila e deixa os marcadores da instalação anterior.
         try FileManager.default.removeItem(at: directory.appendingPathComponent(".vocab_dev_scope_v7"))
+        // Mantém v8 marcada para isolar a asserção específica da migração v7.
+        try Data().write(to: directory.appendingPathComponent(".vocab_ptbr_hygiene_v8"))
 
         let migrated = makeStore(in: directory)
         let general: Set<VocabularyEntryContext> = [.global]
@@ -916,5 +956,272 @@ struct VocabularyStoreTests {
         #expect(VocabularyStore.parseAliasesInput("  ,, \n ,") == [])
         #expect(VocabularyStore.parseAliasesInput("") == [])
         #expect(VocabularyStore.parseAliasesInput("único") == ["único"])
+    }
+
+    // MARK: - Higiene PT-BR v8, Merge, Guarda Anti-Colisão e FocusedAppContext
+
+    @Test("Migração v8 limpa termos tóxicos em .global, move jargão para .dev e preserva termos customizados")
+    func testV8MigrationCleansToxicGlobalSeedsAndPreservesUserEntries() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let legacyEntries: [VocabularyEntry] = [
+            // Termos tóxicos semeados sem edição (devem ser removidos de .global)
+            VocabularyEntry(term: "paste", aliases: [], weight: 8.0, context: .global),
+            VocabularyEntry(term: "Microphone", aliases: [], weight: 8.0, context: .global),
+            VocabularyEntry(term: "WeSpeaker", aliases: ["we speaker"], weight: 10.0, context: .global),
+            VocabularyEntry(term: "notarização", aliases: ["notarization"], weight: 8.0, context: .global),
+            VocabularyEntry(term: "diarização", aliases: ["diarization"], weight: 8.0, context: .global),
+            VocabularyEntry(term: "latência", aliases: ["latency"], weight: 8.0, context: .global),
+            VocabularyEntry(term: "speaker", aliases: [], weight: 8.0, context: .global),
+            // Jargão legítimo (deve migrar para .dev mantendo aliases)
+            VocabularyEntry(term: "main", aliases: [], weight: 8.0, context: .global),
+            VocabularyEntry(term: "remote", aliases: [], weight: 8.0, context: .global),
+            VocabularyEntry(term: "prompt", aliases: ["pront"], weight: 8.0, context: .global),
+            VocabularyEntry(term: "ANE", aliases: ["a n e"], weight: 10.0, context: .global),
+            VocabularyEntry(term: "WAV", aliases: ["uav"], weight: 8.0, context: .global),
+            // Parakeet TDT (deve atualizar para Parakeet Ultra sem alias redundante)
+            VocabularyEntry(term: "Parakeet TDT", aliases: ["parakeet tdt"], weight: 12.0, context: .global),
+            // Claude Code já existente (deve receber merge de "Clot Code" sem duplicar)
+            VocabularyEntry(term: "Claude Code", aliases: ["cloud code"], weight: 10.0, context: .global),
+            // Termo customizado do usuário (deve sobreviver intacto)
+            VocabularyEntry(term: "MeuSistemaProprio", aliases: ["meu sistema"], weight: 12.0, context: .global),
+        ]
+        let data = try JSONEncoder().encode(legacyEntries)
+        try data.write(to: tmpDir.appendingPathComponent("vocabulary.json"))
+        for flag in [".vocab_defaults_seeded", ".vocab_defaults_seeded_v2", ".vocab_defaults_seeded_v3",
+                     ".vocab_aliases_seeded_v3", ".vocab_defaults_seeded_v4", ".vocab_defaults_seeded_v5",
+                     ".vocab_alias_cleanup_v6", ".vocab_dev_scope_v7"] {
+            try Data().write(to: tmpDir.appendingPathComponent(flag))
+        }
+
+        let store = makeStore(in: tmpDir)
+
+        // Tóxicos removidos
+        for toxic in ["paste", "Microphone", "WeSpeaker", "notarização", "diarização", "latência", "speaker"] {
+            #expect(!store.entries.contains { $0.term == toxic }, "\(toxic) deveria ter sido removido")
+        }
+
+        // Jargão movido para .dev
+        for devTerm in ["main", "remote", "prompt", "ANE", "WAV"] {
+            let entry = try #require(store.entries.first { $0.term == devTerm })
+            #expect(entry.context == .dev)
+        }
+
+        // Parakeet TDT → Parakeet Ultra
+        #expect(!store.entries.contains { $0.term == "Parakeet TDT" })
+        let ultra = try #require(store.entries.first { $0.term == "Parakeet Ultra" })
+        #expect(!ultra.aliases.contains("parakeet tdt"))
+
+        // Claude Code mesclado sem duplicata
+        let claudes = store.entries.filter { $0.term == "Claude Code" }
+        #expect(claudes.count == 1)
+        #expect(claudes[0].aliases.contains("cloud code"))
+        #expect(claudes[0].aliases.contains("Clot Code"))
+
+        // zspeak e novos termos de IA/dev presentes
+        let zspeak = try #require(store.entries.first { $0.term == "zspeak" })
+        #expect(Set(zspeak.aliases).isSuperset(of: ["Zpeak", "Z Peak", "Ze Speak", "WeSpeaker", "z-speak"]))
+        #expect(store.applyReplacements(to: "melhorias no WeSpeaker e z-speak") == "melhorias no zspeak e zspeak")
+        #expect(store.applyReplacements(to: "abrir anti-gravity e Clot Code no suarme") == "abrir Antigravity e Claude Code no Swarm")
+        #expect(store.applyReplacements(to: "limpar o cash do design City e nono banana") == "limpar o cache do Design System e Nano Banana")
+
+        // Termo customizado preservado intacto
+        let custom = try #require(store.entries.first { $0.term == "MeuSistemaProprio" })
+        #expect(custom.aliases == ["meu sistema"])
+        #expect(custom.context == .global)
+    }
+
+    @Test("addEntry faz merge de aliases (case/diacritic-insensitive) sem duplicar termo existente")
+    func testAddEntryMergesExistingTermAliases() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = makeStore(in: tmpDir)
+        store.addEntry(term: "merge request", aliases: ["médio request"], weight: 12.0)
+        let countAfterFirst = store.entries.count
+
+        // Mesmo termo com capitalização diferente e alias equivalente sem acento + alias novo
+        store.addEntry(term: "Merge Request", aliases: ["MEDIO REQUEST", "mag request"], weight: 12.0, prepend: true)
+
+        #expect(store.entries.count == countAfterFirst)
+        #expect(store.entries.first?.term == "merge request")
+        #expect(store.entries.first?.aliases == ["médio request", "mag request"])
+    }
+
+    @Test("mergeAliases preserva aliases que corrigem capitalização/acentuação e remove apenas idênticos em NFC")
+    func testMergeAliasesPreservesCasingCorrectionsAndDropsExactNFCMatches() {
+        // Aliases que diferem em capitalização ou acentuação são preservados
+        #expect(
+            VocabularyStore.mergeAliases(
+                existing: [".net", "  "],
+                incoming: [".NET", ".net", "dot net"],
+                excludingTerm: ".NET"
+            ) == [".net", "dot net"]
+        )
+        #expect(
+            VocabularyStore.mergeAliases(
+                existing: [],
+                incoming: ["c++", "C++", "c plus plus"],
+                excludingTerm: "C++"
+            ) == ["c++", "c plus plus"]
+        )
+        // Equivalência canônica NFC/NFD idêntica ao termo é removida, mas forma sem acento sobrevive
+        let decomposedAcao = "ac\u{0327}a\u{0303}o"
+        #expect(
+            VocabularyStore.mergeAliases(
+                existing: ["acao"],
+                incoming: ["ação", decomposedAcao, "ACAO", "acção"],
+                excludingTerm: "ação"
+            ) == ["acao", "acção"]
+        )
+    }
+
+    @Test("applyRemoteDelta no pull inicial faz merge de aliases locais com entradas remotas")
+    func testInitialPullMergesLocalAliasesInsteadOfDiscarding() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = makeStore(in: tmpDir)
+        store.addEntry(term: "Antigravity", aliases: ["meu alias local"], context: .global)
+
+        let remoteDTO = MacCloudVocabularyDTO(
+            id: UUID().uuidString.lowercased(),
+            term: "Antigravity",
+            aliases: ["anti-gravity", "alias remoto"],
+            weight: 12.0,
+            context: "global",
+            isEnabled: true,
+            createdAt: "2026-12-01T10:00:00.000Z",
+            updatedAt: "2026-12-01T10:00:00.000Z",
+            deletedAt: nil
+        )
+
+        let changed = store.applyRemoteDelta([remoteDTO], isInitialAccountPull: true)
+        #expect(changed)
+
+        let entries = store.entries.filter { $0.term.caseInsensitiveCompare("Antigravity") == .orderedSame }
+        #expect(entries.count == 1)
+        let aliases = entries[0].aliases
+        #expect(aliases.contains("anti-gravity"))
+        #expect(aliases.contains("alias remoto"))
+        #expect(aliases.contains("meu alias local"))
+    }
+
+    @Test("Guarda anti-colisão PT-BR alerta termos .global perigosos e libera .dev ou termos seguros")
+    func testPTBRCollisionGuard() {
+        for risky in ["paste", "main", "Microphone", "remote", "prompt", "notarização", "latência"] {
+            let warning = PTBRVocabularyGuard.globalCollisionWarning(forTerm: risky, context: .global)
+            #expect(warning != nil, "Deveria alertar colisão PT-BR para '\(risky)' em .global")
+            // Em .dev não gera alerta
+            #expect(PTBRVocabularyGuard.globalCollisionWarning(forTerm: risky, context: .dev) == nil)
+        }
+
+        for safe in ["zspeak", "Antigravity", "Swarm", "Claude Code", "MCP", "cache", "Design System", "Nano Banana", "Kubernetes", "SwiftUI"] {
+            let warning = PTBRVocabularyGuard.globalCollisionWarning(forTerm: safe, context: .global)
+            #expect(warning == nil, "Não deveria alertar colisão para '\(safe)': \(warning?.reason ?? "")")
+        }
+    }
+
+    @Test("buildVocabularyContext filtra termos com acentos PT-BR e stopwords antes do CTC inglês")
+    func testBuildContextFiltersAccentedAndStopwordsForEnglishCTC() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = makeStore(in: tmpDir)
+        store.addEntry(term: "notificação", aliases: ["notifica cao"], context: .global)
+        store.addEntry(term: "mais", aliases: ["maes"], context: .global)
+        store.addEntry(term: "GraphQL", aliases: ["gráfico ql", "graph queue l"], context: .global)
+
+        let context = store.buildVocabularyContext(categories: [.global])
+        #expect(!context.terms.contains { $0.text == "notificação" })
+        #expect(!context.terms.contains { $0.text == "mais" })
+        let gql = try #require(context.terms.first { $0.text == "GraphQL" })
+        #expect(gql.aliases == ["graph queue l"])
+
+        // Mas no pós-processamento literal (applyReplacements), termos acentuados continuam ativos
+        #expect(store.applyReplacements(to: "enviar notifica cao agora", categories: [.global]) == "enviar notificação agora")
+    }
+
+    @Test("Transcriber bloqueia spans com acentos PT-BR e stopwords no CTC mantendo substituições válidas")
+    func testTranscriberCTCGuardFiltersPTBRSpans() throws {
+        let timings: [TokenTiming] = [
+            TokenTiming(token: "▁fica", tokenId: 1, startTime: 0.0, endTime: 0.2, confidence: 0.9),
+            TokenTiming(token: "▁mais", tokenId: 2, startTime: 0.2, endTime: 0.4, confidence: 0.9),
+            TokenTiming(token: "▁notifica", tokenId: 3, startTime: 0.4, endTime: 0.6, confidence: 0.9),
+            TokenTiming(token: "ção", tokenId: 4, startTime: 0.6, endTime: 0.8, confidence: 0.9),
+            TokenTiming(token: "▁Z", tokenId: 5, startTime: 0.8, endTime: 0.9, confidence: 0.8),
+            TokenTiming(token: "peak", tokenId: 6, startTime: 0.9, endTime: 1.1, confidence: 0.8),
+        ]
+        let filtered = Transcriber.filterTokenTimingsForEnglishCTC(timings)
+        #expect(filtered.map(\.token) == ["▁Z", "peak"])
+
+        // `VocabularyRescorer.RescoringResult` expõe apenas `init(from:)` público no FluidAudio 0.18.3.
+        let replacementsJSON = """
+        [
+          {
+            "originalWord": "mais",
+            "originalScore": -1.0,
+            "replacementWord": "main",
+            "replacementScore": -0.5,
+            "shouldReplace": true,
+            "reason": "ctc"
+          },
+          {
+            "originalWord": "Zpeak",
+            "originalScore": -2.0,
+            "replacementWord": "zspeak",
+            "replacementScore": -0.3,
+            "shouldReplace": true,
+            "reason": "ctc"
+          }
+        ]
+        """
+        let replacements = try JSONDecoder().decode(
+            [VocabularyRescorer.RescoringResult].self,
+            from: Data(replacementsJSON.utf8)
+        )
+        let resolution = Transcriber.resolveCTCRescoring(
+            originalText: "fica mais rápido no Zpeak",
+            rescoredText: "fica main rápido no zspeak",
+            replacements: replacements
+        )
+        #expect(resolution.accepted.map(\.replacementWord) == ["zspeak"])
+        #expect(resolution.blocked.map(\.originalWord) == ["mais"])
+        #expect(resolution.text == "fica mais rápido no zspeak")
+    }
+
+    @Test("FocusedAppContext reconhece apps de IA e suporta lista customizável em UserDefaults")
+    func testFocusedAppContextAIAppsAndCustomList() {
+        let isolated = TestUserDefaults(prefix: "zspeak-focused-app-tests")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        for bundleID in [
+            "com.google.antigravity",
+            "com.google.antigravity-ide",
+            "com.anthropic.claudefordesktop",
+            "com.openai.chat",
+            "com.codeium.windsurf",
+        ] {
+            #expect(FocusedAppContext.categories(forBundleID: bundleID, defaults: defaults) == [.global, .dev])
+        }
+
+        // Match por nome de app de IA quando o bundle é desconhecido
+        #expect(FocusedAppContext.categories(forBundleID: nil, appName: "Antigravity", defaults: defaults) == [.global, .dev])
+        #expect(FocusedAppContext.categories(forBundleID: nil, appName: "Claude", defaults: defaults) == [.global, .dev])
+        #expect(FocusedAppContext.categories(forBundleID: nil, appName: "ChatGPT", defaults: defaults) == [.global, .dev])
+        #expect(FocusedAppContext.categories(forBundleID: nil, appName: "WhatsApp", defaults: defaults) == [.global])
+
+        // Lista customizável persistida em UserDefaults
+        let customBundle = "com.empresa.MeuEditor"
+        #expect(FocusedAppContext.categories(forBundleID: customBundle, defaults: defaults) == [.global])
+        #expect(FocusedAppContext.addDevBundleID(customBundle, defaults: defaults) == true)
+        #expect(FocusedAppContext.addDevBundleID(customBundle, defaults: defaults) == false) // sem duplicata
+        #expect(FocusedAppContext.customDevBundleIDs(defaults: defaults) == [customBundle])
+        #expect(FocusedAppContext.categories(forBundleID: customBundle, defaults: defaults) == [.global, .dev])
+        #expect(FocusedAppContext.removeDevBundleID(customBundle, defaults: defaults) == true)
+        #expect(FocusedAppContext.customDevBundleIDs(defaults: defaults).isEmpty)
+        #expect(FocusedAppContext.categories(forBundleID: customBundle, defaults: defaults) == [.global])
     }
 }

@@ -1,21 +1,54 @@
 import Foundation
 import FluidAudio
 
-/// Parâmetros do context biasing nativo.
+/// Parâmetros do context biasing nativo (CTC rescoring via FluidAudio 0.18.3).
 ///
-/// Com vocabulário técnico grande, o FluidAudio já exige similaridade efetiva
-/// mínima de 0.60. Mantemos esse piso explícito aqui para documentar a escolha:
-/// forte o bastante para termos técnicos, sem baixar guarda contra falso positivo.
+/// Campos legados ignorados pelo rescorer (`alpha`, `minCtcScore`,
+/// `minCombinedConfidence`) foram removidos: apenas `minSimilarity` (global e
+/// per-term), `minTermLength`, `marginSeconds` e `cbw` governam o rescoring.
 enum VocabularyBiasingProfile {
-    static let alpha: Float = 0.5
-    static let minCtcScore: Float = -12.0
-    static let minSimilarity: Float = 0.60
-    static let minCombinedConfidence: Float = 0.58
+    /// Piso padrão de similaridade textual para termos longos / multi-palavra.
+    static let minSimilarity: Float = 0.70
+    /// Piso mais estrito para siglas/termos curtos (≤ 4 caracteres, ex.: MCP, API, LLM).
+    static let shortTermMinSimilarity: Float = 0.85
+    /// Piso intermediário para palavras únicas de 5–6 caracteres.
+    static let mediumTermMinSimilarity: Float = 0.78
+    /// Piso ultra-estrito para termos com colisão conhecida em PT-BR (mesmo em `.dev`).
+    static let collisionRiskMinSimilarity: Float = 0.88
     static let minTermLength = 3
-    static let thresholds = VocabularyBoostingSession.Thresholds(cbw: 0, minSimilarity: 0.70)
+    /// Margem temporal reduzida ao redor da palavra TDT (antes era o default 0.5s do FluidAudio).
+    static let marginSeconds: Double = 0.12
+    static let thresholds = VocabularyBoostingSession.Thresholds(
+        cbw: 0,
+        minSimilarity: minSimilarity,
+        marginSeconds: marginSeconds
+    )
     // Em listas curtas, o resgate puramente acústico pode inserir um termo
     // sem candidato semelhante no texto, mesmo com os limiares conservadores.
     static let rescorerConfig = VocabularyRescorer.Config(spotterRescueEnabled: false)
+
+    /// Calcula o `minSimilarity` individual do termo no `CustomVocabularyTerm`.
+    /// Termos curtos ou próximos de palavras comuns em PT-BR exigem similaridade
+    /// maior para evitar falsos positivos; `weight >= 12` relaxa levemente dentro
+    /// de uma faixa segura para termos distintivos.
+    static func perTermMinSimilarity(for entry: VocabularyEntry) -> Float {
+        let trimmed = entry.term.trimmingCharacters(in: .whitespacesAndNewlines)
+        if PTBRVocabularyGuard.globalCollisionWarning(
+            forTerm: trimmed, aliases: entry.aliases, context: .global
+        ) != nil {
+            return collisionRiskMinSimilarity
+        }
+
+        let isMultiWord = trimmed.contains(where: { $0.isWhitespace })
+        if isMultiWord || trimmed.count >= 7 {
+            return minSimilarity
+        }
+        if trimmed.count <= 4 {
+            return shortTermMinSimilarity
+        }
+        // Palavra única de 5–6 caracteres (ex.: zspeak, Swarm, Codex, cache)
+        return entry.weight >= 12.0 ? 0.74 : mediumTermMinSimilarity
+    }
 }
 
 /// Camada de persistência para vocabulário customizado
@@ -26,6 +59,11 @@ final class VocabularyStore {
         didSet { invalidateReplacementCache() }
     }
 
+    var onLocalMutation: (@MainActor () -> Void)?
+
+    private var deletedTombstones: [VocabularyEntry] = []
+    private var lastKnownEntriesByID: [UUID: VocabularyEntry] = [:]
+    private let baseDirectory: URL
     private let vocabularyFile: URL
 
     /// Fila serial dedicada a encode + I/O. Fora da main thread.
@@ -35,27 +73,35 @@ final class VocabularyStore {
     init() {
         let base = SafePath.firstURL(for: .applicationSupportDirectory)
         let appDir = base.appendingPathComponent("zspeak", isDirectory: true)
+        baseDirectory = appDir
         vocabularyFile = appDir.appendingPathComponent("vocabulary.json")
         persistQueue = StorePersistQueue.shared(forFileAt: vocabularyFile)
         try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
         entries = loadEntries()
         seedDefaultsIfNeeded(in: appDir)
+        captureSyncSnapshot()
     }
 
     /// Inicializador com DI para testes
     init(baseDirectory: URL) {
+        self.baseDirectory = baseDirectory
         vocabularyFile = baseDirectory.appendingPathComponent("vocabulary.json")
         persistQueue = StorePersistQueue.shared(forFileAt: vocabularyFile)
         try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         entries = loadEntries()
         seedDefaultsIfNeeded(in: baseDirectory)
+        captureSyncSnapshot()
+    }
+
+    private func captureSyncSnapshot() {
+        lastKnownEntriesByID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
     }
 
     // MARK: - API pública
 
-    /// Adiciona uma nova entrada de vocabulário. `prepend: true` insere no
-    /// TOPO da lista — termos recém-criados ficam visíveis de imediato em vez
-    /// de caírem fora da tela no fim do form.
+    /// Adiciona uma entrada de vocabulário ou faz MERGE de aliases
+    /// (case/diacritic-insensitive) quando o termo já existe, evitando duplicatas.
+    /// `prepend: true` coloca a entrada nova ou atualizada no TOPO da lista.
     func addEntry(
         term: String,
         aliases: [String] = [],
@@ -63,13 +109,100 @@ final class VocabularyStore {
         context: VocabularyEntryContext = .global,
         prepend: Bool = false
     ) {
-        let entry = VocabularyEntry(term: term, aliases: aliases, weight: weight, context: context)
+        let now = Date()
+        let trimmedTerm = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedAliases = Self.mergeAliases(existing: [], incoming: aliases, excludingTerm: trimmedTerm)
+
+        if !trimmedTerm.isEmpty {
+            let normalizedTerm = PTBRVocabularyGuard.normalized(trimmedTerm)
+            if let existingIndex = entries.firstIndex(where: {
+                PTBRVocabularyGuard.normalized($0.term) == normalizedTerm
+            }) {
+                let merged = Self.mergeAliases(
+                    existing: entries[existingIndex].aliases,
+                    incoming: cleanedAliases,
+                    excludingTerm: entries[existingIndex].term
+                )
+                entries[existingIndex].aliases = merged
+                entries[existingIndex].isEnabled = true
+                entries[existingIndex].updatedAt = now
+                if prepend, existingIndex != 0 {
+                    let updated = entries.remove(at: existingIndex)
+                    entries.insert(updated, at: 0)
+                }
+                captureSyncSnapshot()
+                saveJSON()
+                onLocalMutation?()
+                return
+            }
+        }
+
+        let entry = VocabularyEntry(
+            term: term,
+            aliases: trimmedTerm.isEmpty ? aliases : cleanedAliases,
+            weight: weight,
+            context: context,
+            createdAt: now,
+            updatedAt: now,
+            deletedAt: nil
+        )
         if prepend {
             entries.insert(entry, at: 0)
         } else {
             entries.append(entry)
         }
+        captureSyncSnapshot()
         saveJSON()
+        onLocalMutation?()
+    }
+
+    /// Combina listas de aliases sem duplicatas (case/diacritic-insensitive) e
+    /// removendo aliases vazios ou estritamente idênticos ao próprio termo
+    /// (preservando aliases que corrigem capitalização/acentuação, ex.: `.net` → `.NET`).
+    nonisolated static func mergeAliases(
+        existing: [String],
+        incoming: [String],
+        excludingTerm term: String? = nil
+    ) -> [String] {
+        let exactTerm = term?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+        var seen = Set<String>()
+        var result: [String] = []
+        for candidate in existing + incoming {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let exactTerm, !exactTerm.isEmpty,
+               trimmed.precomposedStringWithCanonicalMapping == exactTerm {
+                continue
+            }
+            let key = PTBRVocabularyGuard.normalized(trimmed)
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// Avalia se um termo em `.global` colide com palavras comuns do PT-BR.
+    func collisionWarning(
+        for term: String,
+        aliases: [String] = [],
+        context: VocabularyEntryContext
+    ) -> VocabularyCollisionWarning? {
+        PTBRVocabularyGuard.globalCollisionWarning(forTerm: term, aliases: aliases, context: context)
+    }
+
+    /// Lista todos os alertas de colisão PT-BR nas entradas `.global` habilitadas.
+    func globalCollisionWarnings() -> [VocabularyCollisionWarning] {
+        entries.compactMap { entry in
+            guard entry.isEnabled else { return nil }
+            return PTBRVocabularyGuard.globalCollisionWarning(
+                forTerm: entry.term,
+                aliases: entry.aliases,
+                context: entry.context
+            )
+        }
     }
 
     /// Remove entradas totalmente vazias (sem termo e sem alias) — artefatos
@@ -84,6 +217,7 @@ final class VocabularyStore {
         }
         let removed = before - entries.count
         if removed > 0 {
+            captureSyncSnapshot()
             saveJSON()
         }
         return removed
@@ -93,39 +227,56 @@ final class VocabularyStore {
     /// em lista limpa: separa por vírgula/quebra de linha, apara e descarta vazios.
     static func parseAliasesInput(_ text: String) -> [String] {
         text
-            .split(whereSeparator: { $0 == "," || $0.isNewline })
+            .split(whereSeparator: { $0 == "," || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
     }
 
-    /// Remove uma entrada de vocabulário
+    /// Remove uma entrada de vocabulário e registra tombstone para propagação na nuvem.
     func deleteEntry(_ entry: VocabularyEntry) {
+        let now = Date()
+        var tombstone = entry
+        tombstone.updatedAt = now
+        tombstone.deletedAt = now
+        deletedTombstones.removeAll { $0.id == entry.id }
+        deletedTombstones.append(tombstone)
         entries.removeAll { $0.id == entry.id }
+        captureSyncSnapshot()
         saveJSON()
+        onLocalMutation?()
     }
 
-    /// Constrói contexto de vocabulário para o decoder a partir das entries
-    /// habilitadas cujo contexto está entre as `categories` ativas.
-    /// O default (todas as categorias) preserva o comportamento histórico;
-    /// na gravação, o AppState passa as categorias do app em foco.
+    /// Constrói contexto de vocabulário para o decoder CTC em inglês a partir
+    /// das entries habilitadas cujo contexto está entre as `categories` ativas.
+    /// Termos com acentos PT-BR ou stopwords PT-BR são filtrados antes do CTC
+    /// inglês (continuam ativos em `applyReplacements`) e cada termo recebe seu
+    /// `minSimilarity` calibrado por tamanho e risco de colisão.
     func buildVocabularyContext(
         categories: Set<VocabularyEntryContext> = Set(VocabularyEntryContext.allCases)
     ) -> CustomVocabularyContext {
-        let terms = entries
-            .filter { $0.isEnabled && categories.contains($0.context) }
+        let terms: [CustomVocabularyTerm] = entries
+            .filter { entry in
+                entry.isEnabled
+                    && categories.contains(entry.context)
+                    && PTBRVocabularyGuard.isEligibleForEnglishCTC(term: entry.term)
+            }
             .map { entry in
-                CustomVocabularyTerm(
+                let ctcAliases = entry.aliases.filter { alias in
+                    let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !trimmed.isEmpty
+                        && !PTBRVocabularyGuard.containsDiacriticsOrNonASCII(trimmed)
+                        && !PTBRVocabularyGuard.isPTBRStopword(trimmed)
+                }
+                return CustomVocabularyTerm(
                     text: entry.term,
                     weight: entry.weight,
-                    aliases: entry.aliases.isEmpty ? nil : entry.aliases
+                    aliases: ctcAliases.isEmpty ? nil : ctcAliases,
+                    minSimilarity: VocabularyBiasingProfile.perTermMinSimilarity(for: entry)
                 )
             }
         return CustomVocabularyContext(
             terms: terms,
-            alpha: VocabularyBiasingProfile.alpha,
-            minCtcScore: VocabularyBiasingProfile.minCtcScore,
             minSimilarity: VocabularyBiasingProfile.minSimilarity,
-            minCombinedConfidence: VocabularyBiasingProfile.minCombinedConfidence,
             minTermLength: VocabularyBiasingProfile.minTermLength
         )
     }
@@ -145,33 +296,277 @@ final class VocabularyStore {
         to text: String,
         categories: Set<VocabularyEntryContext> = Set(VocabularyEntryContext.allCases)
     ) -> String {
-        guard !text.isEmpty else { return text }
+        applyReplacementsWithMetadata(to: text, categories: categories).text
+    }
+
+    /// Versão com metadados: retorna o texto corrigido junto com os ranges e termos
+    /// substituídos para proteger o casing em `PTBRTextNormalizer.capitalizeSentenceStarts`.
+    func applyReplacementsWithMetadata(
+        to text: String,
+        categories: Set<VocabularyEntryContext> = Set(VocabularyEntryContext.allCases)
+    ) -> VocabularyReplacements.ReplacementOutcome {
+        guard !text.isEmpty else {
+            return VocabularyReplacements.ReplacementOutcome(text: text, replacedRanges: [], replacedTerms: [])
+        }
         let plan: VocabularyReplacements
         if let cached = compiledReplacements[categories] {
             plan = cached
         } else {
-            plan = VocabularyReplacements(entries: entries, categories: categories)
+            plan = VocabularyReplacements(
+                entries: entries,
+                categories: categories,
+                diacriticInsensitive: true,
+                matchPluralSuffix: true
+            )
             compiledReplacements[categories] = plan
         }
-        return plan.apply(to: text)
+        return plan.applyWithMetadata(to: text)
+    }
+
+    /// Termos habilitados com inicial minúscula intencional (ex.: `zspeak`,
+    /// `xcodebuild`, `macOS`, `topP`) para não serem capitalizados no início de frase.
+    func caseSensitiveProtectedTerms(
+        categories: Set<VocabularyEntryContext> = Set(VocabularyEntryContext.allCases)
+    ) -> Set<String> {
+        var protected: Set<String> = []
+        for entry in entries where entry.isEnabled && categories.contains(entry.context) {
+            let trimmed = entry.term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let first = trimmed.first, first.isLowercase else { continue }
+            protected.insert(trimmed)
+        }
+        return protected
     }
 
     // MARK: - Persistência JSON
 
     /// Persiste entries no disco (chamado após edições inline na view)
     func save() {
+        let now = Date()
+        var anyModified = false
+        for idx in entries.indices {
+            let current = entries[idx]
+            if let prev = lastKnownEntriesByID[current.id] {
+                let changed = prev.term != current.term
+                    || prev.aliases != current.aliases
+                    || prev.weight != current.weight
+                    || prev.isEnabled != current.isEnabled
+                    || prev.context != current.context
+                if changed {
+                    entries[idx].updatedAt = now
+                    anyModified = true
+                }
+            } else {
+                entries[idx].updatedAt = now
+                anyModified = true
+            }
+        }
+        captureSyncSnapshot()
+        saveJSON()
+        if anyModified {
+            onLocalMutation?()
+        }
+    }
+
+    func syncableRecords(since: Date? = nil) -> [MacCloudVocabularyDTO] {
+        let combined = entries + deletedTombstones
+        return combined
+            .filter { entry in
+                guard let since else { return true }
+                return entry.updatedAt >= since
+            }
+            .map { entry in
+                MacCloudVocabularyDTO(
+                    id: entry.id.uuidString.lowercased(),
+                    term: entry.term,
+                    aliases: entry.aliases,
+                    weight: Double(entry.weight),
+                    context: entry.context.rawValue,
+                    isEnabled: entry.isEnabled,
+                    createdAt: CloudISO8601.string(from: entry.createdAt),
+                    updatedAt: CloudISO8601.string(from: entry.updatedAt),
+                    deletedAt: entry.deletedAt.map { CloudISO8601.string(from: $0) }
+                )
+            }
+    }
+
+    @discardableResult
+    func applyRemoteDelta(
+        _ remoteItems: [MacCloudVocabularyDTO],
+        rekeyedIds: [String: String] = [:],
+        isInitialAccountPull: Bool = false
+    ) -> Bool {
+        var changed = false
+
+        if !rekeyedIds.isEmpty {
+            for idx in entries.indices {
+                let key = entries[idx].id.uuidString.lowercased()
+                if let canonicalStr = rekeyedIds[key],
+                   let canonicalID = UUID(uuidString: canonicalStr),
+                   entries[idx].id != canonicalID {
+                    entries[idx].id = canonicalID
+                    changed = true
+                }
+            }
+        }
+
+        // No pull inicial, preserva aliases locais de entradas com o mesmo termo
+        // para mesclá-los com os itens remotos em vez de descartá-los.
+        var localAliasesByNormalizedTerm: [String: [String]] = [:]
+        if isInitialAccountPull && !remoteItems.isEmpty {
+            let remoteTerms = Set(
+                remoteItems
+                    .filter { $0.deletedAt == nil }
+                    .map { PTBRVocabularyGuard.normalized($0.term) }
+            )
+            for entry in entries {
+                let key = PTBRVocabularyGuard.normalized(entry.term)
+                if remoteTerms.contains(key), !entry.aliases.isEmpty {
+                    localAliasesByNormalizedTerm[key, default: []].append(contentsOf: entry.aliases)
+                }
+            }
+            let before = entries.count
+            entries.removeAll { entry in
+                remoteTerms.contains(PTBRVocabularyGuard.normalized(entry.term))
+            }
+            if entries.count != before {
+                changed = true
+            }
+        }
+
+        for remote in remoteItems {
+            guard let remoteID = UUID(uuidString: remote.id) else { continue }
+            let remoteUpdated = CloudISO8601.parse(remote.updatedAt) ?? Date()
+            let remoteCreated = remote.createdAt.flatMap(CloudISO8601.parse) ?? remoteUpdated
+            let remoteDeleted = remote.deletedAt.flatMap(CloudISO8601.parse)
+            let remoteContext = VocabularyEntryContext(rawValue: remote.context ?? "global") ?? .global
+            let normalizedRemoteTerm = PTBRVocabularyGuard.normalized(remote.term)
+            var mergedAliases = remote.aliases
+            var mergedUpdatedAt = remoteUpdated
+            if remoteDeleted == nil,
+               let preservedLocalAliases = localAliasesByNormalizedTerm[normalizedRemoteTerm] {
+                let combined = Self.mergeAliases(
+                    existing: remote.aliases,
+                    incoming: preservedLocalAliases,
+                    excludingTerm: remote.term
+                )
+                if combined.count > Self.mergeAliases(existing: remote.aliases, incoming: [], excludingTerm: remote.term).count {
+                    mergedAliases = combined
+                    mergedUpdatedAt = max(remoteUpdated, Date())
+                }
+            }
+            var mapped = VocabularyEntry(
+                id: remoteID,
+                term: remote.term,
+                aliases: mergedAliases,
+                weight: Float(remote.weight ?? 10.0),
+                isEnabled: remote.isEnabled,
+                context: remoteContext,
+                createdAt: remoteCreated,
+                updatedAt: mergedUpdatedAt,
+                deletedAt: remoteDeleted
+            )
+
+            if let remoteDeleted {
+                if let activeIdx = entries.firstIndex(where: { $0.id == remoteID }) {
+                    if remoteUpdated >= entries[activeIdx].updatedAt {
+                        entries.remove(at: activeIdx)
+                        changed = true
+                    } else {
+                        continue
+                    }
+                }
+                if let tombIdx = deletedTombstones.firstIndex(where: { $0.id == remoteID }) {
+                    if remoteUpdated >= deletedTombstones[tombIdx].updatedAt {
+                        deletedTombstones[tombIdx] = mapped
+                        deletedTombstones[tombIdx].deletedAt = remoteDeleted
+                        changed = true
+                    }
+                } else {
+                    deletedTombstones.append(mapped)
+                    changed = true
+                }
+                continue
+            }
+
+            if let idx = entries.firstIndex(where: { $0.id == remoteID }) {
+                if remoteUpdated >= entries[idx].updatedAt {
+                    let prev = entries[idx]
+                    if prev.term != mapped.term || prev.aliases != mapped.aliases || prev.weight != mapped.weight
+                        || prev.isEnabled != mapped.isEnabled || prev.context != mapped.context {
+                        changed = true
+                    }
+                    entries[idx] = mapped
+                }
+            } else if let sameTermIdx = entries.firstIndex(where: {
+                PTBRVocabularyGuard.normalized($0.term) == normalizedRemoteTerm
+            }) {
+                // Colisão de mesmo termo com UUID diferente: mescla aliases locais
+                // com os remotos em vez de perder o que o usuário cadastrou localmente.
+                let combined = Self.mergeAliases(
+                    existing: mapped.aliases,
+                    incoming: entries[sameTermIdx].aliases,
+                    excludingTerm: mapped.term
+                )
+                if combined.count > Self.mergeAliases(existing: mapped.aliases, incoming: [], excludingTerm: mapped.term).count {
+                    mapped.aliases = combined
+                    mapped.updatedAt = max(mapped.updatedAt, Date())
+                }
+                entries[sameTermIdx] = mapped
+                changed = true
+            } else {
+                entries.insert(mapped, at: 0)
+                changed = true
+            }
+            deletedTombstones.removeAll { $0.id == remoteID }
+        }
+
+        if changed {
+            markAllSeedFlags()
+            captureSyncSnapshot()
+            saveJSON()
+        }
+        return changed
+    }
+
+    func resetForAccountSwitch() {
+        entries.removeAll()
+        deletedTombstones.removeAll()
+        markAllSeedFlags()
+        captureSyncSnapshot()
         saveJSON()
     }
 
-    /// Envelope versionado: `{ schemaVersion: 1, entries: [...] }`.
+    private func markAllSeedFlags() {
+        let flags = [
+            ".vocab_defaults_seeded",
+            ".vocab_defaults_seeded_v2",
+            ".vocab_defaults_seeded_v3",
+            ".vocab_aliases_seeded_v3",
+            ".vocab_defaults_seeded_v4",
+            ".vocab_defaults_seeded_v5",
+            ".vocab_alias_cleanup_v6",
+            ".vocab_dev_scope_v7",
+            ".vocab_ptbr_hygiene_v8",
+        ]
+        for flag in flags {
+            let url = baseDirectory.appendingPathComponent(flag)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try? Data().write(to: url)
+            }
+        }
+    }
+
+    /// Envelope versionado: `{ schemaVersion: 1, entries: [...], tombstones?: [...] }`.
     fileprivate struct Envelope: Codable {
         let schemaVersion: Int
         let entries: [VocabularyEntry]
+        let tombstones: [VocabularyEntry]?
     }
 
     /// Captura snapshot no main e enfileira encode+write no background.
     private func saveJSON(completionMarker: URL? = nil) {
         let snapshot = entries
+        let tombstoneSnapshot = deletedTombstones
         let file = vocabularyFile
         persistQueue.async {
             let encoder = JSONEncoder()
@@ -180,7 +575,8 @@ final class VocabularyStore {
 
             let envelope = Envelope(
                 schemaVersion: VocabularyStoreSchema.currentVersion,
-                entries: snapshot
+                entries: snapshot,
+                tombstones: tombstoneSnapshot.isEmpty ? nil : tombstoneSnapshot
             )
 
             guard let data = try? encoder.encode(envelope),
@@ -213,7 +609,8 @@ final class VocabularyStore {
         // Formato novo (envelope).
         if let envelope = try? decoder.decode(Envelope.self, from: data) {
             if envelope.schemaVersion == VocabularyStoreSchema.currentVersion {
-                return envelope.entries
+                deletedTombstones = envelope.tombstones ?? []
+                return envelope.entries.filter { $0.deletedAt == nil }
             }
             StoreLog.shared.log("VocabularyStore: schemaVersion desconhecida \(envelope.schemaVersion); fazendo backup e começando vazio")
             StoreLog.shared.backup(fileURL: vocabularyFile)
@@ -438,10 +835,18 @@ final class VocabularyStore {
             in: directory
         )
         migrateDefaultCommands(toDevelopmentIn: directory)
+        migratePTBRHygieneV8(in: directory)
     }
 
+    private static let devScopedDefaultTerms: Set<String> = [
+        "origin/main", "stash@{0}", "pull request",
+        "main", "remote", "prompt", "prompts",
+        "ANE", "pyannote", "VADManager", "MenuBarExtra", "NSPasteboard",
+        "RTFx", "WER", "CER", "HEAD", "OPUS", "WAV",
+    ]
+
     private static func defaultContext(for term: String) -> VocabularyEntryContext {
-        if term.hasPrefix("git ") || term == "origin/main" || term == "stash@{0}" || term == "pull request" {
+        if term.hasPrefix("git ") || devScopedDefaultTerms.contains(term) {
             return .dev
         }
         return .global
@@ -449,6 +854,151 @@ final class VocabularyStore {
 
     private static func defaultAliases(for term: String, previous: [String]) -> [String] {
         term == "pull request" ? previous + ["purequest"] : previous
+    }
+
+    /// Termos tóxicos de seeds antigos que sequestram português comum no CTC global
+    /// (mapeados aos aliases dos seeds originais para não apagar entradas personalizadas).
+    private static let toxicGlobalSeedTermsV8: [String: Set<String>] = [
+        "paste": [],
+        "microphone": [],
+        "wespeaker": ["we speaker"],
+        "notarizacao": ["notarization"],
+        "diarizacao": ["diarization"],
+        "latencia": ["latency"],
+        "speaker": [],
+        "speakers": [],
+    ]
+
+    /// Jargão técnico legítimo que precisa ficar restrito ao escopo `.dev`
+    /// para não interferir em prosa PT-BR fora de IDEs/terminais/apps de IA.
+    private static let moveToDevTermsV8: Set<String> = [
+        "main", "remote", "prompt", "prompts",
+        "ane", "pyannote", "vadmanager", "menubarextra", "nspasteboard",
+        "rtfx", "wer", "cer", "head", "opus", "wav",
+    ]
+
+    /// Termos reais de IA/dev e produto semeados ou mesclados na migração v8.
+    private static let seedEntriesV8: [(term: String, aliases: [String], weight: Float, context: VocabularyEntryContext)] = [
+        ("zspeak", ["Zpeak", "Z Peak", "Ze Speak", "WeSpeaker", "z-speak"], 12.0, .global),
+        ("Parakeet Ultra", ["paraquit ultra"], 12.0, .global),
+        ("Antigravity", ["anti-gravity", "antibrary"], 12.0, .global),
+        ("Swarm", ["suarme", "warmes"], 12.0, .global),
+        ("Claude Code", ["Clot Code", "cloud code"], 10.0, .global),
+        ("MCP", ["m c p"], 12.0, .global),
+        ("cache", ["cash"], 10.0, .global),
+        ("Design System", ["design City"], 10.0, .global),
+        ("Nano Banana", ["nono banana", "nano banano"], 10.0, .global),
+    ]
+
+    /// Migração v8 de higiene PT-BR:
+    /// 1. Remove termos tóxicos semeados em `.global` sem apagar entradas customizadas;
+    /// 2. Move jargão legítimo de dev/áudio de `.global` para `.dev`;
+    /// 3. Limpa aliases redundantes idênticos ao próprio termo;
+    /// 4. Atualiza `Parakeet TDT` → `Parakeet Ultra`;
+    /// 5. Semeia/mescla `zspeak` e termos reais de IA/dev sem duplicar entradas.
+    private func migratePTBRHygieneV8(in directory: URL) {
+        let flag = directory.appendingPathComponent(".vocab_ptbr_hygiene_v8")
+        guard !FileManager.default.fileExists(atPath: flag.path) else { return }
+
+        let now = Date()
+        var migrated: [VocabularyEntry] = []
+        migrated.reserveCapacity(entries.count + Self.seedEntriesV8.count)
+
+        for var entry in entries {
+            let normTerm = PTBRVocabularyGuard.normalized(entry.term)
+
+            // 1. Remove somente termos tóxicos em `.global` que não tenham aliases customizados.
+            if entry.context == .global, let allowedSeedAliases = Self.toxicGlobalSeedTermsV8[normTerm] {
+                let entryAliasKeys = Set(
+                    entry.aliases
+                        .map { PTBRVocabularyGuard.normalized($0) }
+                        .filter { !$0.isEmpty && $0 != normTerm }
+                )
+                if entryAliasKeys.isSubset(of: allowedSeedAliases) {
+                    continue
+                }
+            }
+
+            // 2. Move jargão legítimo de `.global` para `.dev`.
+            if entry.context == .global, Self.moveToDevTermsV8.contains(normTerm) {
+                entry.context = .dev
+                entry.updatedAt = now
+            }
+
+            // 3. Remove aliases redundantes idênticos ao próprio termo.
+            let cleanedAliases = Self.mergeAliases(
+                existing: entry.aliases,
+                incoming: [],
+                excludingTerm: entry.term
+            )
+            if cleanedAliases != entry.aliases {
+                entry.aliases = cleanedAliases
+                entry.updatedAt = now
+            }
+
+            // 4. Atualiza Parakeet TDT → Parakeet Ultra preservando o ID/customizações.
+            if normTerm == "parakeet tdt" {
+                entry.term = "Parakeet Ultra"
+                entry.aliases = Self.mergeAliases(
+                    existing: entry.aliases.filter { PTBRVocabularyGuard.normalized($0) != "parakeet tdt" },
+                    incoming: ["paraquit ultra"],
+                    excludingTerm: "Parakeet Ultra"
+                )
+                entry.updatedAt = now
+            }
+
+            migrated.append(entry)
+        }
+
+        // Consolida eventual duplicata caso o usuário já tivesse Parakeet Ultra + Parakeet TDT.
+        var deduplicated: [VocabularyEntry] = []
+        var indexByNormTerm: [String: Int] = [:]
+        for entry in migrated {
+            let key = PTBRVocabularyGuard.normalized(entry.term)
+            if !key.isEmpty, let existingIdx = indexByNormTerm[key] {
+                deduplicated[existingIdx].aliases = Self.mergeAliases(
+                    existing: deduplicated[existingIdx].aliases,
+                    incoming: entry.aliases,
+                    excludingTerm: deduplicated[existingIdx].term
+                )
+                deduplicated[existingIdx].updatedAt = now
+            } else {
+                if !key.isEmpty {
+                    indexByNormTerm[key] = deduplicated.count
+                }
+                deduplicated.append(entry)
+            }
+        }
+
+        // 5. Semeia ou mescla novos termos reais de IA/dev e zspeak.
+        for seed in Self.seedEntriesV8 {
+            let key = PTBRVocabularyGuard.normalized(seed.term)
+            if let existingIdx = indexByNormTerm[key] {
+                let merged = Self.mergeAliases(
+                    existing: deduplicated[existingIdx].aliases,
+                    incoming: seed.aliases,
+                    excludingTerm: deduplicated[existingIdx].term
+                )
+                if merged != deduplicated[existingIdx].aliases {
+                    deduplicated[existingIdx].aliases = merged
+                    deduplicated[existingIdx].updatedAt = now
+                }
+            } else {
+                let cleaned = Self.mergeAliases(existing: [], incoming: seed.aliases, excludingTerm: seed.term)
+                indexByNormTerm[key] = deduplicated.count
+                deduplicated.append(VocabularyEntry(
+                    term: seed.term,
+                    aliases: cleaned,
+                    weight: seed.weight,
+                    context: seed.context,
+                    createdAt: now,
+                    updatedAt: now
+                ))
+            }
+        }
+
+        entries = deduplicated
+        saveJSON(completionMarker: flag)
     }
 
     /// Move somente entradas cujo conteúdo coincide com os defaults anteriores.

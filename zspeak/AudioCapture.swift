@@ -313,10 +313,33 @@ actor AudioCapture {
     /// 250 ms em 16 kHz: reduz chamadas ao streaming ASR sem atrasar a UI.
     private static let liveChunkSampleCount = targetSampleRate / 4
 
+    /// Chave em UserDefaults para cool-down automático do hot-window por inatividade
+    /// (em segundos). `0` mantém o hot-window sempre ativo (padrão); valores > 0
+    /// encerram o HAL após o tempo ocioso para preservar perfil A2DP em fones Bluetooth.
+    static let hotWindowIdleCooldownSecondsKey = "hotWindowIdleCooldownSeconds"
+    /// Valor recomendado para presets de UI quando o usuário utiliza headset Bluetooth.
+    static let recommendedBluetoothIdleCooldownSeconds: TimeInterval = 60
+
+    static func idleCooldownSeconds(defaults: UserDefaults = .standard) -> TimeInterval {
+        guard defaults.object(forKey: hotWindowIdleCooldownSecondsKey) != nil else { return 0 }
+        let raw = defaults.double(forKey: hotWindowIdleCooldownSecondsKey)
+        guard raw.isFinite, raw > 0 else { return 0 }
+        return min(raw, 3600)
+    }
+
     private var engine: any AudioCaptureEngine
     private let engineFactory: @Sendable () -> any AudioCaptureEngine
     private let systemDefaultUIDProvider: @Sendable () -> String?
     private let now: @Sendable () -> CFAbsoluteTime
+    private let idleCooldownProvider: @Sendable () -> TimeInterval
+    private let rewarmDebounce: Duration
+    private var onHotWindowInvalidated: (@Sendable () -> Void)?
+    private var idleCooldownTask: Task<Void, Never>?
+    private var rewarmTask: Task<Void, Never>?
+    private var hotWindowInvalidationTask: Task<Void, Never>?
+    private var idleCooldownGeneration: UInt64 = 0
+    private var rewarmGeneration: UInt64 = 0
+    private var hotWindowInvalidationGeneration: UInt64 = 0
     private var engineGeneration = UUID()
     private let samplesBuffer = SynchronizedBuffer()
     /// Ring buffer alimentado pelo tap enquanto o engine está aberto em hot window.
@@ -391,12 +414,116 @@ actor AudioCapture {
     init(
         engineFactory: @escaping @Sendable () -> any AudioCaptureEngine = { AVAudioEngine() },
         systemDefaultUIDProvider: @escaping @Sendable () -> String? = { MicrophoneManager.halDefaultInputUID() },
-        now: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
+        now: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() },
+        idleCooldownProvider: @escaping @Sendable () -> TimeInterval = { AudioCapture.idleCooldownSeconds() },
+        rewarmDebounce: Duration = .milliseconds(500),
+        onHotWindowInvalidated: (@Sendable () -> Void)? = nil
     ) {
         self.engineFactory = engineFactory
         self.systemDefaultUIDProvider = systemDefaultUIDProvider
         self.now = now
+        self.idleCooldownProvider = idleCooldownProvider
+        self.rewarmDebounce = rewarmDebounce
+        self.onHotWindowInvalidated = onHotWindowInvalidated
         self.engine = engineFactory()
+    }
+
+    func setOnHotWindowInvalidated(_ handler: (@Sendable () -> Void)?) {
+        onHotWindowInvalidated = handler
+    }
+
+    /// Agenda re-aquecimento do hot-window com debounce (coalesce eventos de rota/wake).
+    /// Cancelado automaticamente se `start()`, `warmUp()` ou `coolDown()` rodarem antes.
+    func scheduleDebouncedWarmUp(deviceUID: String?, delay: Duration? = nil) {
+        rewarmTask?.cancel()
+        rewarmGeneration &+= 1
+        let generation = rewarmGeneration
+        let waitDuration = delay ?? rewarmDebounce
+        rewarmTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: waitDuration)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.performDebouncedWarmUpIfIdle(deviceUID: deviceUID, generation: generation)
+        }
+    }
+
+    private func performDebouncedWarmUpIfIdle(deviceUID: String?, generation: UInt64) async {
+        // Revalida geração e cancelamento DENTRO do ator: uma Task cancelada após o sleep
+        // não pode zerar o handle de uma nova `rewarmTask` nem reaquecer fora de hora.
+        guard generation == rewarmGeneration, !Task.isCancelled else { return }
+        rewarmTask = nil
+        guard !isRunning || isHotWindowActive else { return }
+        do {
+            try await warmUp(deviceUID: deviceUID)
+        } catch {
+            logger.debug("scheduleDebouncedWarmUp: warmUp falhou (\(error.localizedDescription, privacy: .public))")
+        }
+    }
+
+    private func cancelBackgroundHotWindowTasks() {
+        idleCooldownGeneration &+= 1
+        idleCooldownTask?.cancel()
+        idleCooldownTask = nil
+        rewarmGeneration &+= 1
+        rewarmTask?.cancel()
+        rewarmTask = nil
+        hotWindowInvalidationGeneration &+= 1
+        hotWindowInvalidationTask?.cancel()
+        hotWindowInvalidationTask = nil
+    }
+
+    private func armIdleCooldownIfNeeded() {
+        idleCooldownGeneration &+= 1
+        idleCooldownTask?.cancel()
+        idleCooldownTask = nil
+        let seconds = idleCooldownProvider()
+        guard seconds > 0, isHotWindowActive, !isRecordingToMain.current else { return }
+        let generation = idleCooldownGeneration
+        idleCooldownTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(seconds))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.coolDownFromIdleTimer(generation: generation)
+        }
+    }
+
+    private func coolDownFromIdleTimer(generation: UInt64) {
+        guard generation == idleCooldownGeneration, !Task.isCancelled else { return }
+        idleCooldownTask = nil
+        guard isHotWindowActive, !isRecordingToMain.current else { return }
+        tearDownHotWindow()
+        logger.info("coolDown: hot window encerrado por inatividade configurada (A2DP)")
+    }
+
+    private func scheduleHotWindowInvalidatedCallback() {
+        hotWindowInvalidationGeneration &+= 1
+        hotWindowInvalidationTask?.cancel()
+        hotWindowInvalidationTask = nil
+        guard onHotWindowInvalidated != nil else { return }
+        let generation = hotWindowInvalidationGeneration
+        let waitDuration = rewarmDebounce
+        hotWindowInvalidationTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: waitDuration)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.fireHotWindowInvalidatedIfStillIdle(generation: generation)
+        }
+    }
+
+    private func fireHotWindowInvalidatedIfStillIdle(generation: UInt64) {
+        guard generation == hotWindowInvalidationGeneration, !Task.isCancelled else { return }
+        hotWindowInvalidationTask = nil
+        guard !isRunning, !isHotWindowActive else { return }
+        onHotWindowInvalidated?()
     }
 
     private func matchesHotWindow(deviceUID: String?) -> Bool {
@@ -470,6 +597,7 @@ actor AudioCapture {
         onSamples: (@Sendable ([Float]) -> Void)?,
         timedHandler: (@Sendable (TimestampedAudioChunk) -> Void)?
     ) async throws {
+        cancelBackgroundHotWindowTasks()
         let callTime = now()
 
         if isRunning && !isHotWindowActive {
@@ -603,8 +731,15 @@ actor AudioCapture {
     /// Gravação em andamento = ignora (prepare é destrutivo durante captura).
     func warmUp(deviceUID: String? = nil) async throws {
         guard !isRunning || isHotWindowActive else { return }
+        rewarmGeneration &+= 1
+        rewarmTask?.cancel()
+        rewarmTask = nil
+        hotWindowInvalidationGeneration &+= 1
+        hotWindowInvalidationTask?.cancel()
+        hotWindowInvalidationTask = nil
 
         if timedSamplesHandler == nil && matchesHotWindow(deviceUID: deviceUID) {
+            armIdleCooldownIfNeeded()
             return
         }
 
@@ -667,12 +802,14 @@ actor AudioCapture {
         hotWindowDeviceUID = deviceUID
         hotWindowResolvedDeviceUID = currentResolvedDeviceUID
         lastWarmUpTimestamp = now()
+        armIdleCooldownIfNeeded()
         logger.info("warmUp: hot window ativo para deviceUID=\(deviceUID ?? "system-default", privacy: .public)")
     }
 
     /// Descarta o engine pré-preparado e restaura o default do sistema.
     /// No-op se não havia prepare ativo ou se há gravação em andamento.
     func coolDown() {
+        cancelBackgroundHotWindowTasks()
         guard isHotWindowActive, !isRecordingToMain.current else { return }
         tearDownHotWindow()
         logger.info("coolDown: prewarm descartado")
@@ -681,6 +818,12 @@ actor AudioCapture {
     /// Desmontagem efetiva do prepare — compartilhada por `coolDown`, troca
     /// de device em `start()` e `warmUp()`.
     private func tearDownHotWindow() {
+        idleCooldownGeneration &+= 1
+        idleCooldownTask?.cancel()
+        idleCooldownTask = nil
+        rewarmGeneration &+= 1
+        rewarmTask?.cancel()
+        rewarmTask = nil
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
             configObserver = nil
@@ -948,6 +1091,8 @@ actor AudioCapture {
             // O tap combinado aponta para a mistura da sessão encerrada; ele
             // não pode ser reutilizado como tap de uma gravação só de microfone.
             tearDownHotWindow()
+        } else {
+            armIdleCooldownIfNeeded()
         }
         return result
     }
@@ -1029,7 +1174,8 @@ actor AudioCapture {
         // path. É mais seguro que tentar reinstalar tap com formato antigo.
         if isHotWindowActive && !isRecordingToMain.current {
             tearDownHotWindow()
-            logger.debug("handleConfigurationChange: hot window derrubado pelo HAL, desmontando")
+            scheduleHotWindowInvalidatedCallback()
+            logger.debug("handleConfigurationChange: hot window derrubado pelo HAL, desmontando e agendando notificação")
             return
         }
 

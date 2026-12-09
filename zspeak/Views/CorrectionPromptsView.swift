@@ -88,63 +88,127 @@ struct CorrectionPromptsView: View {
     @State private var remoteSearchError: String?
     @State private var isBusy = false
     @State private var expandedIDs: Set<UUID> = []
+    @State private var isCatalogExpanded = false
+    @State private var scrollTargetPromptID: UUID?
 
     @State private var autosaveToken: Int = 0
+
+    private static let autoPolishDurationOptions: [(seconds: TimeInterval, label: String)] = [
+        (10, "10 segundos"),
+        (15, "15 segundos (padrão)"),
+        (20, "20 segundos"),
+        (30, "30 segundos"),
+        (45, "45 segundos"),
+        (60, "60 segundos"),
+    ]
 
     // MARK: - Body
 
     var body: some View {
-        Form {
-            // Toggle global
-            Section {
-                Toggle(isOn: Bindable(appState).llmCorrectionEnabled) {
-                    ZSRowLabel("Correção LLM ativa", systemImage: "sparkles", color: .purple, subtitle: "Pós-processa a transcrição com o prompt ativo")
-                }
-            }
+        ScrollViewReader { scrollProxy in
+            Form {
+                // 1. Polimento automático opcional em ditados longos
+                Section {
+                    Toggle(isOn: Bindable(appState).llmCorrectionEnabled) {
+                        ZSRowLabel(
+                            "Polimento automático em ditados longos",
+                            systemImage: "sparkles",
+                            color: .purple,
+                            subtitle: "Mantém latência zero nos ditados curtos; aplica o prompt ativo apenas acima da duração mínima"
+                        )
+                    }
 
-            // Modelo LLM compacto
-            Section("Modelo LLM") {
-                modelPicker
-                modelRow
-                if case .downloading(let progress) = modelState {
-                    downloadProgressSummary(fallbackProgress: progress)
-                }
-                if case .error(let message) = modelState {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                }
-            }
-
-            cachedModelsSection
-
-            // Lista de prompts
-            Section("Prompts") {
-                if store.prompts.isEmpty {
-                    ContentUnavailableView {
-                        Label("Nenhum prompt", systemImage: "sparkles")
-                    } description: {
-                        Text("Adicione prompts para correção pós-transcrição ou use um template.")
-                    } actions: {
-                        Menu {
-                            templateMenuItems
+                    if appState.llmCorrectionEnabled {
+                        Picker(selection: Bindable(appState).autoCorrectionMinDurationSeconds) {
+                            ForEach(Self.autoPolishDurationOptions, id: \.seconds) { option in
+                                Text(option.label).tag(option.seconds)
+                            }
                         } label: {
-                            Label("Usar template", systemImage: "wand.and.stars")
+                            ZSRowLabel("Duração mínima do ditado", systemImage: "timer", color: .indigo)
                         }
-                        .menuStyle(.borderlessButton)
                     }
-                } else {
-                    ForEach(store.prompts.indices, id: \.self) { index in
-                        promptRow(at: index)
+                } header: {
+                    Text("Polimento automático")
+                } footer: {
+                    Text("Desligado por padrão para preservar resposta instantânea. Quando ligado, apenas ditados a partir da duração escolhida passam pelo LLM local antes da inserção.")
+                }
+
+                // 2. Lista de prompts NO TOPO (acima do catálogo pesado do HuggingFace)
+                Section("Prompts") {
+                    if store.prompts.isEmpty {
+                        ContentUnavailableView {
+                            Label("Nenhum prompt", systemImage: "sparkles")
+                        } description: {
+                            Text("Adicione prompts para correção pós-transcrição ou use um template.")
+                        } actions: {
+                            Menu {
+                                templateMenuItems
+                            } label: {
+                                Label("Usar template", systemImage: "wand.and.stars")
+                            }
+                            .menuStyle(.borderlessButton)
+                        }
+                    } else {
+                        ForEach(store.prompts.map(\.id), id: \.self) { promptID in
+                            promptRow(for: promptID)
+                                .id(promptID)
+                        }
                     }
                 }
+
+                // 3. Modelo LLM ativo (compacto) + alerta de migração se modelo legado/aposentado
+                Section("Modelo LLM") {
+                    retiredModelMigrationBanner
+                    modelRow
+                    if case .downloading(let progress) = modelState {
+                        downloadProgressSummary(fallbackProgress: progress)
+                    }
+                    if case .error(let message) = modelState {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                // 4. Catálogo HuggingFace e cache local colapsados abaixo dos prompts
+                Section {
+                    DisclosureGroup(isExpanded: $isCatalogExpanded) {
+                        modelPicker
+                        if !cachedModels.isEmpty {
+                            Divider()
+                            cachedModelsList
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            ZSRowLabel(
+                                "Catálogo Hugging Face e cache local",
+                                systemImage: "square.stack.3d.up.fill",
+                                color: .blue,
+                                subtitle: "Trocar modelo, buscar novos MLX e gerenciar cache em disco"
+                            )
+                            Spacer()
+                            if !cachedModels.isEmpty {
+                                ZSStatusChip(text: "\(cachedModels.count) no Mac", tone: .info)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Modelos e armazenamento")
+                }
+            }
+            .formStyle(.grouped)
+            .zsAppSurface()
+            .onChange(of: scrollTargetPromptID) { _, newID in
+                guard let newID else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo(newID, anchor: .center)
+                }
+                scrollTargetPromptID = nil
             }
         }
-        .formStyle(.grouped)
-        .zsAppSurface()
         .navigationTitle("Correção LLM")
-        .navigationSubtitle("Modelo local e prompts de pós-processamento")
+        .navigationSubtitle("Prompts no topo, polimento automático e modelo local")
         .toolbar {
             ToolbarItemGroup {
                 Menu {
@@ -605,54 +669,107 @@ struct CorrectionPromptsView: View {
     }
 
     @ViewBuilder
-    private var cachedModelsSection: some View {
-        if !cachedModels.isEmpty {
-            Section("Cache local") {
-                ForEach(cachedModels) { cached in
-                    HStack(spacing: 10) {
-                        Image(systemName: cached.id == selectedModelID ? "checkmark.circle.fill" : "externaldrive")
-                            .foregroundStyle(cached.id == selectedModelID ? .green : .secondary)
-                            .frame(width: 22)
+    private var retiredModelMigrationBanner: some View {
+        let selectedModel = LLMModelOption.model(for: selectedModelID)
+        let retiredCached = cachedModels.filter { $0.model.isRetiredModel }
+        if selectedModel.isRetiredModel {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Modelo aposentado em uso")
+                        .font(.callout.weight(.semibold))
+                    Text(selectedModel.migrationSuggestion ?? "Este modelo legado foi aposentado. Migre para o modelo padrão atual.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Migrar para \(LLMModelOption.defaultModel.shortName)") {
+                        selectedModelID = LLMModelOption.defaultID
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy || isApplyingModelOperation)
+                }
+            }
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.orange.opacity(0.12))
+            )
+        } else if !retiredCached.isEmpty {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "externaldrive.badge.minus")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(retiredCached.count) modelo\(retiredCached.count == 1 ? "" : "s") aposentado\(retiredCached.count == 1 ? "" : "s") ainda no cache")
+                        .font(.caption.weight(.semibold))
+                    Text("Abra \"Catálogo Hugging Face e cache local\" abaixo para liberar espaço em disco.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Abrir cache") {
+                    isCatalogExpanded = true
+                }
+                .controlSize(.small)
+            }
+        }
+    }
 
-                        VStack(alignment: .leading, spacing: 2) {
+    @ViewBuilder
+    private var cachedModelsList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Cache local")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(cachedModels) { cached in
+                HStack(spacing: 10) {
+                    Image(systemName: cached.id == selectedModelID ? "checkmark.circle.fill" : "externaldrive")
+                        .foregroundStyle(cached.id == selectedModelID ? .green : .secondary)
+                        .frame(width: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
                             Text(cached.model.displayName)
                                 .font(.body)
-                            Text(formattedByteSize(cached.sizeBytes))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Spacer()
-
-                        if cached.id == selectedModelID {
-                            Text("Selecionado")
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.green.opacity(0.2)))
-                                .foregroundStyle(.green)
-                        } else {
-                            Button("Selecionar") {
-                                selectedModelID = cached.id
+                            if cached.model.isRetiredModel {
+                                ZSStatusChip(text: "Aposentado", tone: .warning)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(isBusy || isApplyingModelOperation)
                         }
+                        Text(formattedByteSize(cached.sizeBytes))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
-                        Button("Remover", role: .destructive) {
-                            removeCachedModel(id: cached.id)
+                    Spacer()
+
+                    if cached.id == selectedModelID {
+                        Text("Selecionado")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.green.opacity(0.2)))
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Selecionar") {
+                            selectedModelID = cached.id
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(isBusy || isApplyingModelOperation)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard cached.id != selectedModelID else { return }
-                        guard !isBusy, !isApplyingModelOperation else { return }
-                        selectedModelID = cached.id
+
+                    Button("Remover", role: .destructive) {
+                        removeCachedModel(id: cached.id)
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy || isApplyingModelOperation)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard cached.id != selectedModelID else { return }
+                    guard !isBusy, !isApplyingModelOperation else { return }
+                    selectedModelID = cached.id
                 }
             }
         }
@@ -854,72 +971,89 @@ struct CorrectionPromptsView: View {
     // MARK: - Prompt row
 
     @ViewBuilder
-    private func promptRow(at index: Int) -> some View {
-        let prompt = store.prompts[index]
-        let isExpanded = Binding<Bool>(
-            get: { expandedIDs.contains(prompt.id) },
-            set: { newValue in
-                if newValue { expandedIDs.insert(prompt.id) }
-                else { expandedIDs.remove(prompt.id) }
-            }
-        )
-
-        DisclosureGroup(isExpanded: isExpanded) {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Nome")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("Nome", text: $store.prompts[index].name)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Instrução do sistema")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextEditor(text: $store.prompts[index].systemPrompt)
-                        .frame(minHeight: 60, maxHeight: 100)
-                        .font(.body)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
-                        )
-                }
-
-                HStack {
-                    Button {
-                        store.setActive(prompt)
-                    } label: {
-                        Label(
-                            prompt.isActive ? "Ativo" : "Definir como ativo",
-                            systemImage: prompt.isActive ? "circle.fill" : "circle"
-                        )
-                        .foregroundStyle(prompt.isActive ? .green : .secondary)
+    private func promptRow(for promptID: UUID) -> some View {
+        if let prompt = store.prompts.first(where: { $0.id == promptID }) {
+            let nameBinding = Binding<String>(
+                get: { store.prompts.first(where: { $0.id == promptID })?.name ?? "" },
+                set: { newValue in
+                    if let idx = store.prompts.firstIndex(where: { $0.id == promptID }) {
+                        store.prompts[idx].name = newValue
                     }
-                    .buttonStyle(.borderless)
+                }
+            )
+            let systemPromptBinding = Binding<String>(
+                get: { store.prompts.first(where: { $0.id == promptID })?.systemPrompt ?? "" },
+                set: { newValue in
+                    if let idx = store.prompts.firstIndex(where: { $0.id == promptID }) {
+                        store.prompts[idx].systemPrompt = newValue
+                    }
+                }
+            )
+            let isExpanded = Binding<Bool>(
+                get: { expandedIDs.contains(promptID) },
+                set: { newValue in
+                    if newValue { expandedIDs.insert(promptID) }
+                    else { expandedIDs.remove(promptID) }
+                }
+            )
 
+            DisclosureGroup(isExpanded: isExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Nome")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Nome", text: nameBinding)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Instrução do sistema")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: systemPromptBinding)
+                            .frame(minHeight: 60, maxHeight: 100)
+                            .font(.body)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                            )
+                    }
+
+                    HStack {
+                        Button {
+                            store.setActive(prompt)
+                        } label: {
+                            Label(
+                                prompt.isActive ? "Ativo" : "Definir como ativo",
+                                systemImage: prompt.isActive ? "circle.fill" : "circle"
+                            )
+                            .foregroundStyle(prompt.isActive ? .green : .secondary)
+                        }
+                        .buttonStyle(.borderless)
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            promptToDelete = prompt
+                        } label: {
+                            Label("Apagar", systemImage: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.red)
+                    }
+                }
+                .padding(.vertical, 4)
+            } label: {
+                HStack(spacing: 8) {
+                    Text(prompt.name.isEmpty ? "(sem nome)" : prompt.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(prompt.name.isEmpty ? .secondary : .primary)
+                        .lineLimit(1)
                     Spacer()
-
-                    Button(role: .destructive) {
-                        promptToDelete = prompt
-                    } label: {
-                        Label("Apagar", systemImage: "trash")
+                    if prompt.isActive {
+                        ZSStatusChip(text: "Ativo", tone: .success, systemImage: "checkmark")
                     }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.red)
-                }
-            }
-            .padding(.vertical, 4)
-        } label: {
-            HStack(spacing: 8) {
-                Text(prompt.name.isEmpty ? "(sem nome)" : prompt.name)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(prompt.name.isEmpty ? .secondary : .primary)
-                    .lineLimit(1)
-                Spacer()
-                if prompt.isActive {
-                    ZSStatusChip(text: "Ativo", tone: .success, systemImage: "checkmark")
                 }
             }
         }
@@ -940,6 +1074,7 @@ struct CorrectionPromptsView: View {
         store.addPrompt(name: "Novo prompt", systemPrompt: "")
         if let newID = store.prompts.last?.id {
             expandedIDs.insert(newID)
+            scrollTargetPromptID = newID
         }
     }
 
@@ -947,6 +1082,7 @@ struct CorrectionPromptsView: View {
         store.addPrompt(name: template.name, systemPrompt: template.systemPrompt)
         if let newID = store.prompts.last?.id {
             expandedIDs.insert(newID)
+            scrollTargetPromptID = newID
         }
     }
 

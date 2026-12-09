@@ -1,20 +1,32 @@
 import Foundation
 
-/// Camada de persistência e execução de benchmarks de transcrição
+/// Camada de persistência e execução de benchmarks de transcrição.
 @Observable
 @MainActor
 final class BenchmarkStore {
     var fixtures: [BenchmarkFixture] = []
 
+    /// IDs das fixtures cujo `expectedText` foi revisado explicitamente pelo usuário.
+    /// Fixtures importadas automaticamente do histórico (texto ASR cru) começam não revisadas
+    /// para evitar gravar erros do ASR como gabarito definitivo.
+    private(set) var reviewedFixtureIDs: Set<UUID> = []
+
     private let baseDir: URL
     private let audioDir: URL
     private let fixturesFile: URL
+
+    /// Impede que qualquer mutação ou `importFromHistory` no boot sobrescreva `fixtures.json`
+    /// antes de carregar as fixtures existentes do disco.
+    @ObservationIgnored
+    private var hasLoadedFromDisk: Bool = false
 
     /// Fila serial dedicada a encode + I/O do JSON de fixtures. Fora da main thread.
     @ObservationIgnored
     private let persistQueue: DispatchQueue
 
-    /// Init padrão do app — NÃO faz I/O síncrono. A view deve chamar `loadFixturesAsync()`.
+    /// Init padrão do app — NÃO faz I/O síncrono na criação; qualquer operação que lê ou
+    /// grava (`importFromHistory`, `addFixture`, `cleanupOrphanAudioFiles`, etc.) garante
+    /// carregamento prévio via `ensureFixturesLoaded()`.
     init() {
         let base = SafePath.firstURL(for: .applicationSupportDirectory)
         let defaultBase = base.appendingPathComponent("zspeak", isDirectory: true)
@@ -24,29 +36,66 @@ final class BenchmarkStore {
         fixturesFile = defaultBase.appendingPathComponent("fixtures.json")
         persistQueue = StorePersistQueue.shared(forFileAt: fixturesFile)
         try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
-        // Não carrega fixtures no init — evita bloquear startup/abertura da aba.
+        hasLoadedFromDisk = false
     }
 
-    /// Init usado em testes: carrega síncrono para preservar semântica determinística.
-    init(baseDirectory: URL) {
+    /// Init usado em testes: carrega síncrono por padrão para preservar semântica determinística,
+    /// ou adia o load (`deferLoad: true`) para testar o fluxo assíncrono de boot do app.
+    init(baseDirectory: URL, deferLoad: Bool = false) {
         baseDir = baseDirectory
         audioDir = baseDirectory.appendingPathComponent("audio", isDirectory: true)
         fixturesFile = baseDirectory.appendingPathComponent("fixtures.json")
         persistQueue = StorePersistQueue.shared(forFileAt: fixturesFile)
         try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
-        fixtures = loadFixtures()
+        if !deferLoad {
+            let loaded = loadFixturesFromDisk()
+            fixtures = loaded.fixtures
+            reviewedFixtureIDs = loaded.reviewedIDs
+            hasLoadedFromDisk = true
+        }
     }
 
-    /// Carrega fixtures do disco fora da main actor; publica no main.
+    /// Carrega fixtures do disco fora da main actor; publica no main sem sobrescrever
+    /// caso `ensureFixturesLoaded()` já tenha carregado antes.
     func loadFixturesAsync() async {
+        guard !hasLoadedFromDisk else { return }
         let file = fixturesFile
-        let loaded = await Task.detached(priority: .utility) { () -> [BenchmarkFixture] in
+        let queue = persistQueue
+        let loaded = await Task.detached(priority: .utility) { () -> DecodedFixturesPayload in
+            queue.sync { }
             return decodeFixturesFile(at: file)
         }.value
-        // Só sobrescreve se ainda estiver vazio — evita sobrescrever edições feitas enquanto carregava.
+
+        guard !hasLoadedFromDisk else { return }
+        mergeLoadedPayload(loaded)
+        hasLoadedFromDisk = true
+    }
+
+    /// Garante que `fixtures.json` foi carregado do disco antes de qualquer leitura/mutação/escrita.
+    /// Corrige o bug destrutivo de boot onde `importFromHistory` rodava com `fixtures == []`
+    /// e sobrescrevia `fixtures.json` perdendo todas as fixtures anteriores.
+    private func ensureFixturesLoaded() {
+        guard !hasLoadedFromDisk else { return }
+        let loaded = loadFixturesFromDisk()
+        mergeLoadedPayload(loaded)
+        hasLoadedFromDisk = true
+    }
+
+    private func mergeLoadedPayload(_ loaded: DecodedFixturesPayload) {
         if fixtures.isEmpty {
-            fixtures = loaded
+            fixtures = loaded.fixtures
+            reviewedFixtureIDs = loaded.reviewedIDs
+            return
         }
+
+        // Caso haja fixtures já em memória, mescla preservando as do disco sem duplicar
+        let existingIDs = Set(fixtures.map(\.id))
+        let existingAudioNames = Set(fixtures.map(\.audioFileName))
+        let missingFromMemory = loaded.fixtures.filter {
+            !existingIDs.contains($0.id) && !existingAudioNames.contains($0.audioFileName)
+        }
+        fixtures = missingFromMemory + fixtures
+        reviewedFixtureIDs.formUnion(loaded.reviewedIDs)
     }
 
     /// Retorna conjunto com nomes de arquivo de áudio existentes em disco (uma varredura só).
@@ -56,12 +105,124 @@ final class BenchmarkStore {
         return Set(items)
     }
 
+    // MARK: - Revisão explícita (gabarito validado vs ASR cru)
+
+    /// Indica se o gabarito (`expectedText`) desta fixture foi explicitamente revisado.
+    func isReviewed(_ fixture: BenchmarkFixture) -> Bool {
+        ensureFixturesLoaded()
+        return reviewedFixtureIDs.contains(fixture.id)
+    }
+
+    /// Indica se o gabarito da fixture com o ID fornecido foi explicitamente revisado.
+    func isReviewed(fixtureID: UUID) -> Bool {
+        ensureFixturesLoaded()
+        return reviewedFixtureIDs.contains(fixtureID)
+    }
+
+    /// Fixtures com gabarito revisado pelo usuário.
+    var reviewedFixtures: [BenchmarkFixture] {
+        fixtures.filter { reviewedFixtureIDs.contains($0.id) }
+    }
+
+    /// Fixtures pendentes de revisão (ex.: importadas automaticamente do ASR cru).
+    var unreviewedFixtures: [BenchmarkFixture] {
+        fixtures.filter { !reviewedFixtureIDs.contains($0.id) }
+    }
+
+    /// Marca uma fixture como revisada (opcionalmente atualizando seu `expectedText`) e persiste.
+    func markReviewed(fixtureID: UUID, expectedText: String? = nil) {
+        ensureFixturesLoaded()
+        guard let idx = fixtures.firstIndex(where: { $0.id == fixtureID }) else { return }
+        if let expectedText {
+            fixtures[idx].expectedText = expectedText
+        }
+        reviewedFixtureIDs.insert(fixtureID)
+        saveJSON()
+    }
+
+    /// Atualiza explicitamente o status de revisão de uma fixture.
+    func setReviewed(_ reviewed: Bool, for fixtureID: UUID) {
+        ensureFixturesLoaded()
+        guard fixtures.contains(where: { $0.id == fixtureID }) else { return }
+        if reviewed {
+            reviewedFixtureIDs.insert(fixtureID)
+        } else {
+            reviewedFixtureIDs.remove(fixtureID)
+        }
+        saveJSON()
+    }
+
+    // MARK: - Higiene de WAVs órfãos
+
+    /// Calcula quantidade e tamanho total (bytes) de arquivos `.wav` em `benchmarks/audio/`
+    /// não referenciados por nenhuma fixture em `fixtures.json`.
+    func orphanAudioFilesStats() -> (count: Int, totalBytes: Int64) {
+        ensureFixturesLoaded()
+        persistQueue.sync { }
+
+        let referenced = Set(fixtures.map(\.audioFileName))
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: audioDir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+
+        var count = 0
+        var totalBytes: Int64 = 0
+        for url in urls where url.pathExtension.lowercased() == "wav" && !referenced.contains(url.lastPathComponent) {
+            count += 1
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                totalBytes += Int64(size)
+            }
+        }
+        return (count, totalBytes)
+    }
+
+    /// Remove arquivos `.wav` órfãos em `benchmarks/audio/` não referenciados por `fixtures.json`.
+    /// Garante o carregamento de `fixtures.json` antes de remover qualquer arquivo.
+    /// Retorna a quantidade de WAVs órfãos removidos.
+    @discardableResult
+    func cleanupOrphanAudioFiles() -> Int {
+        ensureFixturesLoaded()
+        persistQueue.sync { }
+
+        let referenced = Set(fixtures.map(\.audioFileName))
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: audioDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        var removedCount = 0
+        for url in urls where url.pathExtension.lowercased() == "wav" && !referenced.contains(url.lastPathComponent) {
+            if (try? fm.removeItem(at: url)) != nil {
+                removedCount += 1
+            }
+        }
+        return removedCount
+    }
+
     // MARK: - API pública
 
-    /// Adiciona uma fixture e salva no JSON
-    func addFixture(name: String, expectedText: String, audioFileName: String, duration: TimeInterval) {
+    /// Adiciona uma fixture e salva no JSON.
+    /// Fixtures criadas manualmente com gabarito explícito entram revisadas por padrão (`isReviewed: true`).
+    func addFixture(
+        name: String,
+        expectedText: String,
+        audioFileName: String,
+        duration: TimeInterval,
+        isReviewed: Bool = true
+    ) {
+        ensureFixturesLoaded()
+        let id = UUID()
         let fixture = BenchmarkFixture(
-            id: UUID(),
+            id: id,
             name: name,
             expectedText: expectedText,
             audioFileName: audioFileName,
@@ -69,21 +230,23 @@ final class BenchmarkStore {
             lastResult: nil
         )
         fixtures.append(fixture)
+        if isReviewed {
+            reviewedFixtureIDs.insert(id)
+        }
         saveJSON()
     }
 
     /// Remove fixture e seu arquivo WAV do disco.
-    /// O `removeItem` é rápido e fica síncrono para que callers que checam
-    /// `fileExists` imediatamente após a remoção vejam o arquivo removido.
     func deleteFixture(_ fixture: BenchmarkFixture) {
+        ensureFixturesLoaded()
         fixtures.removeAll { $0.id == fixture.id }
+        reviewedFixtureIDs.remove(fixture.id)
         let fileURL = audioDir.appendingPathComponent(fixture.audioFileName)
         try? FileManager.default.removeItem(at: fileURL)
         saveJSON()
     }
 
     /// Copia WAV para benchmarks/audio/, retorna fileName (UUID.wav).
-    /// Síncrono pois callers (view de import) esperam o fileName retornado logo em seguida.
     func importWAV(from sourceURL: URL) throws -> String {
         let fileName = "\(UUID().uuidString).wav"
         let destURL = audioDir.appendingPathComponent(fileName)
@@ -92,23 +255,13 @@ final class BenchmarkStore {
     }
 
     /// Retorna URL do arquivo WAV se existir.
-    /// Drena writes pendentes antes de consultar.
     func audioURL(for fixture: BenchmarkFixture) -> URL? {
         persistQueue.sync { }
         let url = audioDir.appendingPathComponent(fixture.audioFileName)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    /// Lê WAV PCM 16-bit LE 16 kHz, retorna samples Float normalizados (mono;
-    /// múltiplos canais são mixados por média).
-    ///
-    /// Parseia os chunks RIFF de verdade em vez de pular 44 bytes fixos: WAVs
-    /// do CoreAudio (`say`, `afconvert`, `AVAudioFile`) frequentemente inserem
-    /// chunk `FLLR` de padding antes do `data` — o skip fixo interpretava
-    /// header+padding como PCM e alimentava lixo silencioso ao ASR (WER ~100%
-    /// sem nenhum erro reportado). Também valida o `fmt `: WAV importado com
-    /// 44,1 kHz/float32/estéreo agora falha com mensagem clara em vez de
-    /// corromper o benchmark.
+    /// Lê WAV PCM 16-bit LE 16 kHz, retorna samples Float normalizados.
     func loadSamples(for fixture: BenchmarkFixture) throws -> [Float] {
         let url = audioDir.appendingPathComponent(fixture.audioFileName)
         let data = try Data(contentsOf: url)
@@ -137,7 +290,6 @@ final class BenchmarkStore {
         var bitsPerSample: Int = 0
         var pcmRange: Range<Int>?
 
-        // Varre os chunks: "fmt " descreve o formato; "data" contém o PCM.
         var offset = 12
         while offset + 8 <= data.count {
             let chunkID = data[offset..<(offset + 4)]
@@ -146,8 +298,6 @@ final class BenchmarkStore {
             guard chunkSize >= 0, body <= data.count else { break }
             let bodyEnd = min(body + chunkSize, data.count)
 
-            // `bodyEnd - body >= 16` (e não só chunkSize): um arquivo truncado
-            // no meio do fmt declararia 16 bytes sem contê-los — crash no read.
             if chunkID.elementsEqual("fmt ".utf8), bodyEnd - body >= 16 {
                 audioFormat = readUInt16(body)
                 channels = Int(readUInt16(body + 2))
@@ -157,14 +307,12 @@ final class BenchmarkStore {
                 pcmRange = body..<bodyEnd
             }
 
-            // Chunks RIFF são alinhados em 2 bytes.
             offset = body + chunkSize + (chunkSize % 2)
         }
 
         guard let pcmRange, channels > 0 else {
             throw BenchmarkError.invalidWAV
         }
-        // 1 = PCM linear; 0xFFFE = WAVE_FORMAT_EXTENSIBLE (aceito se 16-bit).
         guard audioFormat == 1 || audioFormat == 0xFFFE, bitsPerSample == 16 else {
             throw BenchmarkError.unsupportedFormat(
                 detail: "formato \(audioFormat), \(bitsPerSample)-bit — o benchmark aceita PCM 16-bit"
@@ -179,8 +327,6 @@ final class BenchmarkStore {
         let pcmData = data[pcmRange]
         let frameCount = pcmData.count / (2 * channels)
         var samples = [Float](repeating: 0, count: frameCount)
-        // Leitura byte a byte: WAV malformado pode deixar o PCM em offset
-        // ímpar, e `bindMemory(to: Int16.self)` desalinhado é UB.
         pcmData.withUnsafeBytes { rawBuffer in
             let scale = Float(1.0 / 32767.0)
             for frame in 0..<frameCount {
@@ -198,11 +344,11 @@ final class BenchmarkStore {
     }
 
     /// Executa benchmark para uma fixture usando closure de transcrição.
-    /// Usa WER/CER, que são mais confiáveis para regressão de ASR do que word overlap.
     func runBenchmark(
         fixture: BenchmarkFixture,
         transcribe: ([Float]) async throws -> String
     ) async throws {
+        ensureFixturesLoaded()
         let samples = try loadSamples(for: fixture)
 
         let clock = ContinuousClock()
@@ -233,20 +379,24 @@ final class BenchmarkStore {
             characterErrorRate: characterErrorRate
         )
 
-        // Atualizar fixture com resultado
         if let index = fixtures.firstIndex(where: { $0.id == fixture.id }) {
             fixtures[index].lastResult = result
             saveJSON()
         }
     }
 
-    /// Executa todos os benchmarks sequencialmente.
-    /// A primeira inferência após o load do modelo CoreML inclui a
-    /// especialização do grafo para o ANE — sem warm-up, esse custo contamina
-    /// a latência da primeira fixture (e o max/p95 do agregado).
-    func runAll(transcribe: ([Float]) async throws -> String) async {
+    /// Executa benchmarks sequencialmente. Quando `onlyReviewed == true`, ignora
+    /// fixtures não revisadas (texto ASR cru sem validação humana).
+    func runAll(
+        onlyReviewed: Bool = false,
+        transcribe: ([Float]) async throws -> String
+    ) async {
+        ensureFixturesLoaded()
+        let targetFixtures = onlyReviewed ? reviewedFixtures : fixtures
+        guard !targetFixtures.isEmpty else { return }
+
         await warmUpTranscriber(transcribe)
-        for fixture in fixtures {
+        for fixture in targetFixtures {
             try? await runBenchmark(fixture: fixture, transcribe: transcribe)
         }
     }
@@ -257,16 +407,13 @@ final class BenchmarkStore {
     }
 
     /// Avalia um perfil sem sobrescrever `lastResult` das fixtures.
-    ///
-    /// Use para comparar tuning de ASR/LLM antes de adotar o candidato como
-    /// padrão. Retorna médias de WER/CER/latência sobre as fixtures que rodaram
-    /// com sucesso e conta falhas separadamente.
     func evaluateProfile(
         name: String,
+        onlyReviewed: Bool = false,
         transcribe: ([Float]) async throws -> String
     ) async -> BenchmarkProfileSummary {
-        // Warm-up também aqui: em `compareProfiles`, o baseline rodava frio e
-        // o candidato herdava caches quentes — viés sistemático de ordem.
+        ensureFixturesLoaded()
+        let targetFixtures = onlyReviewed ? reviewedFixtures : fixtures
         await warmUpTranscriber(transcribe)
 
         var wordErrorRates: [Double] = []
@@ -274,7 +421,7 @@ final class BenchmarkStore {
         var latencies: [TimeInterval] = []
         var failedCount = 0
 
-        for fixture in fixtures {
+        for fixture in targetFixtures {
             do {
                 let result = try await evaluateFixture(fixture, transcribe: transcribe)
                 wordErrorRates.append(result.wordErrorRate)
@@ -287,7 +434,7 @@ final class BenchmarkStore {
 
         return BenchmarkProfileSummary(
             profileName: name,
-            fixtureCount: fixtures.count,
+            fixtureCount: targetFixtures.count,
             successfulCount: wordErrorRates.count,
             failedCount: failedCount,
             averageWordErrorRate: Self.average(wordErrorRates),
@@ -301,23 +448,83 @@ final class BenchmarkStore {
         baselineName: String,
         baseline: ([Float]) async throws -> String,
         candidateName: String,
-        candidate: ([Float]) async throws -> String
+        candidate: ([Float]) async throws -> String,
+        onlyReviewed: Bool = false
     ) async -> BenchmarkProfileComparison {
-        let baselineSummary = await evaluateProfile(name: baselineName, transcribe: baseline)
-        let candidateSummary = await evaluateProfile(name: candidateName, transcribe: candidate)
+        let baselineSummary = await evaluateProfile(name: baselineName, onlyReviewed: onlyReviewed, transcribe: baseline)
+        let candidateSummary = await evaluateProfile(name: candidateName, onlyReviewed: onlyReviewed, transcribe: candidate)
         return BenchmarkProfileComparison(
             baseline: baselineSummary,
             candidate: candidateSummary
         )
     }
 
+    /// Promove um registro específico do histórico como fixture já revisada com o
+    /// gabarito validado pelo usuário.
+    @discardableResult
+    func promoteFromHistory(
+        record: TranscriptionRecord,
+        historyStore: TranscriptionStore,
+        reviewedExpectedText: String,
+        name: String? = nil
+    ) -> BenchmarkFixture? {
+        ensureFixturesLoaded()
+        guard let sourceURL = historyStore.audioURL(for: record) else { return nil }
+
+        let fileName = sourceURL.lastPathComponent
+        let destURL = audioDir.appendingPathComponent(fileName)
+        let fm = FileManager.default
+
+        if let existingIndex = fixtures.firstIndex(where: { $0.audioFileName == fileName }) {
+            fixtures[existingIndex].expectedText = reviewedExpectedText
+            if let name, !name.isEmpty {
+                fixtures[existingIndex].name = name
+            }
+            reviewedFixtureIDs.insert(fixtures[existingIndex].id)
+            saveJSON()
+            return fixtures[existingIndex]
+        }
+
+        if !fm.fileExists(atPath: destURL.path) {
+            do {
+                try fm.copyItem(at: sourceURL, to: destURL)
+            } catch {
+                return nil
+            }
+        }
+
+        let trimmedExpected = reviewedExpectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fixtureName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? String(trimmedExpected.prefix(60))
+        let fixture = BenchmarkFixture(
+            id: UUID(),
+            name: fixtureName,
+            expectedText: trimmedExpected,
+            audioFileName: fileName,
+            duration: record.duration,
+            lastResult: nil
+        )
+        fixtures.append(fixture)
+        reviewedFixtureIDs.insert(fixture.id)
+        saveJSON()
+        return fixture
+    }
+
     /// Importa transcrições do histórico como fixtures de benchmark.
     ///
-    /// Quando `limit` é informado, pega apenas as transcrições mais recentes.
-    /// Registros gerados por correção LLM são ignorados porque normalmente não
-    /// representam áudio original.
+    /// Garante o carregamento prévio de `fixtures.json` antes de mesclar para nunca
+    /// destruir fixtures existentes no boot. Fixtures importadas do histórico entram
+    /// por padrão como **não revisadas** (`markAsReviewed: false`), sinalizando que
+    /// o `expectedText` ainda é saída crua do ASR e precisa de revisão antes de virar
+    /// gabarito definitivo.
     @discardableResult
-    func importFromHistory(historyStore: TranscriptionStore, limit: Int? = nil) -> Int {
+    func importFromHistory(
+        historyStore: TranscriptionStore,
+        limit: Int? = nil,
+        markAsReviewed: Bool = false
+    ) -> Int {
+        ensureFixturesLoaded()
+
         let fm = FileManager.default
         let sortedRecords = historyStore.records
             .filter { $0.sourceRecordID == nil }
@@ -329,14 +536,19 @@ final class BenchmarkStore {
             recordsToImport = sortedRecords
         }
 
+        var existingAudioNames = Set(fixtures.map(\.audioFileName))
         var importedCount = 0
+
         for record in recordsToImport {
             guard let sourceURL = historyStore.audioURL(for: record) else { continue }
 
-            let destURL = audioDir.appendingPathComponent(sourceURL.lastPathComponent)
+            let fileName = sourceURL.lastPathComponent
+            let destURL = audioDir.appendingPathComponent(fileName)
 
-            // Só importa se o WAV ainda não existe no benchmarks/audio/
-            guard !fm.fileExists(atPath: destURL.path) else { continue }
+            // Só importa se o WAV ainda não está referenciado nem existe em benchmarks/audio/
+            guard !existingAudioNames.contains(fileName), !fm.fileExists(atPath: destURL.path) else {
+                continue
+            }
 
             do {
                 try fm.copyItem(at: sourceURL, to: destURL)
@@ -344,19 +556,26 @@ final class BenchmarkStore {
                 continue
             }
 
+            let id = UUID()
             let fixture = BenchmarkFixture(
-                id: UUID(),
+                id: id,
                 name: record.text.prefix(60).description,
                 expectedText: record.text,
-                audioFileName: sourceURL.lastPathComponent,
+                audioFileName: fileName,
                 duration: record.duration,
                 lastResult: nil
             )
             fixtures.append(fixture)
+            existingAudioNames.insert(fileName)
+            if markAsReviewed {
+                reviewedFixtureIDs.insert(id)
+            }
             importedCount += 1
         }
 
-        saveJSON()
+        if importedCount > 0 {
+            saveJSON()
+        }
         return importedCount
     }
 
@@ -398,15 +617,21 @@ final class BenchmarkStore {
         return values.reduce(0, +) / Double(values.count)
     }
 
-    /// Envelope versionado: `{ schemaVersion: 1, fixtures: [...] }`.
+    /// Envelope versionado: `{ schemaVersion: 1, fixtures: [...], reviewedFixtureIDs?: [...] }`.
     fileprivate struct Envelope: Codable {
         let schemaVersion: Int
         let fixtures: [BenchmarkFixture]
+        let reviewedFixtureIDs: [UUID]?
     }
 
     /// Captura snapshot no main e enfileira encode+write no background.
+    /// Protegido por `hasLoadedFromDisk` para nunca sobrescrever `fixtures.json` antes do load.
     private func saveJSON() {
+        guard hasLoadedFromDisk else { return }
         let snapshot = fixtures
+        let validIDs = Set(snapshot.map(\.id))
+        let reviewedSnapshot = Array(reviewedFixtureIDs.intersection(validIDs))
+            .sorted { $0.uuidString < $1.uuidString }
         let file = fixturesFile
         persistQueue.async {
             let encoder = JSONEncoder()
@@ -415,7 +640,8 @@ final class BenchmarkStore {
 
             let envelope = Envelope(
                 schemaVersion: BenchmarkStoreSchema.currentVersion,
-                fixtures: snapshot
+                fixtures: snapshot,
+                reviewedFixtureIDs: reviewedSnapshot.isEmpty ? nil : reviewedSnapshot
             )
 
             guard let data = try? encoder.encode(envelope) else { return }
@@ -424,8 +650,7 @@ final class BenchmarkStore {
     }
 
     /// Load síncrono do disco — drena pendentes antes de ler.
-    /// Só chamado pelo init de testes; o app usa `loadFixturesAsync()`.
-    private func loadFixtures() -> [BenchmarkFixture] {
+    private func loadFixturesFromDisk() -> DecodedFixturesPayload {
         persistQueue.sync { }
         return decodeFixturesFile(at: fixturesFile)
     }
@@ -438,11 +663,16 @@ enum BenchmarkStoreSchema {
     static let currentVersion = 1
 }
 
+fileprivate struct DecodedFixturesPayload: Sendable {
+    let fixtures: [BenchmarkFixture]
+    let reviewedIDs: Set<UUID>
+}
+
 /// Decodifica o arquivo de fixtures com fallback de versão / legado.
 /// Pure (sem estado) — safe para `Task.detached`.
-fileprivate func decodeFixturesFile(at file: URL) -> [BenchmarkFixture] {
+fileprivate func decodeFixturesFile(at file: URL) -> DecodedFixturesPayload {
     guard FileManager.default.fileExists(atPath: file.path) else {
-        return []
+        return DecodedFixturesPayload(fixtures: [], reviewedIDs: [])
     }
 
     let data: Data
@@ -450,7 +680,7 @@ fileprivate func decodeFixturesFile(at file: URL) -> [BenchmarkFixture] {
         data = try Data(contentsOf: file)
     } catch {
         StoreLog.shared.log("BenchmarkStore: falha ao ler \(file.lastPathComponent): \(error)")
-        return []
+        return DecodedFixturesPayload(fixtures: [], reviewedIDs: [])
     }
 
     let decoder = JSONDecoder()
@@ -458,20 +688,23 @@ fileprivate func decodeFixturesFile(at file: URL) -> [BenchmarkFixture] {
 
     if let envelope = try? decoder.decode(BenchmarkStore.Envelope.self, from: data) {
         if envelope.schemaVersion == BenchmarkStoreSchema.currentVersion {
-            return envelope.fixtures
+            let validIDs = Set(envelope.fixtures.map(\.id))
+            let reviewed = Set(envelope.reviewedFixtureIDs ?? []).intersection(validIDs)
+            return DecodedFixturesPayload(fixtures: envelope.fixtures, reviewedIDs: reviewed)
         }
         StoreLog.shared.log("BenchmarkStore: schemaVersion desconhecida \(envelope.schemaVersion); fazendo backup e começando vazio")
         StoreLog.shared.backup(fileURL: file)
-        return []
+        return DecodedFixturesPayload(fixtures: [], reviewedIDs: [])
     }
 
     if let legacy = try? decoder.decode([BenchmarkFixture].self, from: data) {
-        return legacy
+        // Fixtures legadas sem flag entram como não revisadas para evitar gabarito ASR cru
+        return DecodedFixturesPayload(fixtures: legacy, reviewedIDs: [])
     }
 
     StoreLog.shared.log("BenchmarkStore: JSON malformado em \(file.lastPathComponent); fazendo backup")
     StoreLog.shared.backup(fileURL: file)
-    return []
+    return DecodedFixturesPayload(fixtures: [], reviewedIDs: [])
 }
 
 // MARK: - Erros

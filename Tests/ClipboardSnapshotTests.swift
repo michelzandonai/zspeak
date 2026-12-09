@@ -3,8 +3,7 @@ import Foundation
 import Testing
 @testable import zspeak
 
-/// Testes do snapshot/restauração do clipboard usados pelo TextInserter para
-/// devolver o conteúdo do usuário após o paste automático da transcrição.
+/// Testes do snapshot/restauração do clipboard usados pelo TextInserter e SelectedTextReader.
 /// Usa pasteboards únicos (withUniqueName) — não toca NSPasteboard.general,
 /// então roda em paralelo sem interferir em outras suítes.
 @Suite("ClipboardSnapshot")
@@ -19,7 +18,6 @@ struct ClipboardSnapshotTests {
         let snapshot = ClipboardSnapshot.capture(from: pasteboard)
         #expect(!snapshot.isEmpty)
 
-        // Simula o paste da transcrição sobrescrevendo o clipboard
         pasteboard.clearContents()
         pasteboard.setString("transcrição zspeak", forType: .string)
         let changeCount = pasteboard.changeCount
@@ -85,6 +83,33 @@ struct ClipboardSnapshotTests {
         #expect(!restored)
         #expect(pasteboard.string(forType: .string) == "transcrição zspeak")
     }
+
+    @Test("restoreIncludingEmpty limpa clipboard transitório se changeCount não mudou (SelectedTextReader)")
+    func testRestoreIncludingEmptyRespectsChangeCount() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        pasteboard.clearContents()
+
+        let emptySnapshot = ClipboardSnapshot.capture(from: pasteboard)
+        #expect(emptySnapshot.isEmpty)
+
+        // Simula Cmd+C temporário do SelectedTextReader
+        pasteboard.clearContents()
+        pasteboard.setString("seleção temporária", forType: .string)
+        let copyChangeCount = pasteboard.changeCount
+
+        #expect(emptySnapshot.restoreIncludingEmpty(to: pasteboard, ifChangeCountIs: copyChangeCount) == true)
+        #expect(pasteboard.string(forType: .string) == nil)
+
+        // Se outro app copiou no meio tempo, restoreIncludingEmpty aborta
+        pasteboard.clearContents()
+        pasteboard.setString("seleção temporária", forType: .string)
+        let staleCount = pasteboard.changeCount
+        pasteboard.clearContents()
+        pasteboard.setString("cópia do usuário", forType: .string)
+
+        #expect(emptySnapshot.restoreIncludingEmpty(to: pasteboard, ifChangeCountIs: staleCount) == false)
+        #expect(pasteboard.string(forType: .string) == "cópia do usuário")
+    }
 }
 
 /// Testes do agendamento de restauração no TextInserter. Serializado porque
@@ -93,15 +118,16 @@ struct ClipboardSnapshotTests {
 @MainActor
 struct TextInserterClipboardRestoreTests {
 
-    /// Executa o corpo com delay de restore curto, preservando o valor global.
     private func withShortRestoreDelay(_ body: () async throws -> Void) async rethrows {
-        let original = TextInserter.clipboardRestoreDelay
-        TextInserter.clipboardRestoreDelay = 10_000_000 // 10 ms
-        defer {
-            TextInserter.clipboardRestoreDelay = original
-            TextInserter.pendingClipboardRestore = nil
+        try await withTextInserterLock {
+            let original = TextInserter.clipboardRestoreDelay
+            TextInserter.clipboardRestoreDelay = 10_000_000 // 10 ms
+            defer {
+                TextInserter.clipboardRestoreDelay = original
+                TextInserter.pendingClipboardRestore = nil
+            }
+            try await body()
         }
-        try await body()
     }
 
     @Test("restaura o conteúdo do usuário após o delay quando nada mudou")
@@ -143,8 +169,6 @@ struct TextInserterClipboardRestoreTests {
                 snapshot, to: pasteboard, ifChangeCountIs: changeCountAposPaste
             )
 
-            // Usuário copia algo novo antes do delay expirar (síncrono no
-            // MainActor — a task de restore só roda depois deste ponto)
             pasteboard.clearContents()
             pasteboard.setString("cópia nova do usuário", forType: .string)
 

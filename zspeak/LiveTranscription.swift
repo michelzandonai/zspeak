@@ -10,6 +10,15 @@ protocol LiveTranscriptionSession: Sendable {
     func append(_ samples: [Float]) async
     func finish() async throws -> String
     func cancel() async
+    /// Encerra a sessão imediatamente sem aguardar a inferência CoreML em voo
+    /// que será descartada no stop, eliminando bloqueio antes do VAD/batch final.
+    func cancelImmediately() async
+}
+
+extension LiveTranscriptionSession {
+    func cancelImmediately() async {
+        await cancel()
+    }
 }
 
 actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
@@ -18,7 +27,10 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
     private static let sampleRate = 16_000
     private static let minimumPreviewSamples = sampleRate
     private static let previewStrideSamples = 12_000
-    private static let trailingPaddingSamples = 3_200
+    /// Silêncio curto à esquerda (100 ms) para evitar corte do primeiro fonema no preview.
+    static let leadingPaddingSamples = 1_600
+    /// Silêncio curto à direita (200 ms) para estabilidade de borda do encoder.
+    static let trailingPaddingSamples = 3_200
     /// Janela máxima re-transcrita por preview. Acima disso, o trecho mais
     /// antigo é "commitado" (transcrito uma última vez e congelado como texto
     /// confirmado) e sai da janela. Sem o commit, cada preview re-transcrevia
@@ -32,6 +44,7 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
 
     private let transcribePreview: PreviewTranscriber
     private let onUpdate: @Sendable (LiveTranscriptionUpdate) -> Void
+    private let conditionAudio: Bool
 
     /// Janela corrente de áudio (o prefixo já commitado é descartado).
     private var samples: [Float] = []
@@ -46,10 +59,12 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
 
     init(
         transcribePreview: @escaping PreviewTranscriber,
-        onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void
+        onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void,
+        conditionAudio: Bool = true
     ) {
         self.transcribePreview = transcribePreview
         self.onUpdate = onUpdate
+        self.conditionAudio = conditionAudio
     }
 
     func append(_ newSamples: [Float]) async {
@@ -59,22 +74,30 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
     }
 
     func finish() async throws -> String {
-        await closeProcessing()
+        await closeProcessing(waitForInFlight: true)
         return lastPublishedText
     }
 
     func cancel() async {
-        await closeProcessing()
+        await closeProcessing(waitForInFlight: true)
     }
 
-    private func closeProcessing() async {
+    /// Cancelamento não-bloqueante: fecha a sessão, cancela a task em voo e retorna
+    /// de imediato sem aguardar a predição CoreML descartada.
+    func cancelImmediately() async {
+        await closeProcessing(waitForInFlight: false)
+    }
+
+    private func closeProcessing(waitForInFlight: Bool) async {
         isClosed = true
         pendingPreview = false
         let task = processingTask
         task?.cancel()
-        // CoreML pode estar dentro de uma prediction não cancelável. Espera
-        // esse trabalho terminar antes do batch final usar o mesmo ANE.
-        await task?.value
+        if waitForInFlight {
+            // CoreML pode estar dentro de uma prediction não cancelável. Espera
+            // esse trabalho terminar antes do batch final usar o mesmo ANE.
+            await task?.value
+        }
         processingTask = nil
         samples = []
     }
@@ -103,9 +126,9 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
                 windowSize: Self.commitCutWindowSamples,
                 searchEnd: Self.commitWindowSamples
             )
-            let commitChunk = AudioSamplePadding.addingSilence(
-                to: samples[0..<cut], trailing: Self.trailingPaddingSamples,
-                minimumCount: Self.minimumPreviewSamples
+            let commitChunk = Self.prepareChunkForPreview(
+                samples[0..<cut],
+                conditionAudio: conditionAudio
             )
             samples.removeFirst(cut)
             lastRequestedSampleCount = samples.count
@@ -119,7 +142,7 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         lastRequestedSampleCount = samples.count
         // Snapshot já independente: append não precisa copiar toda a janela
         // enquanto a inferência aguarda, além da cópia feita para o padding.
-        let snapshot = Self.prepareForPreview(samples)
+        let snapshot = Self.prepareForPreview(samples, conditionAudio: conditionAudio)
         processingTask = Task { [weak self] in
             await self?.processPreview(snapshot)
         }
@@ -192,9 +215,33 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         [lhs, rhs].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    private static func prepareForPreview(_ samples: [Float]) -> [Float] {
-        AudioSamplePadding.addingSilence(
-            to: samples, trailing: trailingPaddingSamples, minimumCount: minimumPreviewSamples
+    private static func prepareForPreview(_ samples: [Float], conditionAudio: Bool) -> [Float] {
+        guard conditionAudio else {
+            return AudioSamplePadding.addingSilence(
+                to: samples, trailing: trailingPaddingSamples, minimumCount: minimumPreviewSamples
+            )
+        }
+        let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(samples)
+        return AudioSamplePadding.addingSilence(
+            to: conditioned,
+            leading: leadingPaddingSamples,
+            trailing: trailingPaddingSamples,
+            minimumCount: minimumPreviewSamples
+        )
+    }
+
+    private static func prepareChunkForPreview(_ slice: ArraySlice<Float>, conditionAudio: Bool) -> [Float] {
+        guard conditionAudio else {
+            return AudioSamplePadding.addingSilence(
+                to: slice, trailing: trailingPaddingSamples, minimumCount: minimumPreviewSamples
+            )
+        }
+        let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(Array(slice))
+        return AudioSamplePadding.addingSilence(
+            to: conditioned,
+            leading: leadingPaddingSamples,
+            trailing: trailingPaddingSamples,
+            minimumCount: minimumPreviewSamples
         )
     }
 

@@ -37,23 +37,161 @@ enum PTBRTextNormalizer {
     struct Options {
         var convertNumbers = true
         var capitalizeSentences = false
+        var cleanSpeechArtifacts = true
+        /// Ranges protegidos (em UTF-16 sobre o texto de entrada) para não sofrerem
+        /// capitalização (ex.: spans substituídos pelo `VocabularyStore`).
+        var protectedRanges: [NSRange] = []
+        /// Tokens cujo casing inicial deve ser preservado em `capitalizeSentenceStarts`
+        /// (ex.: termos lowercase/mixed-case do vocabulário customizado).
+        var protectedTokens: Set<String> = []
 
-        init(convertNumbers: Bool = true, capitalizeSentences: Bool = false) {
+        init(
+            convertNumbers: Bool = true,
+            capitalizeSentences: Bool = false,
+            cleanSpeechArtifacts: Bool = true,
+            protectedRanges: [NSRange] = [],
+            protectedTokens: Set<String> = []
+        ) {
             self.convertNumbers = convertNumbers
             self.capitalizeSentences = capitalizeSentences
+            self.cleanSpeechArtifacts = cleanSpeechArtifacts
+            self.protectedRanges = protectedRanges
+            self.protectedTokens = protectedTokens
         }
     }
 
     static func normalize(_ text: String, options: Options = Options()) -> String {
         guard !text.isEmpty else { return text }
+
+        // Extrai tokens dos ranges protegidos antes de transformações que possam
+        // alterar o tamanho da string, preservando a proteção até a capitalização.
+        var effectiveProtectedTokens = options.protectedTokens
+        if !options.protectedRanges.isEmpty {
+            let ns = text as NSString
+            for range in options.protectedRanges
+            where range.location >= 0 && NSMaxRange(range) <= ns.length {
+                let snippet = ns.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !snippet.isEmpty {
+                    effectiveProtectedTokens.insert(snippet)
+                }
+            }
+        }
+
         var result = text
+        if options.cleanSpeechArtifacts {
+            result = cleanDeterministicArtifacts(in: result)
+        }
         if options.convertNumbers {
             result = convertSpokenNumbers(in: result)
         }
         if options.capitalizeSentences {
-            result = capitalizeSentenceStarts(in: result)
+            let validRanges = (result == text) ? options.protectedRanges : []
+            result = capitalizeSentenceStarts(
+                in: result,
+                protectedRanges: validRanges,
+                protectedTokens: effectiveProtectedTokens
+            )
         }
         return result
+    }
+
+    // MARK: - Limpeza determinística instantânea
+
+    private static let spuriousPeriodStutterMid = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(o|a|os|as|no|na|nos|nas|de|do|da|dos|das|em|para|pra|com|que|um|uma|por|ao|aos|e)\.[ \t]+\1(?:\.(?=[ \t]+[\p{L}\p{N}]))?(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let spuriousPeriodStutterEnd = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(o|a|os|as|no|na|nos|nas|de|do|da|dos|das|em|para|pra|com|que|um|uma|por|ao|aos|e)\.[ \t]+\1\.(?=[ \t]*\z)"#,
+        options: .caseInsensitive
+    )
+    private static let repeatedFunctionWord = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(a|o|as|os|de|do|da|dos|das|em|no|na|nos|nas|para|pra|pro|com|por|que|se|um|uma|e|ou|mas|eu|ele|ela|isso|esse|essa|aqui|ao|aos)[ \t]+\1(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let malformedPunctuationRules: [(regex: NSRegularExpression, template: String)] = [
+        (try! NSRegularExpression(pattern: #"\.+\?"#), "?"),
+        (try! NSRegularExpression(pattern: #"\?\."#), "?"),
+        (try! NSRegularExpression(pattern: #"\.+!"#), "!"),
+        (try! NSRegularExpression(pattern: #"!\."#), "!"),
+        (try! NSRegularExpression(pattern: #",[ \t]*\?"#), "?"),
+        (try! NSRegularExpression(pattern: #",[ \t]*!"#), "!"),
+        (try! NSRegularExpression(pattern: #",\."#), "."),
+        (try! NSRegularExpression(pattern: #"\.,"#), ","),
+        (try! NSRegularExpression(pattern: #"(?<!\.)\.\.(?!\.)"#), "."),
+    ]
+    private static let feminineArticlePI = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(a|na|da|uma|pela|essa|esta|aquela|sua|nossa)[ \t]+pi(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let vmcpAcronym = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])vmcp(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let anchoredDeAI = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])([Pp]arte|[Cc]entral|[Mm]odelo|[Mm]odelos|[Aa]gente|[Aa]gentes|[Ff]erramenta|[Ff]erramentas|[Cc]amada|[Ss]erviço|[Ss]erviços|[Rr]ecurso|[Rr]ecursos)[ \t]+de[ \t]+A(?![\p{L}\p{N}])"#
+    )
+
+    /// Limpeza determinística sem latência aplicada fora de literais técnicos:
+    /// gaguejos literais (`A A`, `de de`, `o. O`, `no. No.`), pontuação malformada
+    /// (`.?`, `?.`, `..`) e siglas curtas com artigo (`a/na PI` → `API`, `VMCP` → `via MCP`,
+    /// `parte/central de A` → `parte/central de IA`).
+    static func cleanDeterministicArtifacts(in text: String) -> String {
+        guard !text.isEmpty else { return text }
+
+        let literals = TextLiteralProtection.ranges(in: text)
+        if literals.isEmpty {
+            return cleanPlainSegment(text)
+        }
+
+        var output = ""
+        output.reserveCapacity(text.count)
+        var start = text.startIndex
+        for literal in literals {
+            guard let range = Range(literal, in: text) else { continue }
+            if start < range.lowerBound {
+                output += cleanPlainSegment(String(text[start..<range.lowerBound]))
+            }
+            output += text[range]
+            start = range.upperBound
+        }
+        if start < text.endIndex {
+            output += cleanPlainSegment(String(text[start...]))
+        }
+        return output
+    }
+
+    private static func cleanPlainSegment(_ segment: String) -> String {
+        guard !segment.isEmpty else { return segment }
+        var s = segment
+
+        // 1. Gaguejos com ponto espúrio (`o. O`, `no. No.`).
+        s = replaceAll(in: s, regex: spuriousPeriodStutterMid, template: "$1")
+        s = replaceAll(in: s, regex: spuriousPeriodStutterEnd, template: "$1.")
+
+        // 2. Gaguejos literais de palavras funcionais (`A A`, `de de`, `do do`, `para para`, `nos nos`).
+        for _ in 0..<2 {
+            let next = replaceAll(in: s, regex: repeatedFunctionWord, template: "$1")
+            if next == s { break }
+            s = next
+        }
+
+        // 3. Pontuação malformada (`.?`, `?.`, `.!`, `..`).
+        for rule in malformedPunctuationRules {
+            s = replaceAll(in: s, regex: rule.regex, template: rule.template)
+        }
+
+        // 4. Siglas curtas comprovadas em PT-BR (`a/na PI`, `VMCP`, `parte/central de A`).
+        s = replaceAll(in: s, regex: feminineArticlePI, template: "$1 API")
+        s = replaceAll(in: s, regex: vmcpAcronym, template: "via MCP")
+        s = replaceAll(in: s, regex: anchoredDeAI, template: "$1 de IA")
+
+        return s
+    }
+
+    private static func replaceAll(in text: String, regex: NSRegularExpression, template: String) -> String {
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }
 
     // MARK: - Léxico numérico
@@ -378,6 +516,16 @@ enum PTBRTextNormalizer {
         while index < tokens.count {
             let token = tokens[index]
 
+            // Versões com "ponto" começando por dígito ou palavra-número
+            // (ex.: "um ponto zero ponto sete" → "1.0.7", "versão dois ponto cinco" → "versão 2.5").
+            if token.isWord,
+               isWrittenDigits(token.text) || numberWords[token.text.lowercased()] != nil,
+               let version = parseDotVersion(tokens: tokens, start: index) {
+                output += version.rendered
+                index = version.endIndex
+                continue
+            }
+
             // Dígitos já escritos: só interessa para "% / vírgula" adiante
             if token.isWord, isWrittenDigits(token.text) {
                 let consumed = renderDigitContext(
@@ -395,8 +543,17 @@ enum PTBRTextNormalizer {
                 continue
             }
 
+            // Portas e códigos dígito-a-dígito ancorados por contexto
+            // (ex.: "porta oito zero oito zero" → "porta 8080", "erro quatro zero quatro" → "erro 404").
+            if parsed.numberWordCount == 1,
+               let sequence = parseAnchoredDigitSequence(tokens: tokens, start: index) {
+                output += sequence.rendered
+                index = sequence.endIndex
+                continue
+            }
+
             // Decide se o span converte (ou se contexto destrava)
-            let context = spanContext(tokens: tokens, endIndex: parsed.endIndex)
+            let context = spanContext(tokens: tokens, startIndex: index, parsed: parsed)
             if shouldConvert(parsed, context: context) {
                 index = render(parsed, context: context, tokens: tokens, into: &output)
             } else {
@@ -411,17 +568,196 @@ enum PTBRTextNormalizer {
         return output
     }
 
+    // MARK: - ITN ancorado por contexto (versões, portas/códigos, moeda)
+
+    private static let versionAnchorWords: Set<String> = [
+        "versão", "versao", "v", "release", "tag", "build",
+        "swift", "ios", "macos", "python", "node", "xcode", "parakeet", "fluidaudio",
+    ]
+
+    private static let digitCodeAnchorWords: Set<String> = [
+        "porta", "erro", "status", "código", "codigo", "http", "https",
+    ]
+
+    private static let digitCodeBridgeWords: Set<String> = [
+        "tcp", "udp", "http", "https", "é", "e", "do", "da", "de", "servidor", "code", "número", "numero", "erro",
+    ]
+
+    private static let singularRealAllowedFollowers: Set<String> = [
+        "e", "de", "por", "para", "pra", "em", "no", "na", "ou", "com",
+        "cada", "a", "ao", "mais", "menos", "mas", "que", "se", "só", "so", "até", "ate",
+    ]
+
+    private static func previousMeaningfulWord(in tokens: [Token], before start: Int) -> String? {
+        var cursor = start - 1
+        while cursor >= 0 {
+            let token = tokens[cursor]
+            if token.isWord {
+                return token.text.lowercased()
+            }
+            if token.text.contains("\n") || token.text.contains(".") || token.text.contains("!") || token.text.contains("?") || token.text.contains(";") {
+                return nil
+            }
+            cursor -= 1
+        }
+        return nil
+    }
+
+    private static func hasDigitCodeAnchor(in tokens: [Token], before start: Int) -> Bool {
+        var cursor = start - 1
+        var wordsChecked = 0
+        while cursor >= 0 && wordsChecked < 4 {
+            let token = tokens[cursor]
+            if !token.isWord {
+                if token.text.contains("\n") || token.text.contains(".") || token.text.contains("!") || token.text.contains("?") || token.text.contains(";") {
+                    return false
+                }
+                cursor -= 1
+                continue
+            }
+            let word = token.text.lowercased()
+            if digitCodeAnchorWords.contains(word) {
+                return true
+            }
+            if digitCodeBridgeWords.contains(word) {
+                wordsChecked += 1
+                cursor -= 1
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    /// Converte versões faladas com "ponto":
+    /// - 3+ segmentos sempre convertem ("um ponto zero ponto sete" → "1.0.7").
+    /// - 2 segmentos convertem quando ancorados ("versão dois ponto cinco" → "versão 2.5").
+    private static func parseDotVersion(
+        tokens: [Token],
+        start: Int
+    ) -> (rendered: String, endIndex: Int)? {
+        guard let first = parseVersionSegment(tokens: tokens, start: start) else { return nil }
+        var segments = [first.text]
+        var cursor = first.endIndex
+
+        while true {
+            var sep = cursor
+            while sep < tokens.count, isSpanSeparator(tokens[sep]) { sep += 1 }
+            guard sep < tokens.count, tokens[sep].isWord,
+                  tokens[sep].text.lowercased() == "ponto" else { break }
+            var next = sep + 1
+            while next < tokens.count, isSpanSeparator(tokens[next]) { next += 1 }
+            guard next < tokens.count,
+                  let segment = parseVersionSegment(tokens: tokens, start: next) else { break }
+            segments.append(segment.text)
+            cursor = segment.endIndex
+        }
+
+        if segments.count >= 3 {
+            return (segments.joined(separator: "."), cursor)
+        }
+        if segments.count == 2,
+           let anchor = previousMeaningfulWord(in: tokens, before: start),
+           versionAnchorWords.contains(anchor) {
+            return (segments.joined(separator: "."), cursor)
+        }
+        return nil
+    }
+
+    private static func parseVersionSegment(
+        tokens: [Token],
+        start: Int
+    ) -> (text: String, endIndex: Int)? {
+        let token = tokens[start]
+        guard token.isWord else { return nil }
+        if isWrittenDigits(token.text), token.text.count <= 4 {
+            return (token.text, start + 1)
+        }
+        guard numberWords[token.text.lowercased()] != nil,
+              let parsed = parseNumber(tokens: tokens, start: start),
+              parsed.value >= 0, parsed.value < 1_000 else { return nil }
+        return (String(parsed.value), parsed.endIndex)
+    }
+
+    /// Converte sequências dígito-a-dígito ancoradas por porta/erro/status/código
+    /// (ex.: "porta oito zero oito zero" → "porta 8080", "erro quatro zero quatro" → "erro 404").
+    private static func parseAnchoredDigitSequence(
+        tokens: [Token],
+        start: Int
+    ) -> (rendered: String, endIndex: Int)? {
+        guard hasDigitCodeAnchor(in: tokens, before: start) else { return nil }
+
+        var parts: [String] = []
+        var cursor = start
+        while cursor < tokens.count {
+            let token = tokens[cursor]
+            guard token.isWord else { break }
+            let nextIndex: Int
+            if isWrittenDigits(token.text), token.text.count <= 2 {
+                parts.append(token.text)
+                nextIndex = cursor + 1
+            } else if let kind = numberWords[token.text.lowercased()] {
+                switch kind {
+                case .unit(let value):
+                    parts.append(String(value))
+                    nextIndex = cursor + 1
+                case .teen(let value), .ten(let value):
+                    parts.append(String(value))
+                    nextIndex = cursor + 1
+                default:
+                    nextIndex = cursor
+                }
+                if nextIndex == cursor { break }
+            } else {
+                break
+            }
+
+            var lookahead = nextIndex
+            while lookahead < tokens.count, isSpanSeparator(tokens[lookahead]) {
+                lookahead += 1
+            }
+            if lookahead < tokens.count, lookahead > nextIndex, tokens[lookahead].isWord,
+               (isWrittenDigits(tokens[lookahead].text) && tokens[lookahead].text.count <= 2)
+                || isDigitSequenceWord(tokens[lookahead].text.lowercased()) {
+                cursor = lookahead
+            } else {
+                cursor = nextIndex
+                break
+            }
+        }
+
+        guard parts.count >= 2 else { return nil }
+        let rendered = parts.joined()
+        guard (2...6).contains(rendered.count) else { return nil }
+        return (rendered, cursor)
+    }
+
+    private static func isDigitSequenceWord(_ lower: String) -> Bool {
+        guard let kind = numberWords[lower] else { return false }
+        switch kind {
+        case .unit, .teen, .ten: return true
+        default: return false
+        }
+    }
+
     private enum SpanContext {
         case none
         /// "por cento" logo após o span (índice do 1º token após "cento")
         case percent(endIndex: Int)
         /// "vírgula" + números após o span (fração e índice pós-fração)
-        case decimal(fraction: String, percent: Bool, endIndex: Int)
+        case decimal(fraction: String, percent: Bool, currency: Bool, endIndex: Int)
         /// "de <mês>" logo após o span
         case dateDay
+        /// "<n> reais" / "um real" (opcionalmente "e <c> centavos")
+        case currency(cents: Int?, endIndex: Int)
     }
 
-    private static func spanContext(tokens: [Token], endIndex: Int) -> SpanContext {
+    private static func spanContext(
+        tokens: [Token],
+        startIndex: Int,
+        parsed: ParsedNumber?
+    ) -> SpanContext {
+        let endIndex = parsed?.endIndex ?? (startIndex + 1)
         var index = endIndex
         while index < tokens.count, isSpanSeparator(tokens[index]) { index += 1 }
         guard index < tokens.count, tokens[index].isWord else { return .none }
@@ -468,9 +804,12 @@ enum PTBRTextNormalizer {
             }
             guard !fraction.isEmpty else { return .none }
             if let endIndex = percentEndIndex(tokens: tokens, after: cursor) {
-                return .decimal(fraction: fraction, percent: true, endIndex: endIndex)
+                return .decimal(fraction: fraction, percent: true, currency: false, endIndex: endIndex)
             }
-            return .decimal(fraction: fraction, percent: false, endIndex: cursor)
+            if let currencyEnd = currencyWordEndIndex(tokens: tokens, after: cursor) {
+                return .decimal(fraction: fraction, percent: false, currency: true, endIndex: currencyEnd)
+            }
+            return .decimal(fraction: fraction, percent: false, currency: false, endIndex: cursor)
         }
 
         // "<n 1..31> de <mês>"
@@ -484,7 +823,75 @@ enum PTBRTextNormalizer {
             return .none
         }
 
+        // "<n> reais" / "um real" (conservador para evitar adjetivo "real")
+        if let parsed, (word == "reais" || word == "real") {
+            let firstWord = tokens[startIndex].text.lowercased()
+            if word == "real" {
+                guard parsed.value == 1, firstWord == "um" else { return .none }
+                if !isValidSingularRealFollower(tokens: tokens, after: index + 1) {
+                    return .none
+                }
+            } else {
+                // "reais": rejeita "uma reais" e "duas reais" (gênero feminino).
+                guard firstWord != "uma", firstWord != "duas" else { return .none }
+                // Valores em milhões/bilhões usam "de reais"; evita "1 milhão reais".
+                guard parsed.value < 1_000_000 else { return .none }
+            }
+            if let cents = parseCentsSuffix(tokens: tokens, after: index + 1) {
+                return .currency(cents: cents.value, endIndex: cents.endIndex)
+            }
+            return .currency(cents: nil, endIndex: index + 1)
+        }
+
         return .none
+    }
+
+    private static func currencyWordEndIndex(tokens: [Token], after start: Int) -> Int? {
+        var index = start
+        while index < tokens.count, isSpanSeparator(tokens[index]) { index += 1 }
+        guard index < tokens.count, tokens[index].isWord,
+              tokens[index].text.lowercased() == "reais" else { return nil }
+        return index + 1
+    }
+
+    private static func isValidSingularRealFollower(tokens: [Token], after start: Int) -> Bool {
+        var index = start
+        while index < tokens.count, isSpanSeparator(tokens[index]) { index += 1 }
+        guard index < tokens.count else { return true }
+        let next = tokens[index]
+        if !next.isWord { return true }
+        return singularRealAllowedFollowers.contains(next.text.lowercased())
+    }
+
+    private static func parseCentsSuffix(tokens: [Token], after start: Int) -> (value: Int, endIndex: Int)? {
+        var index = start
+        while index < tokens.count, isSpanSeparator(tokens[index]) { index += 1 }
+        guard index < tokens.count, tokens[index].isWord,
+              tokens[index].text.lowercased() == "e" else { return nil }
+        index += 1
+        while index < tokens.count, isSpanSeparator(tokens[index]) { index += 1 }
+        guard index < tokens.count, tokens[index].isWord else { return nil }
+
+        let centsValue: Int
+        let afterValue: Int
+        if isWrittenDigits(tokens[index].text), let v = Int(tokens[index].text), (1...99).contains(v) {
+            centsValue = v
+            afterValue = index + 1
+        } else if numberWords[tokens[index].text.lowercased()] != nil,
+                  let parsed = parseNumber(tokens: tokens, start: index),
+                  (1...99).contains(parsed.value) {
+            centsValue = parsed.value
+            afterValue = parsed.endIndex
+        } else {
+            return nil
+        }
+
+        var centIdx = afterValue
+        while centIdx < tokens.count, isSpanSeparator(tokens[centIdx]) { centIdx += 1 }
+        guard centIdx < tokens.count, tokens[centIdx].isWord else { return nil }
+        let centWord = tokens[centIdx].text.lowercased()
+        guard centWord == "centavos" || centWord == "centavo" else { return nil }
+        return (centsValue, centIdx + 1)
     }
 
     private static func percentEndIndex(tokens: [Token], after start: Int) -> Int? {
@@ -502,7 +909,7 @@ enum PTBRTextNormalizer {
     private static func shouldConvert(_ parsed: ParsedNumber, context: SpanContext) -> Bool {
         // Contexto explícito de número ditado destrava qualquer span
         switch context {
-        case .percent, .decimal:
+        case .percent, .decimal, .currency:
             return true
         case .dateDay:
             return parsed.value >= 1 && parsed.value <= 31
@@ -535,8 +942,19 @@ enum PTBRTextNormalizer {
         case .percent(let endIndex):
             output += "\(parsed.value)%"
             return endIndex
-        case .decimal(let fraction, let percent, let endIndex):
-            output += "\(parsed.value),\(fraction)\(percent ? "%" : "")"
+        case .decimal(let fraction, let percent, let currency, let endIndex):
+            if currency {
+                output += "R$ \(parsed.value),\(fraction)"
+            } else {
+                output += "\(parsed.value),\(fraction)\(percent ? "%" : "")"
+            }
+            return endIndex
+        case .currency(let cents, let endIndex):
+            if let cents {
+                output += "R$ \(formatted(parsed.value)),\(String(format: "%02d", cents))"
+            } else {
+                output += "R$ \(formatted(parsed.value))"
+            }
             return endIndex
         case .dateDay, .none:
             output += formatted(parsed.value)
@@ -558,14 +976,18 @@ enum PTBRTextNormalizer {
         into output: inout String
     ) -> Int {
         let digits = tokens[index].text
-        switch spanContext(tokens: tokens, endIndex: index + 1) {
+        switch spanContext(tokens: tokens, startIndex: index, parsed: nil) {
         case .percent(let endIndex):
             output += "\(digits)%"
             return endIndex
-        case .decimal(let fraction, let percent, let endIndex):
-            output += "\(digits),\(fraction)\(percent ? "%" : "")"
+        case .decimal(let fraction, let percent, let currency, let endIndex):
+            if currency {
+                output += "R$ \(digits),\(fraction)"
+            } else {
+                output += "\(digits),\(fraction)\(percent ? "%" : "")"
+            }
             return endIndex
-        case .dateDay, .none:
+        case .currency, .dateDay, .none:
             output += tokens[index].text
             return index + 1
         }
@@ -586,35 +1008,79 @@ enum PTBRTextNormalizer {
 
     // MARK: - Capitalização
 
+    /// Termos técnicos/marcas cuja inicial minúscula é intencional e nunca deve
+    /// ser capitalizada no início de frase.
+    static let protectedLowercaseTerms: Set<String> = [
+        "zspeak", "xcodebuild", "ffmpeg", "pyannote", "kubectl",
+        "swiftc", "swiftlint", "xcodegen", "esbuild", "webpack",
+        "vite", "pnpm", "npx", "uvicorn", "gunicorn",
+        "systemd", "launchd", "launchctl", "osascript", "sqlite3",
+        "psql", "pg_ctl", "initdb", "nginx",
+    ]
+
     /// Maiúscula no início do texto e após pontuação final de frase.
+    /// Protege literais técnicos, tokens mixed-case (`macOS`, `iPhone`, `topP`),
+    /// termos lowercase conhecidos (`zspeak`, `xcodebuild`) e ranges/tokens
+    /// vindos do vocabulário customizado.
     /// NÃO usar quando o destino é app de dev — comandos ditados ("git status")
     /// não podem ganhar maiúscula.
-    static func capitalizeSentenceStarts(in text: String) -> String {
+    static func capitalizeSentenceStarts(
+        in text: String,
+        protectedRanges: [NSRange] = [],
+        protectedTokens: Set<String> = []
+    ) -> String {
         var result = ""
         result.reserveCapacity(text.count)
         var capitalizeNext = true
         var pendingBoundary = false
 
-        var literals = TextLiteralProtection.ranges(in: text).lazy.compactMap { Range($0, in: text) }.makeIterator()
-        var literal = literals.next()
+        let combinedProtectedRanges = mergeProtectedRanges(
+            TextLiteralProtection.ranges(in: text) + protectedRanges,
+            in: text
+        )
+        var protectedIterator = combinedProtectedRanges.makeIterator()
+        var currentProtected = protectedIterator.next()
+
         var index = text.startIndex
         while index < text.endIndex {
-            if let range = literal, range.lowerBound == index {
+            while let range = currentProtected, range.upperBound <= index {
+                currentProtected = protectedIterator.next()
+            }
+            if let range = currentProtected, range.lowerBound == index {
                 result += text[range]
                 index = range.upperBound
-                literal = literals.next()
+                currentProtected = protectedIterator.next()
                 capitalizeNext = false
                 pendingBoundary = false
                 continue
             }
+
             let char = text[index]
-            text.formIndex(after: &index)
             if capitalizeNext, char.isLetter {
+                if let matchedProtected = matchingProtectedPhrase(in: text, from: index, protectedTokens: protectedTokens) {
+                    result += text[index..<matchedProtected]
+                    index = matchedProtected
+                    capitalizeNext = false
+                    pendingBoundary = false
+                    continue
+                }
+                let wordEnd = wordEndIndex(in: text, from: index)
+                let word = String(text[index..<wordEnd])
+                if shouldPreserveInitialLowercase(word: word, protectedTokens: protectedTokens) {
+                    result += word
+                    index = wordEnd
+                    capitalizeNext = false
+                    pendingBoundary = false
+                    continue
+                }
+                text.formIndex(after: &index)
                 result += String(char).uppercased()
                 capitalizeNext = false
                 pendingBoundary = false
                 continue
             }
+
+            text.formIndex(after: &index)
             if char.isLetter || char.isNumber {
                 capitalizeNext = false
                 pendingBoundary = false
@@ -631,5 +1097,73 @@ enum PTBRTextNormalizer {
             result.append(char)
         }
         return result
+    }
+
+    private static func wordEndIndex(in text: String, from start: String.Index) -> String.Index {
+        var cursor = start
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            guard ch.isLetter || ch.isNumber else { break }
+            text.formIndex(after: &cursor)
+        }
+        return cursor
+    }
+
+    private static func matchingProtectedPhrase(
+        in text: String,
+        from start: String.Index,
+        protectedTokens: Set<String>
+    ) -> String.Index? {
+        guard !protectedTokens.isEmpty else { return nil }
+        let slice = text[start...]
+        var bestEnd: String.Index?
+        for token in protectedTokens where token.contains(where: { $0.isWhitespace }) {
+            guard slice.hasPrefix(token) else { continue }
+            let end = text.index(start, offsetBy: token.count)
+            if end == text.endIndex || !(text[end].isLetter || text[end].isNumber) {
+                if bestEnd == nil || end > bestEnd! {
+                    bestEnd = end
+                }
+            }
+        }
+        return bestEnd
+    }
+
+    private static func shouldPreserveInitialLowercase(
+        word: String,
+        protectedTokens: Set<String>
+    ) -> Bool {
+        guard let first = word.first, first.isLowercase else { return false }
+        // Mixed-case começando em minúscula: macOS, iPhone, iPad, topP, camelCase
+        if word.dropFirst().contains(where: { $0.isUppercase }) {
+            return true
+        }
+        if protectedLowercaseTerms.contains(word) {
+            return true
+        }
+        if protectedTokens.contains(word) {
+            return true
+        }
+        return false
+    }
+
+    private static func mergeProtectedRanges(
+        _ nsRanges: [NSRange],
+        in text: String
+    ) -> [Range<String.Index>] {
+        let converted = nsRanges
+            .compactMap { Range($0, in: text) }
+            .filter { !$0.isEmpty }
+            .sorted { $0.lowerBound < $1.lowerBound }
+        guard !converted.isEmpty else { return [] }
+        var merged: [Range<String.Index>] = [converted[0]]
+        for next in converted.dropFirst() {
+            if let last = merged.last, next.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, next.upperBound)
+            } else {
+                merged.append(next)
+            }
+        }
+        return merged
     }
 }

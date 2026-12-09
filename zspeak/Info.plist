@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.71</string>
+	<string>1.0.103</string>
 	<key>CFBundleVersion</key>
-	<string>171</string>
+	<string>203</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -107,5 +107,7 @@
 	<string>zspeak precisa de permissão de Acessibilidade para inserir texto transcrito no app ativo via atalho de teclado.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>zspeak precisa de acesso ao microfone para transcrever sua voz em texto.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>zspeak usa a rede local para receber áudios do seu iPhone e devolver a transcrição instantaneamente.</string>
 </dict>
 </plist>

@@ -39,7 +39,7 @@ struct AccessibilityManagerTests {
     }
 
     @Test("checkPermission mantém isGranted consistente")
-    func testCheckPermissionSetsIsGranted() {
+    func testCheckPermissionSetsIsGranted() async throws {
         let manager = AccessibilityManager()
         // No ambiente de teste AXIsProcessTrusted() = false
         // Após polling, isGranted continua false
@@ -53,8 +53,8 @@ struct AccessibilityManagerTests {
         var revokedCalled = false
         manager.onPermissionRevoked = { revokedCalled = true }
 
-        // Simular passagem de tempo para o timer executar
-        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        // Aguarda sem travar o executor do MainActor (RunLoop.main.run bloqueava testes paralelos).
+        try await Task.sleep(for: .milliseconds(1500))
 
         // isGranted continua false (AXIsProcessTrusted = false)
         #expect(manager.isGranted == false)

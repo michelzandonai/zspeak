@@ -83,7 +83,8 @@ actor RecordingAudioCapture: AudioCapturing {
     private func startSegment(
         deviceUID: String?, onFirstSample: (@Sendable () -> Void)?,
         onSamples: (@Sendable ([Float]) -> Void)?, includesSystemAudio: Bool,
-        includesMicrophone: Bool
+        includesMicrophone: Bool,
+        systemAudioAlreadyPrepared: Bool = false
     ) async throws {
         try Task.checkCancellation()
         sessionIncludesSystemAudio = includesSystemAudio
@@ -97,14 +98,22 @@ actor RecordingAudioCapture: AudioCapturing {
 
         // Fecha qualquer pré-aquecimento antes de abrir a captura da saída.
         await microphone.coolDown()
-        do {
-            try await systemAudio.prepare()
-            try Task.checkCancellation()
-        } catch {
-            await systemAudio.stop()
-            throw error
+        if !systemAudioAlreadyPrepared {
+            do {
+                try await systemAudio.prepare()
+                try Task.checkCancellation()
+            } catch {
+                await systemAudio.stop()
+                throw error
+            }
         }
-        let currentMixer = AudioTimelineMixer(origin: hostTime(), sourceGain: includesMicrophone ? 0.5 : 1)
+        // Ganho unitário com soft-clipping na soma evita a atenuação fixa de -6 dB
+        // quando apenas uma fonte fala e mantém o preview alinhado ao batch final.
+        let currentMixer = AudioTimelineMixer(
+            origin: hostTime(),
+            sourceGain: 1,
+            softClipOnSum: includesMicrophone
+        )
         mixer = currentMixer
         combinedMode.set(true)
         levelMonitor.reset()
@@ -143,6 +152,8 @@ actor RecordingAudioCapture: AudioCapturing {
     }
 
     /// Troca apenas a fonte: histórico e transcrição ao vivo continuam na mesma sessão.
+    /// Prepara a nova fonte ANTES de encerrar a antiga para eliminar o gap de 300–900 ms
+    /// e manter a captura ativa intacta caso a preparação/permissão da nova fonte falhe.
     func switchSource(deviceUID: String?, includesSystemAudio: Bool) async throws {
         try await acquireStartSlot()
         defer { releaseStartSlot() }
@@ -150,20 +161,99 @@ actor RecordingAudioCapture: AudioCapturing {
         let previousSystem = sessionIncludesSystemAudio
         let previousMicrophone = sessionIncludesMicrophone
         let previousUID = sessionDeviceUID
+
+        // Caso 1: microfone → computador. Prepara ScreenCaptureKit com o mic ainda gravando.
+        if includesSystemAudio && !previousSystem {
+            do {
+                try await systemAudio.prepare()
+                try Task.checkCancellation()
+            } catch {
+                await systemAudio.stop()
+                throw error
+            }
+            completedSegments.append(await stopSegment())
+            await microphone.coolDown()
+            do {
+                try await startSegment(
+                    deviceUID: deviceUID,
+                    onFirstSample: nil,
+                    onSamples: sessionOnSamples,
+                    includesSystemAudio: true,
+                    includesMicrophone: false,
+                    systemAudioAlreadyPrepared: true
+                )
+            } catch {
+                let switchError = error
+                if !Task.isCancelled {
+                    try? await startSegment(
+                        deviceUID: previousUID,
+                        onFirstSample: nil,
+                        onSamples: sessionOnSamples,
+                        includesSystemAudio: previousSystem,
+                        includesMicrophone: previousMicrophone
+                    )
+                }
+                throw switchError
+            }
+            return
+        }
+
+        // Caso 2: computador exclusivo → microfone. Pré-aquece o mic antes de parar a saída.
+        if !includesSystemAudio && previousSystem && !previousMicrophone {
+            do {
+                try await microphone.warmUp(deviceUID: deviceUID)
+                try Task.checkCancellation()
+            } catch {
+                await microphone.coolDown()
+                throw error
+            }
+            completedSegments.append(await stopSegment())
+            do {
+                try await startSegment(
+                    deviceUID: deviceUID,
+                    onFirstSample: nil,
+                    onSamples: sessionOnSamples,
+                    includesSystemAudio: false,
+                    includesMicrophone: true
+                )
+            } catch {
+                let switchError = error
+                await microphone.coolDown()
+                if !Task.isCancelled {
+                    try? await startSegment(
+                        deviceUID: previousUID,
+                        onFirstSample: nil,
+                        onSamples: sessionOnSamples,
+                        includesSystemAudio: previousSystem,
+                        includesMicrophone: previousMicrophone
+                    )
+                }
+                throw switchError
+            }
+            return
+        }
+
+        // Fallback (ex.: modo combinado já ocupando o mic): encerra antes de reabrir.
         completedSegments.append(await stopSegment())
         await microphone.coolDown()
         do {
-            try await startSegment(deviceUID: deviceUID, onFirstSample: nil,
-                                   onSamples: sessionOnSamples, includesSystemAudio: includesSystemAudio,
-                                   includesMicrophone: !includesSystemAudio)
+            try await startSegment(
+                deviceUID: deviceUID,
+                onFirstSample: nil,
+                onSamples: sessionOnSamples,
+                includesSystemAudio: includesSystemAudio,
+                includesMicrophone: !includesSystemAudio
+            )
         } catch {
             let switchError = error
-            // Se a nova fonte falhar, tenta retomar a anterior sem perder os trechos.
-            // Cancelamento pertence ao stop/cancel do controller: não reabre hardware.
             if !Task.isCancelled {
-                try? await startSegment(deviceUID: previousUID, onFirstSample: nil,
-                                        onSamples: sessionOnSamples, includesSystemAudio: previousSystem,
-                                        includesMicrophone: previousMicrophone)
+                try? await startSegment(
+                    deviceUID: previousUID,
+                    onFirstSample: nil,
+                    onSamples: sessionOnSamples,
+                    includesSystemAudio: previousSystem,
+                    includesMicrophone: previousMicrophone
+                )
             }
             throw switchError
         }
@@ -230,6 +320,28 @@ actor RecordingAudioCapture: AudioCapturing {
     }
 
     func coolDown() async { await microphone.coolDown() }
+
+    /// Registra callback disparado (com debounce) quando o hot-window do microfone
+    /// é invalidado por mudança de rota/configuração no HAL.
+    func setOnHotWindowInvalidated(_ handler: (@Sendable () -> Void)?) async {
+        if let capture = microphone as? AudioCapture {
+            await capture.setOnHotWindowInvalidated(handler)
+        }
+    }
+
+    /// Agenda pré-aquecimento com debounce, evitando tempestades após eventos de rota/wake.
+    func scheduleDebouncedWarmUp(deviceUID: String?, delay: Duration? = nil) async {
+        guard !sessionActive, !startInProgress else { return }
+        guard !includesSystemAudio() || includesMicrophone() else {
+            await microphone.coolDown()
+            return
+        }
+        if let capture = microphone as? AudioCapture {
+            await capture.scheduleDebouncedWarmUp(deviceUID: deviceUID, delay: delay)
+        } else {
+            try? await microphone.warmUp(deviceUID: deviceUID)
+        }
+    }
 
     func isReceivingAudio() async -> Bool {
         guard mixer != nil else { return await microphone.isReceivingAudio() }

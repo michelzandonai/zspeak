@@ -131,8 +131,74 @@ final class MicrophoneManager {
     // Swift 6 o deinit de classe @MainActor é não-isolado; o acesso é seguro porque
     // escritas só ocorrem no init/observe* (main actor) e a leitura no deinit só
     // roda quando nenhuma outra referência existe.
+    /// Callback disparado com debounce após mudanças de rota HAL, conexão/desconexão
+    /// de microfone ou wake do sistema. Permite re-aquecer o hot-window respeitando
+    /// bloqueios e preferências atuais.
+    @ObservationIgnored
+    var onRouteOrWakeChange: (@MainActor () -> Void)?
+
+    /// Janela de debounce para coalescer rajadas de eventos HAL/AVCapture/wake.
+    @ObservationIgnored
+    var routeChangeDebounceNanoseconds: UInt64 = 400_000_000
+
+    @ObservationIgnored
+    private nonisolated(unsafe) var routeChangeDebounceTask: Task<Void, Never>?
+
+    /// Consulta CoreAudio para identificar se o dispositivo usa transporte Bluetooth
+    /// (útil para recomendar ou aplicar idle cool-down preservando áudio A2DP).
+    nonisolated static func isBluetoothTransport(deviceUID: String) -> Bool {
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &devicesAddress, 0, nil, &dataSize
+        ) == noErr, dataSize > 0 else { return false }
+
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &devicesAddress, 0, nil, &dataSize, &devices
+        ) == noErr else { return false }
+
+        for deviceID in devices {
+            var uidRef: Unmanaged<CFString>?
+            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            var uidAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let uidStatus = withUnsafeMutablePointer(to: &uidRef) { ptr in
+                AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, ptr)
+            }
+            guard uidStatus == noErr, let cfUID = uidRef?.takeUnretainedValue(),
+                  (cfUID as String) == deviceUID else { continue }
+
+            var transport: UInt32 = 0
+            var transportSize = UInt32(MemoryLayout<UInt32>.size)
+            var transportAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            guard AudioObjectGetPropertyData(
+                deviceID, &transportAddress, 0, nil, &transportSize, &transport
+            ) == noErr else { return false }
+
+            return transport == kAudioDeviceTransportTypeBluetooth
+                || transport == kAudioDeviceTransportTypeBluetoothLE
+        }
+        return false
+    }
+
     @ObservationIgnored
     private nonisolated(unsafe) var observerTokens: [NSObjectProtocol] = []
+
+    @ObservationIgnored
+    private nonisolated(unsafe) var workspaceObserverTokens: [NSObjectProtocol] = []
 
     @ObservationIgnored
     private nonisolated(unsafe) var halListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
@@ -217,7 +283,11 @@ final class MicrophoneManager {
 
     // MARK: - Init
 
-    init(skipBundlePermissionCheck: Bool = false, defaults: UserDefaults = .standard) {
+    init(
+        skipBundlePermissionCheck: Bool = false,
+        defaults: UserDefaults = .standard,
+        observeSystemEvents: Bool = true
+    ) {
         self.skipBundlePermissionCheck = skipBundlePermissionCheck
         self.defaults = defaults
         let defaultKey = "useSystemDefaultMic"
@@ -232,17 +302,25 @@ final class MicrophoneManager {
         self.permissionState = .notDetermined
         refreshPermissionState()
         refreshDevices()
-        observeDeviceChanges()
-        observeAppActivation()
+        if observeSystemEvents {
+            observeDeviceChanges()
+            observeSystemWake()
+            observeAppActivation()
+        }
     }
 
     deinit {
+        routeChangeDebounceTask?.cancel()
         // Remove observers registrados por self para evitar callbacks após liberação.
         // Os closures usam [weak self] e o Task { @MainActor in ... } faz hop para a
         // main thread — aqui só invalidamos a subscrição.
         let center = NotificationCenter.default
         for token in observerTokens {
             center.removeObserver(token)
+        }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for token in workspaceObserverTokens {
+            workspaceCenter.removeObserver(token)
         }
         for (storedAddress, listener) in halListeners {
             var address = storedAddress
@@ -376,6 +454,27 @@ final class MicrophoneManager {
         return !usage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Atualiza a lista de dispositivos e agenda notificação com debounce para
+    /// re-aquecer o hot-window após mudanças de rota/configuração/wake.
+    func notifyRouteOrWakeChange() {
+        refreshDevices()
+        guard onRouteOrWakeChange != nil else { return }
+        routeChangeDebounceTask?.cancel()
+        let debounceNs = routeChangeDebounceNanoseconds
+        routeChangeDebounceTask = Task { @MainActor [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.routeChangeDebounceTask = nil
+            self.onRouteOrWakeChange?()
+        }
+    }
+
     private func observeDeviceChanges() {
         // Trocas de padrão no HAL podem ocorrer sem connect/disconnect do
         // AVCaptureDevice (AirPods auto-switch ou detecção de ouvido).
@@ -385,7 +484,7 @@ final class MicrophoneManager {
                 mElement: kAudioObjectPropertyElementMain
             )
             let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                Task { @MainActor in self?.refreshDevices() }
+                Task { @MainActor in self?.notifyRouteOrWakeChange() }
             }
             let status = AudioObjectAddPropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject), &address, .main, listener
@@ -404,7 +503,7 @@ final class MicrophoneManager {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshDevices()
+                self?.notifyRouteOrWakeChange()
             }
         }
         observerTokens.append(connectedToken)
@@ -415,10 +514,23 @@ final class MicrophoneManager {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshDevices()
+                self?.notifyRouteOrWakeChange()
             }
         }
         observerTokens.append(disconnectedToken)
+    }
+
+    private func observeSystemWake() {
+        let token = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.notifyRouteOrWakeChange()
+            }
+        }
+        workspaceObserverTokens.append(token)
     }
 
     private func observeAppActivation() {

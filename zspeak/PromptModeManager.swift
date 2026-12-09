@@ -5,12 +5,15 @@ import Foundation
 @Observable
 @MainActor
 final class PromptModeManager {
+    private let userDefaults: UserDefaults
+
     var isEnabled: Bool {
-        didSet { UserDefaults.standard.set(isEnabled, forKey: "promptModeEnabled") }
+        didSet { userDefaults.set(isEnabled, forKey: "promptModeEnabled") }
     }
 
-    init() {
-        self.isEnabled = UserDefaults.standard.bool(forKey: "promptModeEnabled")
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        self.isEnabled = userDefaults.bool(forKey: "promptModeEnabled")
     }
 
     func toggle() {

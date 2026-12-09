@@ -41,6 +41,9 @@ struct AudioFileView: View {
     @State private var jobsByURL: [URL: UUID] = [:]
     /// Linhas abertas mostrando o texto embaixo.
     @State private var expandedRows: Set<String>
+    /// Banner temporário de feedback quando o texto é copiado para o clipboard.
+    @State private var copiedBannerMessage: String?
+    @State private var copiedBannerTask: Task<Void, Never>?
 
     /// Itens injetados só para preview/snapshot — em produção fica vazio e a
     /// tela lê a fila real do `AppState`.
@@ -101,6 +104,27 @@ struct AudioFileView: View {
                     attachedCount: attachedItems.count
                 )
 
+                if let banner = copiedBannerMessage ?? appState.fileQueueCopiedNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(ZSDesign.successAccent)
+                        Text(banner)
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: ZSDesign.compactRadius, style: .continuous)
+                            .fill(ZSDesign.successAccent.opacity(0.14))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ZSDesign.compactRadius, style: .continuous)
+                            .strokeBorder(ZSDesign.successAccent.opacity(0.36), lineWidth: 0.7)
+                    )
+                }
+
                 ZSSectionCard {
                     sourceToolbar
 
@@ -138,8 +162,16 @@ struct AudioFileView: View {
         .onAppear {
             scanner.refresh()
             scanner.startWatching()
+            // Se a janela foi aberta pelo Finder ("Serviços" / "Abrir com") com itens
+            // anexados já na fila, alterna imediatamente para a aba "Anexados".
+            if previewItems.isEmpty && !attachedItems.isEmpty {
+                source = .attached
+            }
         }
-        .onDisappear { scanner.stopWatching() }
+        .onDisappear {
+            scanner.stopWatching()
+            copiedBannerTask?.cancel()
+        }
         // Drop na janela inteira: com a fila já preenchida não sobra área de
         // drop zone, e arrastar mais um lote é a ação mais comum aqui.
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -148,6 +180,12 @@ struct AudioFileView: View {
         .task(id: mode) {
             if mode == .meeting {
                 await refreshDiarizerState()
+            }
+        }
+        .onChange(of: attachedItems.count) { oldCount, newCount in
+            // Recebeu arquivo via Finder ("Serviços" / "Abrir com") ou drop: muda para "Anexados".
+            if newCount > oldCount {
+                source = .attached
             }
         }
         .onChange(of: queue.doneCount) { _, _ in
@@ -219,7 +257,9 @@ struct AudioFileView: View {
 
     private func clearFinished() {
         let removedSelection = selectedItem?.status.isFinished ?? false
+        let removedIDs = Set(queue.items.filter { $0.status.isFinished }.map(\.id))
         queue.clearFinished()
+        jobsByURL = jobsByURL.filter { !removedIDs.contains($0.value) }
         if removedSelection {
             selectedItemID = nil
             speakerNames = [:]
@@ -232,6 +272,17 @@ struct AudioFileView: View {
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        showCopiedBanner("Copiado para o clipboard")
+    }
+
+    private func showCopiedBanner(_ message: String) {
+        copiedBannerTask?.cancel()
+        copiedBannerMessage = message
+        copiedBannerTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            copiedBannerMessage = nil
+        }
     }
 
     // MARK: - Diarizer lifecycle
@@ -289,6 +340,14 @@ struct AudioFileView: View {
         return items.filter { !fromFolder.contains($0.id) }
     }
 
+    private var hasFinishedQueueItems: Bool {
+        items.contains { $0.status.isFinished }
+    }
+
+    private var hasDoneQueueItems: Bool {
+        items.contains { $0.status == .done }
+    }
+
     @ViewBuilder
     private var sourceToolbar: some View {
         HStack(spacing: 10) {
@@ -307,12 +366,22 @@ struct AudioFileView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([scanner.folderURL])
                 }
                 .controlSize(.small)
+                if hasDoneQueueItems {
+                    Button("Copiar tudo", action: copyAll).controlSize(.small)
+                }
+                if hasFinishedQueueItems {
+                    Button("Limpar concluídos", action: clearFinished).controlSize(.small)
+                }
             } else {
                 Button("Adicionar arquivos...", action: openFilePicker)
                     .controlSize(.small)
                 if !attachedItems.isEmpty {
-                    Button("Copiar tudo", action: copyAll).controlSize(.small)
-                    Button("Limpar concluídos", action: clearFinished).controlSize(.small)
+                    Button("Copiar tudo", action: copyAll)
+                        .controlSize(.small)
+                        .disabled(!hasDoneQueueItems)
+                    Button("Limpar concluídos", action: clearFinished)
+                        .controlSize(.small)
+                        .disabled(!hasFinishedQueueItems)
                 }
             }
 
@@ -342,16 +411,33 @@ struct AudioFileView: View {
         } else {
             VStack(spacing: 0) {
                 ForEach(scanner.entries) { entry in
+                    let linkedItem = jobsByURL[entry.url].flatMap { id in items.first { $0.id == id } }
                     FileRow(
                         title: entry.fileName,
                         subtitle: "\(RecentAudioScanner.arrivalLabel(for: entry.arrivedAt)) · \(RecentAudioScanner.sizeLabel(entry.sizeBytes))",
-                        item: jobsByURL[entry.url].flatMap { id in items.first { $0.id == id } },
+                        item: linkedItem,
                         isSelected: selectedRecent.contains(entry.url),
+                        isActiveDetail: linkedItem != nil && linkedItem?.id == selectedItemID,
                         isExpanded: expandedRows.contains(entry.url.path),
                         showsSelection: true,
                         onToggleSelection: { toggleRecent(entry.url) },
+                        onSelectItem: {
+                            if let id = linkedItem?.id {
+                                select(itemID: id)
+                            }
+                        },
                         onTranscribe: { enqueueRecent([entry.url]) },
-                        onToggleExpanded: { toggleExpanded(entry.url.path) },
+                        onToggleExpanded: {
+                            if let id = linkedItem?.id {
+                                select(itemID: id)
+                            }
+                            toggleExpanded(entry.url.path)
+                        },
+                        onCopyText: { text in
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            showCopiedBanner("Copiado para o clipboard")
+                        },
                         onCancel: { cancelJob(for: entry.url) }
                     )
                     if entry.id != scanner.entries.last?.id { Divider().opacity(0.4) }
@@ -385,11 +471,21 @@ struct AudioFileView: View {
                         subtitle: item.phase.map(zsPhaseDescription) ?? "Anexado",
                         item: item,
                         isSelected: false,
+                        isActiveDetail: item.id == selectedItemID,
                         isExpanded: expandedRows.contains(item.id.uuidString),
                         showsSelection: false,
                         onToggleSelection: {},
+                        onSelectItem: { select(itemID: item.id) },
                         onTranscribe: { retry(item) },
-                        onToggleExpanded: { toggleExpanded(item.id.uuidString) },
+                        onToggleExpanded: {
+                            select(itemID: item.id)
+                            toggleExpanded(item.id.uuidString)
+                        },
+                        onCopyText: { text in
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            showCopiedBanner("Copiado para o clipboard")
+                        },
                         onCancel: { queue.cancel(itemID: item.id) }
                     )
                     if item.id != attachedItems.last?.id { Divider().opacity(0.4) }
@@ -506,10 +602,11 @@ struct AudioFileView: View {
 
     private func enqueue(urls: [URL]) {
         guard !urls.isEmpty else { return }
+        source = .attached
         let ids = queue.enqueue(urls: urls, mode: mode, numSpeakers: numSpeakersHint)
         // Foca o primeiro item novo para o detalhe não continuar preso num
         // resultado antigo enquanto o lote roda.
-        if let first = ids.first, urls.count == 1 {
+        if let first = ids.first {
             select(itemID: first)
         }
     }
@@ -607,201 +704,9 @@ private struct AudioFileDropZone: View {
     }
 }
 
-// MARK: - Fila
+// MARK: - Helpers de fase
 
-/// Lista da fila de transcrição: uma linha por arquivo, com status, progresso
-/// e ações em lote. É o que transforma "transcrevi um áudio" em "joguei os 9
-/// áudios que baixei do WhatsApp e fui fazer outra coisa".
-private struct AudioFileQueueSection: View {
-    let items: [FileTranscriptionQueue.Item]
-    let selectedItemID: UUID?
-    let isDropTargeted: Bool
-    let onSelect: (UUID) -> Void
-    let onCancelItem: (UUID) -> Void
-    let onCancelAll: () -> Void
-    let onClearFinished: () -> Void
-    let onCopyAll: () -> Void
-    let onAddFiles: () -> Void
-
-    private var finishedCount: Int { items.filter { $0.status.isFinished }.count }
-    private var doneCount: Int { items.filter { $0.status == .done }.count }
-    private var isRunning: Bool { items.contains { $0.status.isRunning } }
-    private var hasFinished: Bool { finishedCount > 0 }
-
-    var body: some View {
-        ZSSectionCard {
-            HStack(alignment: .center, spacing: 10) {
-                Label("Fila de transcrição", systemImage: "list.bullet.rectangle")
-                    .font(.headline)
-
-                ZSStatusChip(
-                    text: "\(finishedCount)/\(items.count)",
-                    tone: finishedCount == items.count ? .success : .info,
-                    systemImage: isRunning ? "waveform" : nil
-                )
-
-                Spacer()
-
-                Button(action: onAddFiles) {
-                    Label("Adicionar", systemImage: "plus")
-                }
-                .controlSize(.small)
-            }
-
-            if items.count > 1 {
-                ProgressView(value: Double(finishedCount), total: Double(items.count))
-                    .progressViewStyle(.linear)
-            }
-
-            Divider()
-
-            VStack(spacing: 0) {
-                ForEach(items) { item in
-                    AudioFileQueueRow(
-                        item: item,
-                        isSelected: item.id == selectedItemID,
-                        onSelect: { onSelect(item.id) },
-                        onCancel: { onCancelItem(item.id) }
-                    )
-                    if item.id != items.last?.id {
-                        Divider().opacity(0.4)
-                    }
-                }
-            }
-
-            Divider()
-
-            HStack(spacing: 10) {
-                Button(action: onCopyAll) {
-                    Label(doneCount > 1 ? "Copiar tudo (\(doneCount))" : "Copiar texto", systemImage: "doc.on.doc")
-                }
-                .controlSize(.small)
-                .disabled(doneCount == 0)
-
-                Button(action: onClearFinished) {
-                    Label("Limpar concluídos", systemImage: "eraser")
-                }
-                .controlSize(.small)
-                .disabled(!hasFinished)
-
-                Spacer()
-
-                if isRunning || items.contains(where: { $0.status.isPending }) {
-                    Button(role: .destructive, action: onCancelAll) {
-                        Label("Cancelar tudo", systemImage: "xmark.circle")
-                    }
-                    .controlSize(.small)
-                }
-            }
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: ZSDesign.radius)
-                .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [8]))
-                .opacity(isDropTargeted ? 1 : 0)
-                .animation(.easeInOut(duration: 0.16), value: isDropTargeted)
-                .allowsHitTesting(false)
-        )
-    }
-}
-
-private struct AudioFileQueueRow: View {
-    let item: FileTranscriptionQueue.Item
-    let isSelected: Bool
-    let onSelect: () -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            statusIcon
-                .frame(width: 20)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.fileName)
-                    .font(.callout.weight(isSelected ? .semibold : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            Spacer(minLength: 8)
-
-            if let progress = phaseProgress {
-                Text("\(Int(progress * 100))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            if !item.status.isFinished {
-                Button(action: onCancel) {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Cancelar este arquivo")
-            }
-        }
-        .padding(.vertical, 7)
-        .padding(.horizontal, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-    }
-
-    @ViewBuilder
-    private var statusIcon: some View {
-        switch item.status {
-        case .pending:
-            Image(systemName: "clock").foregroundStyle(.secondary)
-        case .running:
-            ProgressView().controlSize(.small)
-        case .done:
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(ZSDesign.successAccent)
-        case .failed:
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(ZSDesign.dangerAccent)
-        case .cancelled:
-            Image(systemName: "slash.circle").foregroundStyle(.secondary)
-        }
-    }
-
-    private var phaseProgress: Double? {
-        guard item.status.isRunning, let phase = item.phase else { return nil }
-        switch phase {
-        case .transcoding(let progress): return progress
-        case .transcribing(let current, let total):
-            guard total > 1 else { return nil }
-            return Double(current) / Double(total)
-        case .loadingSamples, .diarizing: return nil
-        }
-    }
-
-    private var subtitle: String {
-        switch item.status {
-        case .pending:
-            return "Na fila"
-        case .running:
-            return zsPhaseDescription(item.phase ?? .loadingSamples)
-        case .done:
-            let duration = zsFormatDuration(item.result?.durationSeconds ?? 0)
-            let preview = (item.result?.text ?? "")
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return preview.isEmpty ? "Concluído · \(duration)" : "\(duration) · \(preview)"
-        case .failed(let message):
-            return message
-        case .cancelled:
-            return "Cancelado"
-        }
-    }
-}
-
-/// Texto humano da fase atual — compartilhado pela linha da fila e pelo painel
+/// Texto humano da fase atual — compartilhado pelas linhas e pelo painel
 /// grande de progresso (arquivo único).
 private func zsPhaseDescription(_ phase: FileTranscriptionPhase) -> String {
     switch phase {
@@ -950,13 +855,15 @@ private struct AudioFileResultView: View {
                     Label("Baixar .txt", systemImage: "square.and.arrow.down")
                 }
 
-                if !appState.lastTranscription.isEmpty {
+                if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
-                        appState.applyPrompt()
+                        let sourceText = exportedText(for: result, speakerNames: speakerNames)
+                        appState.applyPromptToFileText(sourceText, sourceRecordID: currentRecordID)
                     } label: {
                         Label("Aplicar prompt LLM", systemImage: "sparkles")
                     }
                     .disabled(appState.isApplyingPrompt)
+                    .help("Aplica o prompt ativo sobre o texto deste arquivo e copia o resultado para o clipboard")
                 }
                 Spacer()
             }
@@ -1361,11 +1268,14 @@ private struct FileRow: View {
     let subtitle: String
     let item: FileTranscriptionQueue.Item?
     let isSelected: Bool
+    let isActiveDetail: Bool
     let isExpanded: Bool
     let showsSelection: Bool
     let onToggleSelection: () -> Void
+    let onSelectItem: () -> Void
     let onTranscribe: () -> Void
     let onToggleExpanded: () -> Void
+    let onCopyText: (String) -> Void
     let onCancel: () -> Void
 
     private var hasResult: Bool { !(item?.result?.text ?? "").isEmpty }
@@ -1391,7 +1301,7 @@ private struct FileRow: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.callout)
+                        .font(.callout.weight(isActiveDetail ? .semibold : .regular))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(statusLine)
@@ -1416,9 +1326,21 @@ private struct FileRow: View {
                 }
             }
             .padding(.vertical, 6)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isActiveDetail ? ZSDesign.accent.opacity(0.10) : Color.clear)
+            )
             .contentShape(Rectangle())
             .onTapGesture {
-                if hasResult { onToggleExpanded() } else if showsSelection { onToggleSelection() }
+                if item != nil {
+                    onSelectItem()
+                }
+                if hasResult {
+                    onToggleExpanded()
+                } else if showsSelection {
+                    onToggleSelection()
+                }
             }
 
             if isExpanded, let text = item?.result?.text, !text.isEmpty {
@@ -1460,8 +1382,7 @@ private struct FileRow: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Copiar") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
+                    onCopyText(text)
                 }
                 .controlSize(.small)
             }

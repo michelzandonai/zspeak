@@ -2,6 +2,23 @@ import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
 
+/// Delegate para resetar o estado do player quando o áudio da fixture termina.
+private final class BenchmarkAudioPlayerDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    let onFinish: @Sendable () -> Void
+
+    init(onFinish: @escaping @Sendable () -> Void) {
+        self.onFinish = onFinish
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        onFinish()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        onFinish()
+    }
+}
+
 /// Tela de benchmark de transcrição — compara transcrições com ground truth
 struct BenchmarkView: View {
     let appState: AppState
@@ -12,10 +29,13 @@ struct BenchmarkView: View {
     @State private var runningFixtureId: UUID?
     @State private var fixtureToDelete: BenchmarkFixture?
     @State private var audioPlayer: AVAudioPlayer?
+    @State private var audioPlayerDelegate: BenchmarkAudioPlayerDelegate?
     @State private var playingFixtureId: UUID?
     @State private var isLoadingFixtures = true
     /// Cache de arquivos de áudio existentes — computado uma vez por render, evita `fileExists` por linha.
     @State private var availableAudioFiles: Set<String> = []
+    @State private var orphanStats: (count: Int, totalBytes: Int64) = (0, 0)
+    @State private var maintenanceFeedback: String?
 
     // MARK: - Estado de execução em lote
     @State private var runAllTask: Task<Void, Never>?
@@ -30,6 +50,7 @@ struct BenchmarkView: View {
 
     // MARK: - Filtros
     @State private var showOnlyHighError = false
+    @State private var showOnlyReviewed = false
 
     init(
         appState: AppState,
@@ -43,15 +64,20 @@ struct BenchmarkView: View {
         _isLoadingFixtures = State(initialValue: initialIsLoadingFixtures)
     }
 
-    /// Fixtures visíveis após aplicar filtro de alto erro (> 10% WER).
+    /// Fixtures visíveis após aplicar filtros (revisadas e alto erro > 10% WER).
     private var visibleFixtures: [(offset: Int, element: BenchmarkFixture)] {
         let all = Array(store.fixtures.enumerated())
-        guard showOnlyHighError else { return all.map { ($0.offset, $0.element) } }
         return all
             .filter { _, fixture in
-                guard let result = fixture.lastResult else { return false }
-                let errorRate = result.wordErrorRate ?? (1 - result.accuracyScore)
-                return errorRate > 0.1
+                if showOnlyReviewed && !store.isReviewed(fixture) {
+                    return false
+                }
+                if showOnlyHighError {
+                    guard let result = fixture.lastResult else { return false }
+                    let errorRate = result.wordErrorRate ?? (1 - result.accuracyScore)
+                    return errorRate > 0.1
+                }
+                return true
             }
             .map { ($0.offset, $0.element) }
     }
@@ -139,9 +165,63 @@ struct BenchmarkView: View {
                 }
             } else {
                 Section {
-                    Text("Ao importar do histórico, o texto salvo vira a referência local. Isso mede latência real e regressão/estabilidade contra o que o app já transcreveu, não uma revisão humana perfeita.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("Importações do histórico entram como Pendente até você revisar o texto esperado (gabarito humano).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            store.importFromHistory(historyStore: historyStore, markAsReviewed: false)
+                            refreshDiskMetadata()
+                            maintenanceFeedback = "Importação manual do histórico concluída."
+                        } label: {
+                            Label("Importar do Histórico", systemImage: "clock.arrow.circlepath")
+                        }
+                        .controlSize(.small)
+                        .disabled(isRunning)
+                    }
+                }
+
+                if let maintenanceFeedback {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(ZSDesign.successAccent)
+                            Text(maintenanceFeedback)
+                                .font(.callout)
+                            Spacer()
+                            Button {
+                                self.maintenanceFeedback = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if orphanStats.count > 0 {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "internaldrive.fill.badge.exclamationmark")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(orphanStats.count) áudio\(orphanStats.count == 1 ? "" : "s") órfão\(orphanStats.count == 1 ? "" : "s") em disco (\(ByteCountFormatter.string(fromByteCount: orphanStats.totalBytes, countStyle: .file)))")
+                                    .font(.callout.weight(.medium))
+                                Text("WAVs em benchmarks/audio não referenciados por nenhuma fixture.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Limpar áudios órfãos", role: .destructive) {
+                                cleanupOrphanAudioFiles()
+                            }
+                            .controlSize(.small)
+                            .disabled(isRunning)
+                        }
+                    }
                 }
 
                 // Grid agregado no topo — só aparece se há resultados
@@ -154,7 +234,7 @@ struct BenchmarkView: View {
                         HStack {
                             Text("Resumo agregado")
                             Spacer()
-                            Text("\(metrics.count) \(metrics.count == 1 ? "fixture avaliada" : "fixtures avaliadas")")
+                            Text("\(metrics.count) \(metrics.count == 1 ? "fixture avaliada" : "fixtures avaliadas") · \(store.reviewedFixtures.count) revisada\(store.reviewedFixtures.count == 1 ? "" : "s")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -168,9 +248,10 @@ struct BenchmarkView: View {
                     }
                 }
 
-                // Filtro
-                if aggregateMetrics != nil {
-                    Section {
+                // Filtros
+                Section {
+                    Toggle("Mostrar só fixtures revisadas (\(store.reviewedFixtures.count)/\(store.fixtures.count))", isOn: $showOnlyReviewed)
+                    if aggregateMetrics != nil {
                         Toggle("Mostrar só fixtures com erro > 10%", isOn: $showOnlyHighError)
                     }
                 }
@@ -178,9 +259,13 @@ struct BenchmarkView: View {
                 if visibleFixtures.isEmpty {
                     Section {
                         ContentUnavailableView(
-                            "Nenhuma fixture com erro alto",
+                            showOnlyReviewed ? "Nenhuma fixture revisada" : "Nenhuma fixture com erro alto",
                             systemImage: "checkmark.seal.fill",
-                            description: Text("Todas as fixtures avaliadas têm WER ≤ 10%.")
+                            description: Text(
+                                showOnlyReviewed
+                                    ? "Revise o texto esperado e clique em \"Marcar como revisado\" para validar um gabarito."
+                                    : "Todas as fixtures avaliadas têm WER ≤ 10%."
+                            )
                         )
                     }
                 } else {
@@ -197,14 +282,14 @@ struct BenchmarkView: View {
         .formStyle(.grouped)
         .zsAppSurface()
         .navigationTitle("Benchmark")
-        .navigationSubtitle("Acurácia, WER, CER e latência locais")
+        .navigationSubtitle("Acurácia, WER, CER, revisão de gabarito e latência locais")
         .task {
             await store.loadFixturesAsync()
-            availableAudioFiles = store.availableAudioFileNames()
+            refreshDiskMetadata()
             isLoadingFixtures = false
         }
         .onChange(of: store.fixtures.count) {
-            availableAudioFiles = store.availableAudioFileNames()
+            refreshDiskMetadata()
         }
         .onDisappear {
             stopAudio()
@@ -234,6 +319,12 @@ struct BenchmarkView: View {
                         runRecentHistory(limit: 20)
                     } label: {
                         Label("Importar e rodar últimas 20", systemImage: "clock.badge.play")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        cleanupOrphanAudioFiles()
+                    } label: {
+                        Label("Limpar áudios órfãos", systemImage: "trash.slash")
                     }
                 } label: {
                     Label("Adicionar", systemImage: "plus")
@@ -401,6 +492,7 @@ struct BenchmarkView: View {
     /// último resultado + resumo compacto à direita.
     @ViewBuilder
     private func fixtureHeader(_ fixture: BenchmarkFixture) -> some View {
+        let reviewed = store.isReviewed(fixture)
         HStack(spacing: 6) {
             Circle()
                 .fill(fixtureStatusColor(fixture))
@@ -409,6 +501,12 @@ struct BenchmarkView: View {
             Text(isNameRedundant(fixture) ? "Fixture" : fixture.name)
                 .lineLimit(1)
                 .truncationMode(.tail)
+
+            ZSStatusChip(
+                text: reviewed ? "Revisado" : "Pendente",
+                tone: reviewed ? .success : .warning,
+                systemImage: reviewed ? "checkmark.seal.fill" : "clock"
+            )
 
             Spacer()
 
@@ -436,10 +534,53 @@ struct BenchmarkView: View {
         // O nome da fixture vive no header da section (fixtureHeader) — aqui
         // só o conteúdo editável e os resultados.
 
-        // Texto esperado editável — binding direto por índice evita firstIndex O(n) por linha.
+        // Texto esperado editável + ação explícita de revisão/persistência do gabarito.
         if index < store.fixtures.count {
-            TextField("Texto esperado", text: $store.fixtures[index].expectedText, axis: .vertical)
-                .lineLimit(1...4)
+            let reviewed = store.isReviewed(fixture)
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("Texto esperado (gabarito)", text: $store.fixtures[index].expectedText, axis: .vertical)
+                    .lineLimit(1...4)
+                    .onSubmit {
+                        store.markReviewed(
+                            fixtureID: fixture.id,
+                            expectedText: store.fixtures[index].expectedText
+                        )
+                    }
+
+                HStack(spacing: 8) {
+                    if reviewed {
+                        Button {
+                            store.markReviewed(
+                                fixtureID: fixture.id,
+                                expectedText: store.fixtures[index].expectedText
+                            )
+                            maintenanceFeedback = "Gabarito salvo e confirmado como revisado."
+                        } label: {
+                            Label("Salvar gabarito", systemImage: "checkmark.circle")
+                        }
+                        .controlSize(.small)
+
+                        Button("Marcar pendente") {
+                            store.setReviewed(false, for: fixture.id)
+                        }
+                        .controlSize(.small)
+                        .foregroundStyle(.secondary)
+                    } else {
+                        Button {
+                            store.markReviewed(
+                                fixtureID: fixture.id,
+                                expectedText: store.fixtures[index].expectedText
+                            )
+                            maintenanceFeedback = "Fixture marcada como revisada."
+                        } label: {
+                            Label("Marcar como revisado", systemImage: "checkmark.seal.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Spacer()
+                }
+            }
         }
 
         // Metadados
@@ -617,16 +758,46 @@ struct BenchmarkView: View {
 
     private func playAudio(for fixture: BenchmarkFixture) {
         guard let url = store.audioURL(for: fixture) else { return }
-        audioPlayer?.stop()
-        audioPlayer = try? AVAudioPlayer(contentsOf: url)
-        audioPlayer?.play()
+        stopAudio()
+        guard let player = try? AVAudioPlayer(contentsOf: url) else { return }
+        let targetID = fixture.id
+        let delegate = BenchmarkAudioPlayerDelegate {
+            Task { @MainActor in
+                if playingFixtureId == targetID {
+                    stopAudio()
+                }
+            }
+        }
+        player.delegate = delegate
+        audioPlayerDelegate = delegate
+        audioPlayer = player
         playingFixtureId = fixture.id
+        if !player.play() {
+            stopAudio()
+        }
     }
 
     private func stopAudio() {
+        audioPlayer?.delegate = nil
         audioPlayer?.stop()
         audioPlayer = nil
+        audioPlayerDelegate = nil
         playingFixtureId = nil
+    }
+
+    private func refreshDiskMetadata() {
+        availableAudioFiles = store.availableAudioFileNames()
+        orphanStats = store.orphanAudioFilesStats()
+    }
+
+    private func cleanupOrphanAudioFiles() {
+        let removed = store.cleanupOrphanAudioFiles()
+        refreshDiskMetadata()
+        if removed > 0 {
+            maintenanceFeedback = "\(removed) áudio\(removed == 1 ? "" : "s") órfão\(removed == 1 ? "" : "s") removido\(removed == 1 ? "" : "s")."
+        } else {
+            maintenanceFeedback = "Nenhum áudio órfão encontrado em disco."
+        }
     }
 
     // MARK: - Ações

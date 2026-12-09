@@ -23,9 +23,9 @@ enum VADTrimSettings {
     /// Hangover: silêncio mínimo para encerrar/fundir segmentos. Valores curtos
     /// demais fragmentam pausas naturais de ditado.
     static let defaultHangover: TimeInterval = 0.4
-    /// Padding devolvido nas bordas de cada segmento — protege consoantes
-    /// iniciais/finais fracas que o VAD corta rente.
-    static let defaultPadding: TimeInterval = 0.15
+    /// Padding devolvido nas bordas de cada segmento — 0,30 s cobre 1 chunk
+    /// inteiro de 256 ms do Silero VAD + ataque consonantal inicial/final.
+    static let defaultPadding: TimeInterval = 0.30
 
     static func isEnabled(_ defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: enabledKey) != nil else { return true }

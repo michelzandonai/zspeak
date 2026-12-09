@@ -58,16 +58,57 @@ struct AppLifecycleTests {
         #expect(didShowWindow)
     }
 
-    @Test("Startup abre configuracoes na pagina inicial")
+    @Test("Startup manual com permissões OK abre visão geral")
     func testStartupWindowPresenterShowsSettingsOverview() {
         var openedPage: SettingsPage?
 
-        let presenter = StartupWindowPresenter(showSettings: { page in
-            openedPage = page
-        })
+        let presenter = StartupWindowPresenter(
+            hasPendingPermissions: { false },
+            isSilentLoginLaunch: { false },
+            showSettings: { page in
+                openedPage = page
+            }
+        )
 
-        presenter.showInitialWindow()
+        let opened = presenter.showInitialWindow()
 
+        #expect(opened == true)
         #expect(openedPage?.rawValue == SettingsPage.overview.rawValue)
+    }
+
+    @Test("Startup silencioso no login com permissões OK não abre Settings")
+    func testStartupSilentLoginWithGrantedPermissionsDoesNotOpenSettings() {
+        var openedPage: SettingsPage?
+
+        let presenter = StartupWindowPresenter(
+            hasPendingPermissions: { false },
+            isSilentLoginLaunch: { true },
+            showSettings: { page in
+                openedPage = page
+            }
+        )
+
+        let opened = presenter.showInitialWindow()
+
+        #expect(opened == false)
+        #expect(openedPage == nil)
+    }
+
+    @Test("Startup com permissão pendente sempre abre direto em Permissões (mesmo no login)")
+    func testStartupPendingPermissionsOpensPermissionsPage() {
+        var openedPage: SettingsPage?
+
+        let presenter = StartupWindowPresenter(
+            hasPendingPermissions: { true },
+            isSilentLoginLaunch: { true },
+            showSettings: { page in
+                openedPage = page
+            }
+        )
+
+        let opened = presenter.showInitialWindow()
+
+        #expect(opened == true)
+        #expect(openedPage?.rawValue == SettingsPage.permissions.rawValue)
     }
 }

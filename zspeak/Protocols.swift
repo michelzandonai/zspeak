@@ -129,8 +129,16 @@ protocol TextInserting {
     @discardableResult
     func insert(_ text: String) async -> Bool
     func copyToClipboard(_ text: String)
+    func copyOnly(_ text: String)
     @discardableResult
     func replaceLastPaste(_ newText: String) async -> Bool
+}
+
+extension TextInserting {
+    func copyOnly(_ text: String) {
+        copyToClipboard(text)
+        TextInserter.resetLastPaste()
+    }
 }
 
 /// Correção pós-transcrição via LLM local (MLX).

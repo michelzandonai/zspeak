@@ -11,7 +11,7 @@ struct SelectedTextSelection {
     let bounds: NSRect?
 }
 
-enum SelectedTextReadError: LocalizedError {
+enum SelectedTextReadError: LocalizedError, Equatable {
     case accessibilityNotGranted
     case noFocusedApplication
     case noSelection
@@ -191,15 +191,20 @@ struct SelectedTextReader: SelectedTextReading {
         return AccessibilityCoordinateConverter.appKitRect(fromAccessibilityRect: cgRect)
     }
 
+    /// Fallback via Cmd+C unificado com `ClipboardSnapshot`: aguarda qualquer restore
+    /// pendente do `TextInserter` antes de fotografar o clipboard do usuário e só
+    /// restaura se o `changeCount` não tiver sido alterado por outra operação.
     private func readViaClipboardFallback() async -> SelectedTextSelection? {
+        await TextInserter.awaitPendingClipboardRestore()
+
         let pasteboard = NSPasteboard.general
-        let snapshot = PasteboardSnapshot.capture(from: pasteboard)
+        let snapshot = ClipboardSnapshot.capture(from: pasteboard)
 
         pasteboard.clearContents()
         let baselineChangeCount = pasteboard.changeCount
 
         guard simulateCopy() else {
-            snapshot.restore(to: pasteboard)
+            _ = snapshot.restoreIncludingEmpty(to: pasteboard, ifChangeCountIs: baselineChangeCount)
             return nil
         }
 
@@ -210,10 +215,13 @@ struct SelectedTextReader: SelectedTextReading {
             }
         }
 
-        let copied = pasteboard.string(forType: .string)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterCopyChangeCount = pasteboard.changeCount
+        let copied = (afterCopyChangeCount != baselineChangeCount)
+            ? pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
 
-        snapshot.restore(to: pasteboard)
+        // Só restaura se o pasteboard ainda está no estado deixado pelo nosso Cmd+C
+        _ = snapshot.restoreIncludingEmpty(to: pasteboard, ifChangeCountIs: afterCopyChangeCount)
 
         guard let copied, !copied.isEmpty else { return nil }
         return SelectedTextSelection(
@@ -223,7 +231,7 @@ struct SelectedTextReader: SelectedTextReading {
     }
 
     private func simulateCopy() -> Bool {
-        let source = CGEventSource(stateID: .hidSystemState)
+        let source = CGEventSource(stateID: .privateState)
 
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: false)
@@ -237,38 +245,6 @@ struct SelectedTextReader: SelectedTextReading {
         keyDown.post(tap: .cgAnnotatedSessionEventTap)
         keyUp.post(tap: .cgAnnotatedSessionEventTap)
         return true
-    }
-}
-
-private struct PasteboardSnapshot {
-    private let items: [[NSPasteboard.PasteboardType: Data]]
-
-    static func capture(from pasteboard: NSPasteboard) -> PasteboardSnapshot {
-        let itemSnapshots = (pasteboard.pasteboardItems ?? []).map { item in
-            var snapshot: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    snapshot[type] = data
-                }
-            }
-            return snapshot
-        }
-        return PasteboardSnapshot(items: itemSnapshots)
-    }
-
-    func restore(to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        guard !items.isEmpty else { return }
-
-        let restoredItems = items.map { snapshot in
-            let item = NSPasteboardItem()
-            for (type, data) in snapshot {
-                item.setData(data, forType: type)
-            }
-            return item
-        }
-
-        pasteboard.writeObjects(restoredItems)
     }
 }
 

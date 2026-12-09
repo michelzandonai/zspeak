@@ -6,6 +6,7 @@ import Testing
 @MainActor
 @Suite(
     "Visual Snapshots",
+    .serialized,
     .disabled(
         if: ProcessInfo.processInfo.environment["CI"] != nil,
         "Rendering SwiftUI difere entre runner CI e Xcode local (fonts, materials); baselines são locais."
@@ -14,7 +15,7 @@ import Testing
 struct VisualSnapshotTests {
 
     @Test("Overlay recording permanece estável")
-    func testOverlayRecordingSnapshot() throws {
+    func testOverlayRecordingSnapshot() async throws {
         let model = OverlayModel()
         model.state = .recording
         model.focusedAppName = "Claude Code"
@@ -24,7 +25,7 @@ struct VisualSnapshotTests {
         model.waveformAnimationPhaseOverride = 12.42
         model.waveformLevelOverride = 0.70
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-recording",
             of: OverlayView(model: model),
             size: CGSize(width: 410, height: 233)
@@ -32,7 +33,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Overlay prompt com resultado expandido permanece estável")
-    func testOverlayPromptSnapshot() throws {
+    func testOverlayPromptSnapshot() async throws {
         let model = OverlayModel()
         model.state = .idle
         model.promptModeEnabled = true
@@ -47,7 +48,7 @@ struct VisualSnapshotTests {
         model.lastLLMPromptName = "Correção geral"
         model.isResultExpanded = true
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-prompt",
             of: OverlayView(model: model),
             size: CGSize(width: 440, height: 260)
@@ -55,7 +56,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Aba da pasta com transcrição aberta permanece estável")
-    func testAudioFileFolderTabSnapshot() throws {
+    func testAudioFileFolderTabSnapshot() async throws {
         let appState = AppState(skipBundlePermissionCheck: true)
         let store = TranscriptionStore(baseDirectory: makeTemporaryDirectory())
 
@@ -91,7 +92,7 @@ struct VisualSnapshotTests {
             initialSource: .folder
         )
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "audio-file-folder-tab",
             of: view,
             size: CGSize(width: 900, height: 700)
@@ -99,7 +100,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Audio file processing permanece estável")
-    func testAudioFileProcessingSnapshot() throws {
+    func testAudioFileProcessingSnapshot() async throws {
         let appState = AppState(skipBundlePermissionCheck: true)
         let store = TranscriptionStore(baseDirectory: makeTemporaryDirectory())
 
@@ -116,7 +117,7 @@ struct VisualSnapshotTests {
             ]
         )
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "audio-file-processing",
             of: view,
             size: CGSize(width: 720, height: 520)
@@ -124,7 +125,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Audio file result meeting permanece estável")
-    func testAudioFileResultMeetingSnapshot() throws {
+    func testAudioFileResultMeetingSnapshot() async throws {
         let appState = AppState(skipBundlePermissionCheck: true)
         appState.lastTranscription = "texto qualquer"
 
@@ -173,7 +174,7 @@ struct VisualSnapshotTests {
             initialSelectedItemID: doneItem.id
         )
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "audio-file-meeting-result",
             of: view,
             size: CGSize(width: 720, height: 700)
@@ -183,7 +184,7 @@ struct VisualSnapshotTests {
     // MARK: - Overlay states
 
     @Test("Overlay preparing permanece estável")
-    func testOverlayPreparingSnapshot() throws {
+    func testOverlayPreparingSnapshot() async throws {
         let model = OverlayModel()
         model.state = .preparing
         model.focusedAppName = "Cursor"
@@ -191,7 +192,7 @@ struct VisualSnapshotTests {
         // contínuo varia entre runs e o snapshot fica não-determinístico.
         model.waveformAnimationPhaseOverride = 0.42
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-preparing",
             of: OverlayView(model: model),
             size: CGSize(width: 410, height: 104)
@@ -199,12 +200,12 @@ struct VisualSnapshotTests {
     }
 
     @Test("Overlay transcribing permanece estável")
-    func testOverlayTranscribingSnapshot() throws {
+    func testOverlayTranscribingSnapshot() async throws {
         let model = OverlayModel()
         model.state = .processing
         model.focusedAppName = "Cursor"
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-transcribing",
             of: OverlayView(model: model),
             size: CGSize(width: 410, height: 157)
@@ -212,14 +213,14 @@ struct VisualSnapshotTests {
     }
 
     @Test("Overlay idle vazio permanece estável")
-    func testOverlayIdleEmptySnapshot() throws {
+    func testOverlayIdleEmptySnapshot() async throws {
         let model = OverlayModel()
         model.state = .idle
         model.focusedAppName = "Cursor"
         model.promptModeEnabled = false
         model.lastTranscription = ""
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-idle-empty",
             of: OverlayView(model: model),
             size: CGSize(width: 320, height: 88)
@@ -227,7 +228,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Overlay prompt mode sem prompts permanece estável")
-    func testOverlayPromptModeNoPromptsSnapshot() throws {
+    func testOverlayPromptModeNoPromptsSnapshot() async throws {
         // Cenário do bug UX da issue #13: modo prompt ativo mas sem prompts
         // cadastrados — o seletor deve mostrar "Selecionar prompt" e o botão
         // Aplicar fica desabilitado.
@@ -240,7 +241,7 @@ struct VisualSnapshotTests {
         model.lastTranscription = ""
         model.lastLLMResult = nil
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-prompt-mode-no-prompts",
             of: OverlayView(model: model),
             size: CGSize(width: 440, height: 200)
@@ -250,8 +251,8 @@ struct VisualSnapshotTests {
     // MARK: - Settings
 
     @Test("Sidebar principal permanece estável")
-    func testSettingsSidebarSnapshot() throws {
-        try SnapshotTestHelpers.assertSnapshot(
+    func testSettingsSidebarSnapshot() async throws {
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-sidebar-overview",
             of: SettingsSidebar(selection: .constant(.overview)),
             size: CGSize(width: 240, height: 720)
@@ -259,7 +260,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings overview permanece estável")
-    func testSettingsOverviewSnapshot() throws {
+    func testSettingsOverviewSnapshot() async throws {
         let context = makeSettingsContext()
         context.historyStore.addRecord(
             text: "Preciso revisar o pipeline de deploy no Kubernetes e abrir um pull request.",
@@ -269,7 +270,7 @@ struct VisualSnapshotTests {
             samples: nil
         )
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-overview",
             of: settingsEnvironment(OverviewPage(), context: context),
             size: CGSize(width: 980, height: 720)
@@ -277,7 +278,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings history permanece estável")
-    func testSettingsHistorySnapshot() throws {
+    func testSettingsHistorySnapshot() async throws {
         let context = makeSettingsContext()
         context.historyStore.addRecord(
             text: "Vamos ajustar o fluxo de permissões e validar a nova tela em dark mode.",
@@ -294,7 +295,7 @@ struct VisualSnapshotTests {
             samples: nil
         )
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-history",
             of: HistoryView(store: context.historyStore),
             size: CGSize(width: 980, height: 720)
@@ -302,7 +303,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings benchmark permanece estável")
-    func testSettingsBenchmarkSnapshot() throws {
+    func testSettingsBenchmarkSnapshot() async throws {
         let context = makeSettingsContext()
         context.benchmarkStore.fixtures = [
             BenchmarkFixture(
@@ -337,7 +338,7 @@ struct VisualSnapshotTests {
             ),
         ]
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-benchmark",
             of: BenchmarkView(
                 appState: context.appState,
@@ -350,12 +351,12 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings vocabulary permanece estável")
-    func testSettingsVocabularySnapshot() throws {
+    func testSettingsVocabularySnapshot() async throws {
         let context = makeSettingsContext()
         context.vocabularyStore.addEntry(term: "GitHub Actions", aliases: ["guithub actions", "git actions"], weight: 14)
         context.vocabularyStore.addEntry(term: "CoreML", aliases: ["core ml"], weight: 12)
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-vocabulary",
             of: VocabularyView(appState: context.appState, store: context.vocabularyStore),
             size: CGSize(width: 980, height: 760)
@@ -363,7 +364,7 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings vocabulary edição de termo permanece estável")
-    func testSettingsVocabularyEditingSnapshot() throws {
+    func testSettingsVocabularyEditingSnapshot() async throws {
         let context = makeSettingsContext()
         while let entry = context.vocabularyStore.entries.first {
             context.vocabularyStore.deleteEntry(entry)
@@ -377,7 +378,7 @@ struct VisualSnapshotTests {
 
         let entryID = try #require(context.vocabularyStore.entries.first?.id)
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-vocabulary-editing",
             of: VocabularyView(
                 appState: context.appState,
@@ -389,8 +390,8 @@ struct VisualSnapshotTests {
     }
 
     @Test("Modal de novo termo do vocabulário permanece estável")
-    func testVocabularyNewTermSheetSnapshot() throws {
-        try SnapshotTestHelpers.assertSnapshot(
+    func testVocabularyNewTermSheetSnapshot() async throws {
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-vocabulary-new-term",
             of: NewVocabularyTermSheet { _, _, _, _ in },
             size: CGSize(width: 440, height: 440)
@@ -398,10 +399,10 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings correction permanece estável")
-    func testSettingsCorrectionSnapshot() throws {
+    func testSettingsCorrectionSnapshot() async throws {
         let context = makeSettingsContext()
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-correction",
             of: CorrectionPromptsView(appState: context.appState, store: context.correctionPromptStore),
             size: CGSize(width: 980, height: 900)
@@ -409,10 +410,10 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings keyboard permanece estável")
-    func testSettingsKeyboardSnapshot() throws {
+    func testSettingsKeyboardSnapshot() async throws {
         let context = makeSettingsContext()
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-keyboard",
             of: settingsEnvironment(KeyboardPage(), context: context),
             size: CGSize(width: 980, height: 720)
@@ -420,10 +421,10 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings microphone permanece estável")
-    func testSettingsMicrophoneSnapshot() throws {
+    func testSettingsMicrophoneSnapshot() async throws {
         let context = makeSettingsContext()
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-microphone",
             of: settingsEnvironment(MicrophonePage(), context: context),
             size: CGSize(width: 980, height: 720)
@@ -431,14 +432,14 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings mostra captura combinada ativada")
-    func testSettingsCombinedAudioSnapshot() throws {
-        let suiteName = "snapshot-system-audio-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testSettingsCombinedAudioSnapshot() async throws {
+        let isolated = TestUserDefaults(prefix: "snapshot-system-audio")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         defaults.set(true, forKey: RecordingAudioCapture.systemAudioEnabledKey)
         defaults.set(true, forKey: RecordingAudioCapture.microphoneWithSystemAudioKey)
         let context = makeSettingsContext()
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-combined-audio",
             of: settingsEnvironment(MicrophonePage(defaults: defaults), context: context),
             size: CGSize(width: 980, height: 720)
@@ -446,13 +447,13 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings mostra captura somente do computador para ouvir nos fones")
-    func testSettingsSystemOnlySnapshot() throws {
-        let suiteName = "snapshot-system-only-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testSettingsSystemOnlySnapshot() async throws {
+        let isolated = TestUserDefaults(prefix: "snapshot-system-only")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         defaults.set(true, forKey: RecordingAudioCapture.systemAudioEnabledKey)
         let context = makeSettingsContext()
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-system-only",
             of: settingsEnvironment(MicrophonePage(defaults: defaults), context: context),
             size: CGSize(width: 980, height: 720)
@@ -460,13 +461,13 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings mostra permissão de áudio do computador pendente")
-    func testSettingsSystemAudioPermissionSnapshot() throws {
-        let suiteName = "snapshot-system-audio-permission-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testSettingsSystemAudioPermissionSnapshot() async throws {
+        let isolated = TestUserDefaults(prefix: "snapshot-system-audio-permission")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         defaults.set(true, forKey: RecordingAudioCapture.systemAudioEnabledKey)
         let context = makeSettingsContext()
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-system-audio-permission",
             of: settingsEnvironment(PermissionsPage(refreshOnAppear: false, defaults: defaults, systemAudioPermissionGranted: false), context: context),
             size: CGSize(width: 980, height: 980)
@@ -474,13 +475,13 @@ struct VisualSnapshotTests {
     }
 
     @Test("Overview não mostra pronto quando falta permissão do áudio do computador")
-    func testOverviewSystemAudioPermissionSnapshot() throws {
-        let suiteName = "snapshot-system-audio-overview-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testOverviewSystemAudioPermissionSnapshot() async throws {
+        let isolated = TestUserDefaults(prefix: "snapshot-system-audio-overview")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         defaults.set(true, forKey: RecordingAudioCapture.systemAudioEnabledKey)
         let context = makeSettingsContext()
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "overview-system-audio-permission",
             of: settingsEnvironment(OverviewPage(defaults: defaults, systemAudioPermissionGranted: false), context: context),
             size: CGSize(width: 980, height: 760)
@@ -488,8 +489,8 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings general permanece estável")
-    func testSettingsGeneralSnapshot() throws {
-        try SnapshotTestHelpers.assertSnapshot(
+    func testSettingsGeneralSnapshot() async throws {
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-general",
             of: GeneralPage(),
             size: CGSize(width: 980, height: 720)
@@ -497,10 +498,10 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings permissions permanece estável")
-    func testSettingsPermissionsSnapshot() throws {
+    func testSettingsPermissionsSnapshot() async throws {
         let context = makeSettingsContext()
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-permissions",
             of: settingsEnvironment(PermissionsPage(refreshOnAppear: false), context: context),
             size: CGSize(width: 980, height: 760)
@@ -508,8 +509,8 @@ struct VisualSnapshotTests {
     }
 
     @Test("Settings about permanece estável")
-    func testSettingsAboutSnapshot() throws {
-        try SnapshotTestHelpers.assertSnapshot(
+    func testSettingsAboutSnapshot() async throws {
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-about",
             of: AboutPage(),
             size: CGSize(width: 980, height: 720)
@@ -535,6 +536,7 @@ struct VisualSnapshotTests {
     }
 
     private struct SettingsSnapshotContext {
+        let isolatedDefaults: TestUserDefaults
         let appState: AppState
         let historyStore: TranscriptionStore
         let benchmarkStore: BenchmarkStore
@@ -546,13 +548,14 @@ struct VisualSnapshotTests {
     }
 
     private func makeSettingsContext() -> SettingsSnapshotContext {
+        let isolatedDefaults = TestUserDefaults(prefix: "snapshot-settings-context")
         let appState = AppState(skipBundlePermissionCheck: true)
         let historyStore = TranscriptionStore(baseDirectory: makeTemporaryDirectory())
         let benchmarkStore = BenchmarkStore(baseDirectory: makeTemporaryDirectory())
         let vocabularyStore = VocabularyStore(baseDirectory: makeTemporaryDirectory())
         let correctionPromptStore = CorrectionPromptStore(baseDirectory: makeTemporaryDirectory())
         let promptModeManager = PromptModeManager()
-        let activationKeyManager = ActivationKeyManager()
+        let activationKeyManager = ActivationKeyManager(userDefaults: isolatedDefaults.defaults)
         let accessibilityManager = AccessibilityManager(initialIsGranted: true, startPolling: false)
 
         appState.microphoneManager.permissionState = .authorized
@@ -572,6 +575,7 @@ struct VisualSnapshotTests {
         appState.promptModeManager = promptModeManager
 
         return SettingsSnapshotContext(
+            isolatedDefaults: isolatedDefaults,
             appState: appState,
             historyStore: historyStore,
             benchmarkStore: benchmarkStore,

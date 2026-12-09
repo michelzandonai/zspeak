@@ -17,6 +17,7 @@ final class AudioTimelineMixer: @unchecked Sendable {
     static let sampleRate = 16_000.0
     private static let pageSampleCount = 16_000
     private let sourceGain: Float
+    private let softClipOnSum: Bool
     private let origin: TimeInterval
     private let lock = NSLock()
     // Páginas de um segundo evitam realocar/copiar toda uma reunião dentro
@@ -27,9 +28,10 @@ final class AudioTimelineMixer: @unchecked Sendable {
     private var observedSampleCount = 0
     private var finished = false
 
-    init(origin: TimeInterval, sourceGain: Float = 0.5) {
+    init(origin: TimeInterval, sourceGain: Float = 0.5, softClipOnSum: Bool = false) {
         self.origin = origin
         self.sourceGain = sourceGain
+        self.softClipOnSum = softClipOnSum
     }
 
     func append(_ chunk: TimestampedAudioChunk) {
@@ -98,7 +100,13 @@ final class AudioTimelineMixer: @unchecked Sendable {
         result.reserveCapacity(sampleCount)
         for index in pages.indices {
             let count = min(Self.pageSampleCount, sampleCount - result.count)
-            result.append(contentsOf: pages[index].prefix(count))
+            if softClipOnSum {
+                for sample in pages[index].prefix(count) {
+                    result.append(SpeechSignalConditioner.softClip(sample))
+                }
+            } else {
+                result.append(contentsOf: pages[index].prefix(count))
+            }
             // Libera cada página assim que foi copiada, limitando o pico
             // transitório de memória ao transformar a gravação para o ASR.
             pages[index] = []
@@ -118,7 +126,14 @@ final class AudioTimelineMixer: @unchecked Sendable {
             let pageIndex = offset / Self.pageSampleCount
             let pageOffset = offset % Self.pageSampleCount
             let count = min(range.upperBound - offset, Self.pageSampleCount - pageOffset)
-            result.append(contentsOf: pages[pageIndex][pageOffset..<(pageOffset + count)])
+            let slice = pages[pageIndex][pageOffset..<(pageOffset + count)]
+            if softClipOnSum {
+                for sample in slice {
+                    result.append(SpeechSignalConditioner.softClip(sample))
+                }
+            } else {
+                result.append(contentsOf: slice)
+            }
             offset += count
         }
         return result

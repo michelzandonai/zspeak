@@ -15,7 +15,8 @@ final class OverlayController {
     init(
         appState: AppState,
         promptModeManager: PromptModeManager,
-        activationKeyManager: ActivationKeyManager? = nil
+        activationKeyManager: ActivationKeyManager? = nil,
+        onOpenPromptSettings: (() -> Void)? = nil
     ) {
         self.appState = appState
         self.promptModeManager = promptModeManager
@@ -55,8 +56,26 @@ final class OverlayController {
             appState?.dismissSelectionTranslation()
         }
 
+        model.onOpenPromptSettings = onOpenPromptSettings
+
         panel.setupContent(model: model)
         update()
+    }
+
+    /// Seleciona um prompt via atalho global (`⌃⌥1..9`, `⌘1..9` ou ciclo) e aplica
+    /// quando o Modo Prompt está ativo com transcrição disponível.
+    func selectPromptFromHotkey(_ prompt: CorrectionPrompt) {
+        model.selectedPromptID = prompt.id
+        if promptModeManager.isEnabled {
+            if appState.state == .idle && !appState.lastTranscription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                applyPromptFromSelection(prompt)
+            } else {
+                appState.showTransientNotice(
+                    OverlayNotice(message: "Prompt ativo: \(prompt.name)", kind: .info, symbolName: "sparkles"),
+                    duration: .seconds(2.0)
+                )
+            }
+        }
     }
 
     private func startObserving() {
@@ -66,6 +85,9 @@ final class OverlayController {
             _ = appState.recordingController.recordingSourceLabel
             _ = appState.recordingController.recordingIncludesSystemAudio
             _ = appState.recordingController.recordingIncludesMicrophone
+            _ = appState.lastCaptureStartLatencyMs
+            _ = appState.isAwaitingEscapeConfirmation
+            _ = appState.transientNotice
             _ = appState.isApplyingPrompt
             _ = appState.lastLLMResult
             _ = appState.lastLLMPromptName
@@ -154,30 +176,37 @@ final class OverlayController {
         if let app = TextInserter.previousApp {
             model.focusedAppName = app.localizedName ?? ""
             model.focusedAppIcon = app.icon
+            model.isDevContext = appState.isFocusedAppDevContext
+        } else {
+            model.isDevContext = nil
         }
         model.microphoneName = appState.microphoneManager.activeMicrophoneName
         model.microphoneManager = appState.microphoneManager
         model.escHintEnabled = activationKeyManager?.escapeToCancel ?? true
+        model.isAwaitingEscapeConfirmation = appState.isAwaitingEscapeConfirmation
+        model.captureLatencyMs = appState.lastCaptureStartLatencyMs
+        model.showLatency = UserDefaults.standard.bool(forKey: "showOverlayLatency")
+        model.transientNotice = appState.transientNotice
+        let trayModeEnabled = TrayLivePreview.isEnabled()
+        model.livePreviewEnabled = trayModeEnabled || promptModeManager.isEnabled || model.isResultExpanded
 
         // Nota: o tamanho do panel é auto-ajustado via KVO em OverlayPanel
         // (NSHostingController.preferredContentSize → adjustToPreferredSize)
 
-        // Show/hide: visível durante preparação/gravação/processamento OU se modo prompt ativo.
-        // Inclui `.preparing` para feedback imediato no press da hotkey (overlay
-        // aparece com spinner antes do engine capturar o 1º sample).
-        // No modo tray o ciclo de ditado NÃO mostra este overlay — o feedback
-        // vive no item do tray + mini-overlay (TrayInfoOverlay); Modo Prompt e
-        // tradução continuam usando o overlay grande.
+        // Show/hide: visível durante preparação/gravação/processamento OU se modo prompt ativo
+        // OU quando há toast transitório em modo não-tray (não fecha silenciosamente em `.idle`).
         let dictationCycleActive = appState.state == .preparing
             || appState.state == .recording
             || appState.state == .processing
+        let hasMainOverlayToast = !trayModeEnabled && appState.transientNotice != nil
         let shouldShow = (dictationCycleActive
                 && !TrayInfoOverlay.suppressesMainOverlay(
                     state: appState.state,
-                    trayModeEnabled: TrayLivePreview.isEnabled()
+                    trayModeEnabled: trayModeEnabled
                 ))
             || promptModeManager.isEnabled
             || appState.isSelectionTranslationVisible
+            || hasMainOverlayToast
 
         if shouldShow && !isShowing {
             panel.show(near: appState.isSelectionTranslationVisible ? appState.selectionTranslationAnchor : nil)
@@ -238,6 +267,7 @@ struct ZSpeakApp: App {
     @State private var vocabularyStore: VocabularyStore
     @State private var correctionPromptStore: CorrectionPromptStore
     @State private var promptModeManager: PromptModeManager
+    @State private var cloudSyncManager: CloudSyncManager
     private let diarizationManager: DiarizationManager
     private let activationKeyManager: ActivationKeyManager
     private let accessibilityManager: AccessibilityManager
@@ -273,6 +303,7 @@ struct ZSpeakApp: App {
         _vocabularyStore = State(initialValue: VocabularyStore())
         _correctionPromptStore = State(initialValue: CorrectionPromptStore())
         _promptModeManager = State(initialValue: PromptModeManager())
+        _cloudSyncManager = State(initialValue: CloudSyncManager())
         self.diarizationManager = DiarizationManager()
         self.activationKeyManager = ActivationKeyManager()
         self.accessibilityManager = AccessibilityManager()
@@ -287,15 +318,22 @@ struct ZSpeakApp: App {
         let correctionPrompts = correctionPromptStore
         let activation = activationKeyManager
         let accessibility = accessibilityManager
+        let cloudSync = cloudSyncManager
 
-        // Conecta stores ao AppState
+        // Conecta stores ao AppState e à sincronização em nuvem
+        // (BenchmarkStore NÃO importa do histórico no boot — importação é manual na BenchmarkView)
         state.store = store
         state.benchmarkStore = benchmarkStore
         state.vocabularyStore = vocabularyStore
         state.correctionPromptStore = correctionPromptStore
         state.promptModeManager = promptMode
         state.diarizationManager = diarizationManager
-        benchmarkStore.importFromHistory(historyStore: store)
+        cloudSync.attach(
+            appState: state,
+            vocabularyStore: vocabulary,
+            transcriptionStore: transcriptions,
+            promptStore: correctionPrompts
+        )
 
         // Sincroniza estado inicial de Accessibility com AppState
         state.accessibilityGranted = accessibilityManager.isGranted
@@ -315,22 +353,49 @@ struct ZSpeakApp: App {
             accessibilityManager.requestPermission()
         }
 
-        // Injeta PromptModeManager no HotkeyManager para o atalho de toggle e ESC
+        // Injeta PromptModeManager e providers de contexto no HotkeyManager
         hotkeyManager.promptModeManager = promptMode
+        hotkeyManager.isRecordingProvider = { state.isRecordingOrPreparing }
+        hotkeyManager.recordingDurationProvider = { state.currentRecordingDuration }
+        hotkeyManager.hasDismissibleOverlayProvider = {
+            state.isSelectionTranslationVisible || state.transientNotice != nil
+        }
+        hotkeyManager.onEscapeConfirmationChanged = { awaiting in
+            state.isAwaitingEscapeConfirmation = awaiting
+        }
+        let existingOnRecordingEnded = state.recordingController.onRecordingEnded
+        state.recordingController.onRecordingEnded = { [hotkey] in
+            existingOnRecordingEnded?()
+            hotkey.resetEscapeConfirmation()
+        }
 
-        // Configura hotkey global com 4 callbacks para suportar toggle/hold/doubleTap
+        // Configura hotkeys globais (toggle/hold/híbrido/doubleTap/custom + ESC + Modo Prompt + re-colar)
         hotkeyManager.setup(
             onToggle: { state.toggleRecording() },
             onStartRecording: { state.startRecordingIfIdle() },
             onStopRecording: { state.stopRecordingIfActive() },
             onCancelRecording: {
-                if !state.dismissSelectionTranslation() {
+                if state.isRecordingOrPreparing {
                     state.cancelRecording()
+                } else if !state.dismissSelectionTranslation() {
+                    state.dismissTransientNotice()
                 }
             },
             onTranslateSelection: { state.translateSelection() },
             onToggleSelectionLookupMode: { state.toggleSelectionLookupMode() },
-            onToggleRecordingSource: { state.toggleRecordingSource() }
+            onToggleRecordingSource: { state.toggleRecordingSource() },
+            onRepasteLastTranscription: { state.repasteLastTranscription() },
+            onApplyActivePrompt: { state.applyPrompt() },
+            onSelectPromptAtIndex: { index in
+                if let selected = correctionPrompts.selectPrompt(at: index) {
+                    Self.overlayController?.selectPromptFromHotkey(selected)
+                }
+            },
+            onCyclePrompt: {
+                if let next = correctionPrompts.cycleActivePrompt() {
+                    Self.overlayController?.selectPromptFromHotkey(next)
+                }
+            }
         )
 
         // Carrega modelos no startup
@@ -342,7 +407,10 @@ struct ZSpeakApp: App {
         Self.overlayController = OverlayController(
             appState: state,
             promptModeManager: promptMode,
-            activationKeyManager: activation
+            activationKeyManager: activation,
+            onOpenPromptSettings: {
+                Self.settingsWindowController?.show(initialPage: .correction)
+            }
         )
 
         // Cria o status item somente depois do AppKit finalizar o launch.
@@ -356,7 +424,8 @@ struct ZSpeakApp: App {
                 benchmarkStore: benchmarks,
                 vocabularyStore: vocabulary,
                 correctionPromptStore: correctionPrompts,
-                promptModeManager: promptMode
+                promptModeManager: promptMode,
+                cloudSyncManager: cloudSync
             )
             let audioFileController = AudioFileWindowController(appState: state, store: transcriptions)
             let statusController = StatusItemController(
@@ -365,7 +434,8 @@ struct ZSpeakApp: App {
                 promptModeManager: promptMode,
                 accessibilityManager: accessibility,
                 settingsWindowController: settingsController,
-                audioFileWindowController: audioFileController
+                audioFileWindowController: audioFileController,
+                activationKeyManager: activation
             )
 
             Self.settingsWindowController = settingsController
@@ -383,11 +453,38 @@ struct ZSpeakApp: App {
             ZSpeakAppDelegate.onOpenURLs = { urls in
                 entryPoints.handleOpen(urls: urls)
             }
+            ZSpeakAppDelegate.onShouldHandleReopen = {
+                settingsController.show(initialPage: .overview)
+            }
 
-            StartupWindowPresenter(showSettings: { page in
-                settingsController.show(initialPage: page)
-            })
+            let hasPendingPermissions: () -> Bool = {
+                let captureSystem = UserDefaults.standard.bool(forKey: RecordingAudioCapture.systemAudioEnabledKey)
+                let includeMic = UserDefaults.standard.bool(forKey: RecordingAudioCapture.microphoneWithSystemAudioKey)
+                let needsMic = !captureSystem || includeMic
+                let micPending = needsMic && !state.microphoneManager.isPermissionGranted
+                let systemAudioPending = captureSystem && !CGPreflightScreenCaptureAccess()
+                let accessibilityPending = !accessibility.isGranted
+                return micPending || systemAudioPending || accessibilityPending
+            }
+
+            let didOpenStartupWindow = StartupWindowPresenter(
+                hasPendingPermissions: hasPendingPermissions,
+                showSettings: { page in
+                    settingsController.show(initialPage: page)
+                }
+            )
             .showInitialWindow()
+
+            if !didOpenStartupWindow {
+                // Login silencioso com permissões OK: mantém o app apenas no tray.
+                NSApp.setActivationPolicy(.accessory)
+            }
+
+            state.remoteBridgeServer.startIfEnabled()
+        }
+
+        ZSpeakAppDelegate.onWillTerminate = {
+            state.remoteBridgeServer.stop()
         }
     }
 }

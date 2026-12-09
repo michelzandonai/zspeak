@@ -66,7 +66,6 @@ struct CorrectionPromptStoreTests {
         #expect(store.prompts.last?.name == "Custom")
         #expect(store.prompts.last?.isActive == false)
 
-        // Persiste no disco
         let store2 = makeStore(in: tmpDir)
         #expect(store2.prompts.count == 4)
         #expect(store2.prompts.contains { $0.name == "Custom" })
@@ -88,7 +87,6 @@ struct CorrectionPromptStoreTests {
         #expect(store.prompts.count == 3)
         #expect(store.prompts.contains { $0.name == "ParaDeletar" } == false)
 
-        // Persiste no disco
         let store2 = makeStore(in: tmpDir)
         #expect(store2.prompts.count == 3)
         #expect(store2.prompts.contains { $0.name == "ParaDeletar" } == false)
@@ -101,23 +99,40 @@ struct CorrectionPromptStoreTests {
 
         let store = makeStore(in: tmpDir)
 
-        // "Correção geral" está ativo por padrão
         #expect(store.activePrompt?.name == "Correção geral")
 
-        // Ativa "Formalizar"
         let formal = try #require(store.prompts.first { $0.name == "Formalizar" })
         store.setActive(formal)
 
-        // Agora só "Formalizar" está ativo
         #expect(store.activePrompt?.name == "Formalizar")
 
-        // Verifica que "Correção geral" foi desativado
         let geral = try #require(store.prompts.first { $0.name == "Correção geral" })
         #expect(geral.isActive == false)
 
-        // Só 1 ativo no total
         let activeCount = store.prompts.filter(\.isActive).count
         #expect(activeCount == 1)
+    }
+
+    @Test("selectPrompt(at:) e cycleActivePrompt alternam prompts para atalhos do Modo Prompt")
+    func testSelectAndCyclePrompts() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = makeStore(in: tmpDir)
+        #expect(store.prompts.count == 3)
+        #expect(store.activePrompt?.name == "Correção geral")
+
+        let selected = store.selectPrompt(at: 2)
+        #expect(selected?.name == CorrectionPromptStore.languageCleanupPromptName)
+        #expect(store.activePrompt?.name == CorrectionPromptStore.languageCleanupPromptName)
+
+        // Índice fora do intervalo retorna nil sem alterar ativo
+        #expect(store.selectPrompt(at: 99) == nil)
+        #expect(store.activePrompt?.name == CorrectionPromptStore.languageCleanupPromptName)
+
+        // Ciclo volta ao índice 0 ("Correção geral")
+        let cycled = store.cycleActivePrompt()
+        #expect(cycled?.name == "Correção geral")
     }
 
     @Test("Persistência JSON round-trip")
@@ -129,13 +144,10 @@ struct CorrectionPromptStoreTests {
         store1.addPrompt(name: "Técnico", systemPrompt: "Reescreva com terminologia técnica precisa.")
         store1.addPrompt(name: "Resumo", systemPrompt: "Resuma o texto transcrito em uma frase.")
 
-        // Ativa "Técnico" ao invés do padrão
         let tecnico = try #require(store1.prompts.first { $0.name == "Técnico" })
         store1.setActive(tecnico)
 
-        // Recarrega do disco
         let store2 = makeStore(in: tmpDir)
-        // 3 padrão + 2 adicionados
         #expect(store2.prompts.count == 5)
 
         let tecnicoReloaded = try #require(store2.prompts.first { $0.name == "Técnico" })
@@ -145,7 +157,6 @@ struct CorrectionPromptStoreTests {
         let resumo = try #require(store2.prompts.first { $0.name == "Resumo" })
         #expect(resumo.isActive == false)
 
-        // "Correção geral" deve estar desativado após setActive
         let geral = try #require(store2.prompts.first { $0.name == "Correção geral" })
         #expect(geral.isActive == false)
     }
@@ -175,6 +186,110 @@ struct CorrectionPromptStoreTests {
         #expect(FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent(".correction_prompts_defaults_seeded_v2").path))
     }
 
+    @Test("applyRemotePrompts no initial pull mescla prompts locais customizados em vez de descartá-los")
+    func testInitialAccountPullMergesCustomLocalPrompts() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = makeStore(in: tmpDir)
+        // Usuário personaliza um prompt existente E cria um prompt customizado com mesmo nome de um remoto
+        if let idx = store.prompts.firstIndex(where: { $0.name == CorrectionPromptStore.languageCleanupPromptName }) {
+            store.prompts[idx].systemPrompt = "Minha versão customizada de clareza."
+            store.save()
+        }
+        store.addPrompt(name: "PR Review", systemPrompt: "Prompt local de PR review.")
+
+        let now = Date()
+        let remoteDefaultID = UUID()
+        let remoteConflictID = UUID()
+        let remoteNewID = UUID()
+
+        let remoteItems: [MacCloudPromptDTO] = [
+            // Remoto traz o default de fábrica com mesmo nome do prompt customizado localmente
+            MacCloudPromptDTO(
+                id: remoteDefaultID.uuidString.lowercased(),
+                name: CorrectionPromptStore.languageCleanupPromptName,
+                systemPrompt: CorrectionPromptStore.languageCleanupSystemPrompt,
+                isActive: false,
+                updatedAt: CloudISO8601.string(from: now),
+                deletedAt: nil
+            ),
+            // Remoto traz versão customizada conflitante de "PR Review"
+            MacCloudPromptDTO(
+                id: remoteConflictID.uuidString.lowercased(),
+                name: "PR Review",
+                systemPrompt: "Prompt remoto de PR review.",
+                isActive: true,
+                updatedAt: CloudISO8601.string(from: now),
+                deletedAt: nil
+            ),
+            // Remoto traz prompt exclusivo da nuvem
+            MacCloudPromptDTO(
+                id: remoteNewID.uuidString.lowercased(),
+                name: "Slack Curto",
+                systemPrompt: "Deixe curto para Slack.",
+                isActive: false,
+                updatedAt: CloudISO8601.string(from: now),
+                deletedAt: nil
+            ),
+        ]
+
+        let changed = store.applyRemotePrompts(remoteItems, isInitialAccountPull: true)
+        #expect(changed == true)
+
+        // 1. Customização local sobre default remoto foi preservada (com ID remoto adotado)
+        let mergedCleanup = try #require(store.prompts.first { $0.name == CorrectionPromptStore.languageCleanupPromptName })
+        #expect(mergedCleanup.id == remoteDefaultID)
+        #expect(mergedCleanup.systemPrompt == "Minha versão customizada de clareza.")
+
+        // 2. Conflito entre duas customizações diferentes preservou AMBAS (remota + "(Local)")
+        let remotePR = try #require(store.prompts.first { $0.name == "PR Review" })
+        #expect(remotePR.systemPrompt == "Prompt remoto de PR review.")
+        let localPR = try #require(store.prompts.first { $0.name == "PR Review (Local)" })
+        #expect(localPR.systemPrompt == "Prompt local de PR review.")
+
+        // 3. Prompt exclusivo da nuvem foi adicionado e há exatamente 1 prompt ativo
+        #expect(store.prompts.contains { $0.name == "Slack Curto" })
+        #expect(store.prompts.filter(\.isActive).count == 1)
+    }
+
+    @Test("compactDeletedTombstones remove tombstones com mais de 30 dias")
+    func testCompactsTombstonesOlderThan30Days() throws {
+        let tmpDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = makeStore(in: tmpDir)
+        let oldDate = Date().addingTimeInterval(-(35 * 24 * 60 * 60))
+        let recentDate = Date().addingTimeInterval(-(5 * 24 * 60 * 60))
+
+        let remoteTombstones: [MacCloudPromptDTO] = [
+            MacCloudPromptDTO(
+                id: UUID().uuidString.lowercased(),
+                name: "Antigo",
+                systemPrompt: "Antigo",
+                isActive: false,
+                updatedAt: CloudISO8601.string(from: oldDate),
+                deletedAt: CloudISO8601.string(from: oldDate)
+            ),
+            MacCloudPromptDTO(
+                id: UUID().uuidString.lowercased(),
+                name: "Recente",
+                systemPrompt: "Recente",
+                isActive: false,
+                updatedAt: CloudISO8601.string(from: recentDate),
+                deletedAt: CloudISO8601.string(from: recentDate)
+            ),
+        ]
+
+        _ = store.applyRemotePrompts(remoteTombstones)
+
+        // O tombstone de 35 dias já deve ter sido compactado, mantendo apenas o de 5 dias
+        #expect(store.tombstoneCount == 1)
+        let syncedNames = store.syncablePrompts().map(\.name)
+        #expect(!syncedNames.contains("Antigo"))
+        #expect(syncedNames.contains("Recente"))
+    }
+
     @Test("CorrectionPrompt Codable round-trip")
     func testCodableRoundTrip() throws {
         let original = CorrectionPrompt(
@@ -201,7 +316,6 @@ struct CorrectionPromptStoreTests {
         let a = CorrectionPrompt(id: id, name: "A", systemPrompt: "Prompt A", isActive: true)
         let b = CorrectionPrompt(id: id, name: "B", systemPrompt: "Prompt B", isActive: false)
 
-        // Mesmo ID = mesma identidade (Identifiable)
         #expect(a.id == b.id)
     }
 }

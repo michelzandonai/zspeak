@@ -37,15 +37,16 @@ enum TrayInfoOverlay {
         return max(minimumWidth, CGFloat(raw))
     }
 
-    /// Visível durante o ciclo de ditado do modo tray. Some quando o Modo
-    /// Prompt está ativo — nesse caso o overlay grande está em cena com a UI
-    /// completa e o mini-overlay duplicaria a informação.
+    /// Visível durante o ciclo de ditado do modo tray OU quando há um toast/aviso
+    /// transitório em `.idle` (erro recente ou troca de fonte `⌃⌥A`).
+    /// Some quando o Modo Prompt está ativo — nesse caso o overlay grande está em cena.
     static func isVisible(
         state: AppState.RecordingState,
         trayModeEnabled: Bool,
-        promptModeActive: Bool
+        promptModeActive: Bool,
+        hasTransientNotice: Bool = false
     ) -> Bool {
-        trayModeEnabled && !promptModeActive && state != .idle
+        trayModeEnabled && !promptModeActive && (state != .idle || hasTransientNotice)
     }
 
     /// No modo tray o overlay grande não participa do ciclo de ditado — o
@@ -82,9 +83,17 @@ enum TrayInfoOverlay {
         }
     }
 
-    static func supportingHint(for state: AppState.RecordingState) -> String {
+    static func supportingHint(
+        for state: AppState.RecordingState,
+        escapeToCancel: Bool = true,
+        isAwaitingEscapeConfirmation: Bool = false
+    ) -> String {
         switch state {
-        case .preparing, .recording: return "Esc para cancelar"
+        case .preparing, .recording:
+            if isAwaitingEscapeConfirmation {
+                return "Esc de novo p/ cancelar"
+            }
+            return escapeToCancel ? "Esc para cancelar" : ""
         case .processing: return "Finalizando…"
         case .idle: return ""
         }
@@ -147,6 +156,24 @@ final class TrayInfoOverlayModel {
     var waveformLevelsOverride: [Float]?
 
     var sourceLabel: String?
+    /// App de destino do paste (`TextInserter.previousApp?.localizedName`).
+    var focusedAppName: String?
+    /// Contexto de vocabulário/capitalização do app destino (`true` = `.dev`, `false` = `.global`, `nil` = oculto).
+    var isDevContext: Bool?
+    /// Espelha `activationKeyManager.escapeToCancel`.
+    var escapeToCancel: Bool = true
+    /// True quando o 1º ESC foi pressionado numa gravação >5s e aguarda confirmação.
+    var isAwaitingEscapeConfirmation: Bool = false
+    /// Closure síncrona para detectar clipping do microfone durante gravação.
+    var getMicClipping: (@Sendable () -> Bool)?
+    /// Estado de clipping atualizado durante a gravação.
+    var micClippingActive: Bool = false
+    /// Latência medida entre hotkey e primeiro sample (ms).
+    var captureLatencyMs: Int?
+    /// Controla exibição da latência (`@AppStorage("showOverlayLatency")`).
+    var showLatency: Bool = false
+    /// Toast transitório exibido em `.idle` (ou inline durante gravação) para erros e `⌃⌥A`.
+    var transientNotice: OverlayNotice?
 
     var presentationState: AppState.RecordingState { presentation.state }
 }
@@ -185,24 +212,17 @@ struct TrayInfoOverlayView: View {
     }
 
     private var traySurface: some View {
-        VStack(alignment: .leading, spacing: ZSTrayTheme.sectionSpacing) {
-            statusRail
-
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                textContent
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Text(TrayInfoOverlay.supportingHint(for: model.presentationState))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(ZSTrayTheme.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
+        Group {
+            if model.presentationState == .idle, let notice = model.transientNotice {
+                toastSurface(notice)
+            } else {
+                activeDictationSurface
             }
         }
         .padding(.horizontal, ZSTrayTheme.horizontalPadding)
         .padding(.vertical, ZSTrayTheme.verticalPadding)
         .frame(width: TrayInfoOverlay.width(), alignment: .leading)
-        .frame(minHeight: ZSTrayTheme.minimumPanelHeight, alignment: .center)
+        .frame(minHeight: model.presentationState == .idle ? 54 : ZSTrayTheme.minimumPanelHeight, alignment: .center)
         .background {
             ZStack {
                 surfaceShape.fill(.regularMaterial)
@@ -211,7 +231,7 @@ struct TrayInfoOverlayView: View {
         }
         .overlay(
             surfaceShape
-                .strokeBorder(ZSTrayTheme.surfaceStroke, lineWidth: 0.7)
+                .strokeBorder(surfaceBorderColor, lineWidth: model.presentationState == .idle && model.transientNotice?.kind == .error ? 1.0 : 0.7)
         )
         .shadow(color: .black.opacity(0.34), radius: 14, x: 0, y: 5)
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
@@ -223,6 +243,177 @@ struct TrayInfoOverlayView: View {
             reduceMotion ? nil : .smooth(duration: 0.2),
             value: model.presentation.isPlaceholderText
         )
+    }
+
+    private var surfaceBorderColor: Color {
+        if model.isAwaitingEscapeConfirmation {
+            return ZSDesign.warningAccent.opacity(0.65)
+        }
+        if model.presentationState == .idle, let notice = model.transientNotice {
+            switch notice.kind {
+            case .error: return ZSDesign.dangerAccent.opacity(0.65)
+            case .warning: return ZSDesign.warningAccent.opacity(0.65)
+            case .info: return ZSDesign.accent.opacity(0.50)
+            }
+        }
+        return ZSTrayTheme.surfaceStroke
+    }
+
+    private var activeDictationSurface: some View {
+        VStack(alignment: .leading, spacing: ZSTrayTheme.sectionSpacing) {
+            statusRail
+
+            if hasMetaStrip {
+                metaStrip
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                textContent
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                let hint = TrayInfoOverlay.supportingHint(
+                    for: model.presentationState,
+                    escapeToCancel: model.escapeToCancel,
+                    isAwaitingEscapeConfirmation: model.isAwaitingEscapeConfirmation
+                )
+                if !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: 11.5, weight: model.isAwaitingEscapeConfirmation ? .semibold : .medium))
+                        .foregroundStyle(
+                            model.isAwaitingEscapeConfirmation
+                                ? ZSDesign.warningAccent
+                                : ZSTrayTheme.textSecondary
+                        )
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+
+            if let notice = model.transientNotice {
+                inlineNoticeStrip(notice)
+            }
+        }
+        .task(id: model.presentationState == .recording) {
+            guard model.presentationState == .recording, let getClipping = model.getMicClipping else {
+                model.micClippingActive = false
+                return
+            }
+            while !Task.isCancelled {
+                let clipping = getClipping()
+                if model.micClippingActive != clipping {
+                    model.micClippingActive = clipping
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+    }
+
+    private var hasMetaStrip: Bool {
+        let hasApp = !(model.focusedAppName ?? "").isEmpty
+        let hasContext = model.isDevContext != nil
+        let hasLatency = model.showLatency && model.captureLatencyMs != nil
+        return hasApp || hasContext || hasLatency || model.micClippingActive || model.isAwaitingEscapeConfirmation
+    }
+
+    @ViewBuilder
+    private var metaStrip: some View {
+        HStack(spacing: 8) {
+            if model.micClippingActive {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("Mic muito alto — reduza o ganho")
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(ZSDesign.dangerAccent)
+            } else if model.isAwaitingEscapeConfirmation {
+                HStack(spacing: 4) {
+                    Image(systemName: "escape")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("Pressione ESC novamente para cancelar")
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(ZSDesign.warningAccent)
+            } else if let appName = model.focusedAppName, !appName.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "app")
+                        .font(.system(size: 9.5, weight: .medium))
+                    Text(appName)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(ZSTrayTheme.textSecondary)
+            }
+
+            if let isDev = model.isDevContext, !model.micClippingActive && !model.isAwaitingEscapeConfirmation {
+                Text(isDev ? "dev" : "global")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isDev ? ZSDesign.accent : ZSTrayTheme.textTertiary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule().fill(
+                            isDev
+                                ? ZSDesign.accent.opacity(0.16)
+                                : Color.white.opacity(0.06)
+                        )
+                    )
+            }
+
+            Spacer(minLength: 4)
+
+            if model.showLatency, let ms = model.captureLatencyMs {
+                Text("\(ms) ms")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(ZSTrayTheme.textTertiary)
+            }
+        }
+    }
+
+    private func toastSurface(_ notice: OverlayNotice) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: notice.symbolName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(noticeColor(for: notice.kind))
+                .accessibilityHidden(true)
+
+            Text(notice.message)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(ZSTrayTheme.textPrimary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func inlineNoticeStrip(_ notice: OverlayNotice) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: notice.symbolName)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(noticeColor(for: notice.kind))
+            Text(notice.message)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(ZSTrayTheme.textPrimary)
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(noticeColor(for: notice.kind).opacity(0.14))
+        )
+    }
+
+    private func noticeColor(for kind: OverlayNotice.Kind) -> Color {
+        switch kind {
+        case .info: return ZSDesign.accent
+        case .warning: return ZSDesign.warningAccent
+        case .error: return ZSDesign.dangerAccent
+        }
     }
 
     private var surfaceShape: RoundedRectangle {
@@ -316,11 +507,19 @@ struct TrayInfoOverlayView: View {
     }
 
     private var accessibilityLabel: String {
-        [
+        if model.presentationState == .idle, let notice = model.transientNotice {
+            return notice.message
+        }
+        return [
             TrayInfoOverlay.statusLabel(for: model.presentationState),
             model.sourceLabel ?? "",
+            model.focusedAppName ?? "",
             model.presentation.text,
-            TrayInfoOverlay.supportingHint(for: model.presentationState),
+            TrayInfoOverlay.supportingHint(
+                for: model.presentationState,
+                escapeToCancel: model.escapeToCancel,
+                isAwaitingEscapeConfirmation: model.isAwaitingEscapeConfirmation
+            ),
         ]
         .filter { !$0.isEmpty }
         .joined(separator: ". ")

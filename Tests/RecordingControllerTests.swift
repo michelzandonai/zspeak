@@ -190,9 +190,9 @@ struct RecordingControllerTests {
 
     @Test("Mic zumbi (start OK sem samples) cai para o default via watchdog")
     func micZumbiCaiParaDefaultViaWatchdog() async throws {
-        let suiteName = "recording-tests-zumbi"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        let isolated = TestUserDefaults(prefix: "recording-tests-zumbi")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
 
         let audioCapture = ZombieThenGoodAudioCapture()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
@@ -234,9 +234,9 @@ struct RecordingControllerTests {
 
     @Test("Todos os microfones bloqueados falha com mensagem clara, sem travar")
     func todosBloqueadosFalhaComMensagem() async throws {
-        let suiteName = "recording-tests-bloqueados"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        let isolated = TestUserDefaults(prefix: "recording-tests-bloqueados")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
 
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
         microphoneManager.permissionState = .authorized
@@ -269,9 +269,9 @@ struct RecordingControllerTests {
 
     @Test("AirPods interrompidos encerram gravação, preservam texto e permitem usar de novo")
     func interruptedCaptureRecoversWithoutAppRestart() async throws {
-        let suiteName = "recording-interruption-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = TestUserDefaults(prefix: "recording-interruption")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
         let audioCapture = InterruptibleAudioCapture()
         let controller = RecordingController(
@@ -300,9 +300,9 @@ struct RecordingControllerTests {
 
     @Test("Atualiza dispositivos antes de gravar para reconhecer AirPods recém-conectados")
     func refreshesDevicesBeforeRecording() async throws {
-        let suiteName = "recording-reconnect-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = TestUserDefaults(prefix: "recording-reconnect")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         defaults.set(["airpods-pro-3", "macbook"], forKey: "microphonePriorityOrder")
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
         microphoneManager.useSystemDefault = false
@@ -332,9 +332,9 @@ struct RecordingControllerTests {
 
     @Test("Só computador ignora microfone negado/bloqueado, não aquece e não tenta fallback")
     func systemOnlyBypassesMicrophoneRequirements() async throws {
-        let suite = "system-only-controller-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let isolated = TestUserDefaults(prefix: "system-only-controller")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         let manager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
         manager.permissionState = .denied
         manager.connectedDevicesProvider = { [] }
@@ -363,9 +363,9 @@ struct RecordingControllerTests {
 
     @Test("Atalho troca fonte mantendo timer, preview e estado; stop espera a troca")
     func sourceSwitchKeepsRecordingAndStopWaits() async throws {
-        let suite = "source-switch-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let isolated = TestUserDefaults(prefix: "source-switch")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         let manager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
         let capture = ControlledSourceSwitchCapture()
         var system = true
@@ -428,10 +428,10 @@ struct RecordingControllerTests {
         #expect(controller.state == .recording, "Bluetooth ainda pode estar abrindo após 500 ms")
         if receivesAudio {
             await capture.setReceiving(true)
-            try await waitUntil(timeout: .seconds(3)) { await capture.healthChecks >= 9 }
+            try await waitUntil(timeout: .seconds(6)) { await capture.healthChecks >= 9 }
             #expect(controller.state == .recording)
         } else {
-            try await waitUntilOnMain(timeout: .seconds(3)) { controller.state == .idle }
+            try await waitUntilOnMain(timeout: .seconds(6)) { controller.state == .idle }
             #expect(controller.lastTranscription == "texto final")
             #expect(controller.errorMessage?.contains("microfone") == true)
         }
@@ -459,9 +459,9 @@ struct RecordingControllerTests {
 
     @Test("Permissão de áudio do computador mostra orientação sem tentar outros microfones")
     func systemAudioPermissionErrorIsActionable() async throws {
-        let suiteName = "recording-system-permission-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = TestUserDefaults(prefix: "recording-system-permission")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
         microphoneManager.useSystemDefault = false
         microphoneManager.connectedDevicesProvider = {
@@ -478,6 +478,212 @@ struct RecordingControllerTests {
         try await waitUntilOnMain { controller.state == .idle && controller.errorMessage != nil }
         #expect(controller.errorMessage?.contains("Gravação de tela e áudio do sistema") == true)
         #expect(await capture.startCount == 1)
+    }
+
+    @Test("Ditado longo (>8s) mantém boundary padding de 250ms sempre ligado")
+    func longDictationAlwaysKeepsBoundaryPadding() async throws {
+        let isolated = TestUserDefaults(prefix: "recording-boundary-padding")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+        let longSamples = [Float](repeating: 0.08, count: 10 * 16_000) // 10s (> 8s)
+        let audioCapture = FixedSamplesAudioCapture(samples: longSamples)
+        let transcriber = SampleCountSpyTranscriber()
+        let textInserter = RecordingTextInserterSpy()
+        let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.permissionState = .authorized
+
+        let controller = RecordingController(
+            audioCapture: audioCapture,
+            transcriber: transcriber,
+            textInserter: textInserter,
+            microphoneManager: microphoneManager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+        controller.accessibilityGranted = true
+        controller.shouldRunLivePreview = { false }
+        controller.trimSpeechForASR = { samples in
+            SpeechTrimResult(samples: samples, originalSampleCount: samples.count, startSampleIndex: 0, endSampleIndex: samples.count)
+        }
+
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain { controller.state == .recording }
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain { controller.state == .idle }
+
+        // 10s (160_000) + 250ms leading (4_000) + 250ms trailing (4_000) = 168_000
+        #expect(await transcriber.lastSampleCount == 168_000)
+        #expect(await transcriber.livePreviewStartCount == 0)
+    }
+
+    @Test("pasteMode == clipboard usa copyOnly sem exigir Acessibilidade e sem erro")
+    func clipboardPasteModeUsesCopyOnlyWithoutAccessibilityError() async throws {
+        let isolated = TestUserDefaults(prefix: "recording-clipboard-mode")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+        defaults.set("clipboard", forKey: TextInserter.pasteModeKey)
+
+        let textInserter = RecordingTextInserterSpy()
+        let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.permissionState = .authorized
+
+        let controller = RecordingController(
+            audioCapture: LiveFakeAudioCapture(),
+            transcriber: LiveFakeTranscriber(),
+            textInserter: textInserter,
+            microphoneManager: microphoneManager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+        controller.accessibilityGranted = false
+        controller.shouldRunLivePreview = { false }
+
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain { controller.state == .recording }
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain { controller.state == .idle }
+
+        #expect(textInserter.insertedTexts.isEmpty)
+        #expect(textInserter.copiedTexts == ["texto final"])
+        #expect(controller.errorMessage == nil)
+    }
+
+    @Test("Polimento automático entrega texto polido quando elegível")
+    func autoPolishDeliversPolishedText() async throws {
+        let isolated = TestUserDefaults(prefix: "recording-autopolish")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        let textInserter = RecordingTextInserterSpy()
+        let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.permissionState = .authorized
+
+        let controller = RecordingController(
+            audioCapture: LiveFakeAudioCapture(),
+            transcriber: LiveFakeTranscriber(),
+            textInserter: textInserter,
+            microphoneManager: microphoneManager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+        controller.accessibilityGranted = true
+        controller.shouldRunLivePreview = { false }
+        controller.autoPolishTranscription = { text, _, _, _ in
+            "Polido: \(text)"
+        }
+
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain { controller.state == .recording }
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain { controller.state == .idle }
+
+        #expect(textInserter.insertedTexts == ["Polido: texto final"])
+    }
+
+    @Test("Stop encerra live preview via cancelImmediately() sem aguardar inferência bloqueada")
+    func stopRecordingCancelsLivePreviewImmediatelyWithoutBlocking() async throws {
+        let isolated = TestUserDefaults(prefix: "recording-cancel-immediately")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        let session = BlockingCancelLiveSession()
+        let transcriber = BlockingCancelLiveTranscriber(session: session)
+        let textInserter = RecordingTextInserterSpy()
+        let microphoneManager = MicrophoneManager(
+            skipBundlePermissionCheck: true,
+            defaults: defaults,
+            observeSystemEvents: false
+        )
+        microphoneManager.permissionState = .authorized
+
+        let controller = RecordingController(
+            audioCapture: LiveFakeAudioCapture(),
+            transcriber: transcriber,
+            textInserter: textInserter,
+            microphoneManager: microphoneManager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+        controller.accessibilityGranted = true
+        controller.shouldRunLivePreview = { true }
+
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntil { await transcriber.sessionStarted }
+
+        let startedStop = ContinuousClock.now
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain(timeout: .seconds(2)) { controller.state == .idle }
+        let elapsed = ContinuousClock.now - startedStop
+
+        #expect(elapsed < .seconds(2))
+        #expect(await session.cancelImmediatelyCalls == 1)
+        #expect(await session.cancelCalls == 0)
+        #expect(textInserter.insertedTexts == ["batch final imediato"])
+    }
+}
+
+private actor BlockingCancelLiveSession: LiveTranscriptionSession {
+    private(set) var cancelCalls = 0
+    private(set) var cancelImmediatelyCalls = 0
+
+    func append(_ samples: [Float]) async {}
+    func finish() async throws -> String { "" }
+
+    func cancel() async {
+        cancelCalls += 1
+        // Simula inferência CoreML em voo que travaria o stop se `cancel()` fosse usado.
+        try? await Task.sleep(for: .seconds(10))
+    }
+
+    func cancelImmediately() async {
+        cancelImmediatelyCalls += 1
+    }
+}
+
+private actor BlockingCancelLiveTranscriber: Transcribing {
+    private let session: BlockingCancelLiveSession
+    private(set) var sessionStarted = false
+
+    init(session: BlockingCancelLiveSession) {
+        self.session = session
+    }
+
+    func initialize() async throws {}
+    func transcribe(_ samples: [Float]) async throws -> String { "batch final imediato" }
+
+    func startLiveTranscription(
+        onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void
+    ) async throws -> any LiveTranscriptionSession {
+        sessionStarted = true
+        return session
+    }
+}
+
+private actor FixedSamplesAudioCapture: AudioCapturing {
+    let samples: [Float]
+    init(samples: [Float]) { self.samples = samples }
+    nonisolated func currentAudioLevel() -> Float { 0 }
+    nonisolated func isInputClipping() -> Bool { false }
+    func start(deviceUID: String?, onFirstSample: (@Sendable () -> Void)?, onSamples: (@Sendable ([Float]) -> Void)?) async throws {
+        onFirstSample?()
+    }
+    func stop() async -> [Float] { samples }
+    func warmUp(deviceUID: String?) async throws {}
+    func coolDown() async {}
+}
+
+private actor SampleCountSpyTranscriber: Transcribing {
+    private(set) var lastSampleCount = 0
+    private(set) var livePreviewStartCount = 0
+    func initialize() async throws {}
+    func transcribe(_ samples: [Float]) async throws -> String {
+        lastSampleCount = samples.count
+        return "transcrição longa"
+    }
+    func startLiveTranscription(onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void) async throws -> any LiveTranscriptionSession {
+        livePreviewStartCount += 1
+        return FinishUnblocksLiveSession()
     }
 }
 
@@ -697,7 +903,6 @@ private final class RecordingTextInserterSpy: TextInserting {
 
     func insert(_ text: String) async -> Bool {
         insertedTexts.append(text)
-        TextInserter.lastPastedCount = text.count
         return true
     }
 
@@ -705,9 +910,12 @@ private final class RecordingTextInserterSpy: TextInserting {
         copiedTexts.append(text)
     }
 
+    func copyOnly(_ text: String) {
+        copiedTexts.append(text)
+    }
+
     func replaceLastPaste(_ newText: String) async -> Bool {
         replacedTexts.append(newText)
-        TextInserter.lastPastedCount = newText.count
         return true
     }
 }

@@ -23,6 +23,28 @@ struct TrayPreviewPresentation: Equatable {
     /// true quando o texto é placeholder ("Ouvindo…") — renderiza em cor
     /// secundária para diferenciar da transcrição real.
     var isPlaceholderText: Bool
+    /// true quando há erro recente e o selo `ZS` exibe badge de aviso laranja.
+    var isWarningBadge: Bool
+
+    init(
+        state: AppState.RecordingState,
+        length: CGFloat,
+        text: String,
+        symbolName: String?,
+        isRecordingDot: Bool,
+        isLivePreview: Bool,
+        isPlaceholderText: Bool,
+        isWarningBadge: Bool = false
+    ) {
+        self.state = state
+        self.length = length
+        self.text = text
+        self.symbolName = symbolName
+        self.isRecordingDot = isRecordingDot
+        self.isLivePreview = isLivePreview
+        self.isPlaceholderText = isPlaceholderText
+        self.isWarningBadge = isWarningBadge
+    }
 }
 
 enum TrayLivePreview {
@@ -39,7 +61,10 @@ enum TrayLivePreview {
     /// Piso para valores customizados — abaixo disso nem o placeholder cabe.
     static let minimumMaxWidth: CGFloat = 120
 
-    static func accessibilityLabel(for state: AppState.RecordingState) -> String {
+    static func accessibilityLabel(for state: AppState.RecordingState, hasWarning: Bool = false) -> String {
+        if state == .idle && hasWarning {
+            return "zspeak, atenção: erro recente"
+        }
         switch state {
         case .idle: return "zspeak, pronto"
         case .preparing: return "zspeak, preparando microfone"
@@ -69,22 +94,30 @@ enum TrayLivePreview {
     /// (TrayInfoOverlay) já está mostrando o texto logo abaixo da barra: o
     /// item do tray não duplica o conteúdo, só sinaliza o estado ao lado do
     /// "ZS" (dot vermelho gravando; waveform processando).
-    static func compactBadge(state: AppState.RecordingState) -> TrayPreviewPresentation {
+    static func compactBadge(
+        state: AppState.RecordingState,
+        hasWarning: Bool = false
+    ) -> TrayPreviewPresentation {
         let symbolName: String?
         let isRecordingDot: Bool
+        let isWarningBadge: Bool
         switch state {
         case .idle:
-            symbolName = nil
+            symbolName = hasWarning ? "exclamationmark.triangle.fill" : nil
             isRecordingDot = false
+            isWarningBadge = hasWarning
         case .preparing:
             symbolName = "circle"
             isRecordingDot = true
+            isWarningBadge = false
         case .recording:
             symbolName = "circle.fill"
             isRecordingDot = true
+            isWarningBadge = false
         case .processing:
             symbolName = "waveform"
             isRecordingDot = false
+            isWarningBadge = false
         }
         return TrayPreviewPresentation(
             state: state,
@@ -93,7 +126,8 @@ enum TrayLivePreview {
             symbolName: symbolName,
             isRecordingDot: isRecordingDot,
             isLivePreview: false,
-            isPlaceholderText: false
+            isPlaceholderText: false,
+            isWarningBadge: isWarningBadge
         )
     }
 
@@ -101,17 +135,10 @@ enum TrayLivePreview {
         state: AppState.RecordingState,
         previewText: String,
         enabled: Bool,
-        maxWidth: CGFloat
+        maxWidth: CGFloat,
+        hasWarning: Bool = false
     ) -> TrayPreviewPresentation {
-        let idle = TrayPreviewPresentation(
-            state: .idle,
-            length: idleLength,
-            text: "ZS",
-            symbolName: nil,
-            isRecordingDot: false,
-            isLivePreview: false,
-            isPlaceholderText: false
-        )
+        let idle = compactBadge(state: .idle, hasWarning: hasWarning)
         guard enabled else { return idle }
 
         let text = sanitizedSingleLine(previewText)
@@ -171,7 +198,9 @@ enum TrayLivePreview {
         // Truncamento pela CABEÇA: em texto ao vivo, o fim (palavras novas)
         // é o que importa — "…do serviço de transcrição".
         button.lineBreakMode = .byTruncatingHead
-        button.setAccessibilityLabel(accessibilityLabel(for: presentation.state))
+        button.setAccessibilityLabel(
+            accessibilityLabel(for: presentation.state, hasWarning: presentation.isWarningBadge)
+        )
 
         let font: NSFont
         if presentation.isLivePreview {
@@ -207,6 +236,12 @@ enum TrayLivePreview {
                 let pointSize: CGFloat = presentation.isLivePreview ? 9.5 : 6.5
                 let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .bold)
                     .applying(.init(paletteColors: [.systemRed]))
+                let tinted = base?.withSymbolConfiguration(config)
+                tinted?.isTemplate = false
+                button.image = tinted
+            } else if presentation.isWarningBadge {
+                let config = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+                    .applying(.init(paletteColors: [.systemOrange]))
                 let tinted = base?.withSymbolConfiguration(config)
                 tinted?.isTemplate = false
                 button.image = tinted

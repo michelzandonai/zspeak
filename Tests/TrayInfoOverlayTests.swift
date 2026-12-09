@@ -77,9 +77,9 @@ struct TrayInfoOverlayTests {
 
     @Test("Largura: default e piso")
     func widthDefaults() {
-        let suiteName = "tray-info-overlay-tests"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        let isolated = TestUserDefaults(prefix: "tray-info-overlay-tests")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
 
         #expect(TrayInfoOverlay.width(defaults: defaults) == TrayInfoOverlay.defaultWidth)
 
@@ -88,8 +88,16 @@ struct TrayInfoOverlayTests {
 
         defaults.set(100.0, forKey: TrayInfoOverlay.widthDefaultsKey)
         #expect(TrayInfoOverlay.width(defaults: defaults) == TrayInfoOverlay.minimumWidth)
+    }
 
-        defaults.removePersistentDomain(forName: suiteName)
+    @Test("Toast transitório mantém mini-overlay visível em idle e respeita escapeToCancel / duplo ESC")
+    func transientNoticeAndEscapeHints() {
+        #expect(TrayInfoOverlay.isVisible(state: .idle, trayModeEnabled: true, promptModeActive: false, hasTransientNotice: true))
+        #expect(!TrayInfoOverlay.isVisible(state: .idle, trayModeEnabled: true, promptModeActive: true, hasTransientNotice: true))
+        #expect(!TrayInfoOverlay.isVisible(state: .idle, trayModeEnabled: false, promptModeActive: false, hasTransientNotice: true))
+
+        #expect(TrayInfoOverlay.supportingHint(for: .recording, escapeToCancel: false) == "")
+        #expect(TrayInfoOverlay.supportingHint(for: .recording, escapeToCancel: true, isAwaitingEscapeConfirmation: true) == "Esc de novo p/ cancelar")
     }
 
     @Test("Design system traduz estados em rótulos e apoio consistentes")

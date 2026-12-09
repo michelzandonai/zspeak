@@ -458,4 +458,226 @@ struct AudioFileTranscriberTests {
         // WAV é nativo, não deve ter transcoded
         #expect(!phasesObserved.contains("transcoding"))
     }
+
+    @Test("Pipeline plain aplica SpeechSignalConditioner antes do ASR preservando samples brutos no resultado")
+    func plainPipelineAppliesSignalConditioningWithoutMutatingResultSamples() async throws {
+        // Sinal fraco de 220 Hz (amplitude 0.02 → RMS ~0.014)
+        let quietSamples = (0..<16_000).map { index in
+            Float(0.02) * sin(2 * .pi * 220 * Float(index) / 16_000)
+        }
+        var asrSamples: [Float] = []
+        let transcriber = AudioFileTranscriber(
+            transcribe: { samples in
+                asrSamples = samples
+                return "áudio baixo recuperado"
+            },
+            diarizer: nil,
+            loadSamples: { _ in quietSamples }
+        )
+
+        let result = try await transcriber.transcribe(
+            url: URL(fileURLWithPath: "/quiet.wav"),
+            mode: .plain
+        ) { _ in }
+
+        let padding = Int(AudioFileTranscriber.asrBoundaryPaddingSeconds * 16_000)
+        let speechSlice = Array(asrSamples[padding..<(asrSamples.count - padding)])
+        let asrRMS = sqrt(speechSlice.reduce(Float(0)) { $0 + $1 * $1 } / Float(speechSlice.count))
+        let storedRMS = sqrt(result.samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(result.samples.count))
+
+        // ASR recebeu fala normalizada (~0.10 RMS); resultado persistido manteve o áudio original
+        #expect(abs(asrRMS - SpeechSignalConditioner.targetRMS) < 0.02)
+        #expect(storedRMS < 0.02)
+    }
+
+    @Test("Arquivo longo (>30s) aciona caminho disk-backed com progresso real e limpa WAV temporário")
+    func longPlainFileUsesDiskBackedPathAndStreamsProgress() async throws {
+        // 35s a 16 kHz = 560_000 samples (> 30s)
+        let longSamples = [Float](repeating: 0.05, count: 35 * 16_000)
+        var shortPathCalled = false
+        var capturedTempWAV: URL?
+        var progressPercents: [Int] = []
+
+        let transcriber = AudioFileTranscriber(
+            transcribe: { _ in
+                shortPathCalled = true
+                return "não deveria usar caminho curto"
+            },
+            diarizer: nil,
+            loadSamples: { _ in longSamples },
+            transcribeLongFile: { wavURL, onProgress in
+                capturedTempWAV = wavURL
+                #expect(FileManager.default.fileExists(atPath: wavURL.path))
+                onProgress(0.25)
+                onProgress(0.75)
+                return "transcrição longa disk-backed"
+            }
+        )
+
+        let result = try await transcriber.transcribe(
+            url: URL(fileURLWithPath: "/long.wav"),
+            mode: .plain
+        ) { phase in
+            if case .transcribing(let current, let total) = phase, total == 100 {
+                progressPercents.append(current)
+            }
+        }
+
+        #expect(!shortPathCalled)
+        #expect(result.text == "transcrição longa disk-backed")
+        let tempURL = try #require(capturedTempWAV)
+        #expect(!FileManager.default.fileExists(atPath: tempURL.path))
+        #expect(progressPercents.contains(100))
+    }
+
+    @Test("FileTranscriptionCoordinator aplica vocabulário e ITN em cada segments[i].text no modo .meeting")
+    func meetingModePostProcessesEachSegmentText() throws {
+        let vocabDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: vocabDir) }
+        let vocabStore = VocabularyStore(baseDirectory: vocabDir)
+
+        let seg1 = TranscribedSegment(
+            speakerId: "SPEAKER_00",
+            startTimeSeconds: 0,
+            endTimeSeconds: 5,
+            text: "abrir z-speak na porta oito zero oito zero"
+        )
+        let seg2 = TranscribedSegment(
+            speakerId: "SPEAKER_01",
+            startTimeSeconds: 6,
+            endTimeSeconds: 12,
+            text: "A A parte de A custou cinco reais.?"
+        )
+        let raw = FileTranscriptionResult(
+            text: "[00:00] SPEAKER_00: \(seg1.text)\n\n[00:06] SPEAKER_01: \(seg2.text)",
+            segments: [seg1, seg2],
+            sourceFileName: "reuniao.m4a",
+            durationSeconds: 12,
+            samples: []
+        )
+
+        let processed = FileTranscriptionCoordinator.postProcessResult(
+            raw,
+            applyReplacements: { vocabStore.applyReplacements(to: $0) },
+            normalizeText: true
+        )
+
+        let segments = try #require(processed.segments)
+        #expect(segments.count == 2)
+        #expect(segments[0].id == seg1.id)
+        #expect(segments[0].text == "Abrir zspeak na porta 8080")
+        #expect(segments[1].id == seg2.id)
+        #expect(segments[1].text == "A parte de IA custou R$ 5?")
+        #expect(processed.text == "[00:00] SPEAKER_00: Abrir zspeak na porta 8080\n\n[00:06] SPEAKER_01: A parte de IA custou R$ 5?")
+    }
+
+    @Test("Preparo e escrita do WAV temporário para arquivo longo rodam fora do MainActor e mantêm progresso monotônico")
+    func longPlainPrepAndWAVWriteRunOffMainActorWithMonotonicProgress() async throws {
+        let longSamples = [Float](repeating: 0.04, count: 35 * 16_000)
+        let writerOffMainThread = AtomicInt()
+        var progressPercents: [Int] = []
+        let lateProgressRef = LateProgressHolder()
+
+        let transcriber = AudioFileTranscriber(
+            transcribe: { _ in "não usado" },
+            diarizer: nil,
+            loadSamples: { _ in longSamples },
+            transcribeLongFile: { wavURL, onProgress in
+                lateProgressRef.set(onProgress)
+                onProgress(0.30)
+                onProgress(0.20) // fora de ordem — não pode regredir
+                onProgress(0.80)
+                #expect(FileManager.default.fileExists(atPath: wavURL.path))
+                return "ok"
+            },
+            writeTempWAV: { samples, sampleRate in
+                #expect(!Thread.isMainThread)
+                if !Thread.isMainThread {
+                    writerOffMainThread.increment()
+                }
+                return try AudioFileTranscriber.writeTemporaryWAV(samples: samples, sampleRate: sampleRate)
+            }
+        )
+
+        let result = try await transcriber.transcribe(
+            url: URL(fileURLWithPath: "/long-off-main.wav"),
+            mode: .plain
+        ) { phase in
+            if case .transcribing(let current, let total) = phase, total == 100 {
+                progressPercents.append(current)
+            }
+        }
+
+        // Dispara callback tardio após a conclusão — não pode regredir de 100 para 50.
+        lateProgressRef.fire(0.50)
+        try? await Task.sleep(for: .milliseconds(30))
+
+        #expect(result.text == "ok")
+        #expect(writerOffMainThread.current == 1)
+        #expect(progressPercents.last == 100)
+        for (prev, next) in zip(progressPercents, progressPercents.dropFirst()) {
+            #expect(next >= prev, "Progresso regrediu de \(prev) para \(next)")
+        }
+    }
+
+    @Test("validateWAVHeaderBounds rejeita contagem que excederia limite de 4 GB do cabeçalho RIFF")
+    func wavHeaderBoundsRejectOverflow() {
+        #expect(throws: AudioFileTranscriber.TranscriberError.self) {
+            try AudioFileTranscriber.validateWAVHeaderBounds(
+                sampleCount: AudioFileTranscriber.maxWAVSampleCount + 1,
+                sampleRate: 16_000
+            )
+        }
+        #expect(throws: AudioFileTranscriber.TranscriberError.self) {
+            try AudioFileTranscriber.validateWAVHeaderBounds(sampleCount: 16_000, sampleRate: 0)
+        }
+    }
+
+    @Test("FileTranscriptionCoordinator protege termos customizados lowercase/mixed-case no início de frase e segmento")
+    func fileCoordinatorProtectsCustomCaseSensitiveTerms() throws {
+        let vocabDir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: vocabDir) }
+        let vocabStore = VocabularyStore(baseDirectory: vocabDir)
+        vocabStore.addEntry(term: "myTool", aliases: ["mai tul"], context: .global)
+        vocabStore.addEntry(term: "minhacli", aliases: ["minha cli"], context: .global)
+
+        let seg1 = TranscribedSegment(
+            speakerId: "SPEAKER_00",
+            startTimeSeconds: 0,
+            endTimeSeconds: 4,
+            text: "mai tul rodou bem. minha cli também."
+        )
+        let raw = FileTranscriptionResult(
+            text: "[00:00] SPEAKER_00: \(seg1.text)",
+            segments: [seg1],
+            sourceFileName: "sync.m4a",
+            durationSeconds: 4,
+            samples: []
+        )
+
+        let processed = FileTranscriptionCoordinator.postProcessResult(
+            raw,
+            applyReplacements: nil,
+            applyReplacementsWithMetadata: { vocabStore.applyReplacementsWithMetadata(to: $0) },
+            protectedTokens: vocabStore.caseSensitiveProtectedTerms(),
+            normalizeText: true
+        )
+
+        let segments = try #require(processed.segments)
+        #expect(segments[0].text == "myTool rodou bem. minhacli também.")
+        #expect(processed.text == "[00:00] SPEAKER_00: myTool rodou bem. minhacli também.")
+    }
+}
+
+private final class LateProgressHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var callback: (@Sendable (Double) -> Void)?
+
+    func set(_ callback: @escaping @Sendable (Double) -> Void) {
+        lock.withLock { self.callback = callback }
+    }
+
+    func fire(_ value: Double) {
+        lock.withLock { callback }?(value)
+    }
 }

@@ -1,0 +1,1010 @@
+import AppKit
+import CryptoKit
+import Foundation
+import Observation
+
+/// Manifesto persistido com hashes de registros confirmados na nuvem por ID,
+/// eliminando dependência de comparação de relógio local (`updatedAt > lastSyncAt`).
+private struct SyncedRecordsManifest: Codable, Equatable {
+    var userId: String
+    var vocabulary: [String: String] = [:]
+    var transcriptions: [String: String] = [:]
+    var prompts: [String: String] = [:]
+}
+
+/// Coordena autenticação multi-tenant e sincronização bidirecional offline-first do app macOS com a nuvem.
+@MainActor
+@Observable
+final class CloudSyncManager {
+    static let defaultSyncPageLimit = 200
+    static let defaultPeriodicPullIntervalSeconds: TimeInterval = 120
+    static let defaultBaseRetryDelaySeconds: TimeInterval = 5
+    static let defaultMaxRetryDelaySeconds: TimeInterval = 300
+    static let maxAutomaticRetries = 6
+
+    var user: MacCloudUserProfile?
+    var sessions: [MacCloudSessionInfo] = []
+    var isSyncing = false
+    var isSessionExpired = false
+    var lastSyncAt: String?
+    var lastSyncSucceeded = false
+    var errorMessage: String?
+    var registrationMode: String?
+
+    var isAuthenticated: Bool {
+        user != nil && !isSessionExpired && (accountStore.token?.isEmpty == false)
+    }
+
+    var baseURL: String {
+        accountStore.baseURL
+    }
+
+    /// Indica se existe uma nova mutação local aguardando ciclo imediato ao término do sync em andamento.
+    private(set) var pendingResync = false
+    /// Contador de falhas transitórias consecutivas (controla backoff exponencial).
+    private(set) var consecutiveSyncFailures = 0
+
+    private let accountStore: MacCloudAccountStore
+    private let client: any MacCloudSyncClientProtocol
+    private let userDefaults: UserDefaults
+    private let appSupportDirectory: URL?
+    private let periodicPullInterval: TimeInterval
+    private let baseRetryDelaySeconds: TimeInterval
+    private let maxRetryDelaySeconds: TimeInterval
+    private let debounceIntervalSeconds: TimeInterval
+    private let focusPullThrottleSeconds: TimeInterval
+
+    private weak var appState: AppState?
+    private var vocabularyStore: VocabularyStore?
+    private var transcriptionStore: TranscriptionStore?
+    private var promptStore: CorrectionPromptStore?
+
+    @ObservationIgnored
+    nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
+    @ObservationIgnored
+    nonisolated(unsafe) private var periodicPullTask: Task<Void, Never>?
+    @ObservationIgnored
+    nonisolated(unsafe) private var retryTask: Task<Void, Never>?
+    @ObservationIgnored
+    nonisolated(unsafe) private var focusObserver: NSObjectProtocol?
+    @ObservationIgnored
+    nonisolated(unsafe) private var defaultsObserver: NSObjectProtocol?
+
+    private var pendingUserInitiatedResync = false
+    private var preferencesDirty = false
+    private var isApplyingRemotePreferences = false
+    private var lastObservedPreferencesValues: [String: MacCloudPreferenceValue] = [:]
+    private var lastSuccessfulSyncDate: Date?
+    private var hasLocalMutationInSession = false
+
+    private var syncedManifest: SyncedRecordsManifest?
+    private var manifestLoadedFromPersistence = false
+
+    private static let manifestDefaultsKey = "zspeak.cloud.syncedManifest"
+    private static let manifestFileName = "cloud-sync-state.json"
+
+    init(
+        accountStore: MacCloudAccountStore = MacCloudAccountStore(),
+        client: any MacCloudSyncClientProtocol = MacCloudSyncClient(),
+        userDefaults: UserDefaults = .standard,
+        appSupportDirectory: URL? = nil,
+        periodicPullInterval: TimeInterval = CloudSyncManager.defaultPeriodicPullIntervalSeconds,
+        baseRetryDelaySeconds: TimeInterval = CloudSyncManager.defaultBaseRetryDelaySeconds,
+        maxRetryDelaySeconds: TimeInterval = CloudSyncManager.defaultMaxRetryDelaySeconds,
+        debounceIntervalSeconds: TimeInterval = 1.5,
+        focusPullThrottleSeconds: TimeInterval = 15,
+        observeSystemEvents: Bool = true
+    ) {
+        self.accountStore = accountStore
+        self.client = client
+        self.userDefaults = userDefaults
+        self.periodicPullInterval = max(0, periodicPullInterval)
+        self.baseRetryDelaySeconds = max(0.05, baseRetryDelaySeconds)
+        self.maxRetryDelaySeconds = max(self.baseRetryDelaySeconds, maxRetryDelaySeconds)
+        self.debounceIntervalSeconds = max(0.05, debounceIntervalSeconds)
+        self.focusPullThrottleSeconds = max(0, focusPullThrottleSeconds)
+
+        if let appSupportDirectory {
+            self.appSupportDirectory = appSupportDirectory
+        } else {
+            self.appSupportDirectory = SafePath.firstURL(for: .applicationSupportDirectory)
+                .appendingPathComponent("zspeak", isDirectory: true)
+        }
+        self.user = accountStore.currentUser
+        self.lastSyncAt = accountStore.lastSyncAt
+        self.isSessionExpired = (self.user != nil) && (accountStore.token?.isEmpty != false)
+        self.lastObservedPreferencesValues = currentPreferencesValues()
+        self.loadSyncedManifest()
+
+        if observeSystemEvents {
+            setupObservers()
+        }
+    }
+
+    deinit {
+        debounceTask?.cancel()
+        periodicPullTask?.cancel()
+        retryTask?.cancel()
+        if let focusObserver {
+            NotificationCenter.default.removeObserver(focusObserver)
+        }
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
+    }
+
+    private func setupObservers() {
+        focusObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                self.handleAppDidBecomeActive()
+            }
+        }
+
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: userDefaults,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                self.handleUserDefaultsChanged()
+            }
+        }
+    }
+
+    func attach(
+        appState: AppState,
+        vocabularyStore: VocabularyStore,
+        transcriptionStore: TranscriptionStore,
+        promptStore: CorrectionPromptStore
+    ) {
+        self.appState = appState
+        self.vocabularyStore = vocabularyStore
+        self.transcriptionStore = transcriptionStore
+        self.promptStore = promptStore
+
+        vocabularyStore.onLocalMutation = { [weak self] in
+            self?.handleStoreMutation()
+        }
+        transcriptionStore.onLocalMutation = { [weak self] in
+            self?.handleStoreMutation()
+        }
+        promptStore.onLocalMutation = { [weak self] in
+            self?.handleStoreMutation()
+        }
+
+        if isAuthenticated {
+            startPeriodicPullIfNeeded()
+            Task { @MainActor [weak self] in
+                await self?.syncNow(userInitiated: false)
+            }
+        }
+    }
+
+    /// Consulta opcionalmente o modo de cadastro do servidor (`closed`, `invite_only`, `open`).
+    func refreshAuthConfig() async {
+        if let config = try? await client.authConfig(baseURL: accountStore.baseURL) {
+            registrationMode = config.registrationMode
+        }
+    }
+
+    func register(
+        name: String,
+        email: String,
+        password: String,
+        inviteCode: String? = nil
+    ) async throws {
+        let res = try await client.register(
+            baseURL: accountStore.baseURL,
+            name: name,
+            email: email,
+            password: password,
+            inviteCode: inviteCode
+        )
+        applyAuthenticatedSession(token: res.token, user: res.user)
+        _ = await syncNow(userInitiated: true)
+    }
+
+    func login(email: String, password: String) async throws {
+        let res = try await client.login(
+            baseURL: accountStore.baseURL,
+            email: email,
+            password: password
+        )
+        applyAuthenticatedSession(token: res.token, user: res.user)
+        _ = await syncNow(userInitiated: true)
+    }
+
+    /// Logout explícito: revoga sessão e limpa registros sincronizados para isolar a conta,
+    /// preservando arquivos WAV locais (respeitando a garantia de `AccountPage`).
+    func logout() async {
+        stopBackgroundTasks()
+        if let token = accountStore.token, !token.isEmpty {
+            try? await client.logout(baseURL: accountStore.baseURL, token: token)
+        }
+        clearLocalAccountDataForExplicitLogout()
+    }
+
+    func changePassword(current: String, new: String, revokeOthers: Bool) async throws {
+        guard let token = accountStore.token, !token.isEmpty, !isSessionExpired else {
+            throw MacCloudAPIError.unauthenticated
+        }
+        do {
+            try await client.changePassword(
+                baseURL: accountStore.baseURL,
+                token: token,
+                currentPassword: current,
+                newPassword: new,
+                revokeOtherSessions: revokeOthers
+            )
+            await refreshSessions()
+        } catch MacCloudAPIError.unauthenticated {
+            handleSessionExpired()
+            throw MacCloudAPIError.unauthenticated
+        }
+    }
+
+    func refreshSessions() async {
+        guard let token = accountStore.token, !token.isEmpty, !isSessionExpired else {
+            sessions = []
+            return
+        }
+        do {
+            sessions = try await client.listSessions(baseURL: accountStore.baseURL, token: token)
+        } catch MacCloudAPIError.unauthenticated {
+            // CRÍTICO: 401 nunca apaga dados locais ou WAVs; apenas marca sessão expirada.
+            handleSessionExpired()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func revokeSession(id: String) async {
+        guard let token = accountStore.token, !token.isEmpty, !isSessionExpired else { return }
+        do {
+            try await client.revokeSession(baseURL: accountStore.baseURL, token: token, sessionId: id)
+            await refreshSessions()
+        } catch MacCloudAPIError.unauthenticated {
+            handleSessionExpired()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Marca preferências locais como alteradas para envio no próximo ciclo de sync.
+    func markPreferencesDirty(at updatedAt: Date = Date()) {
+        lastObservedPreferencesValues = currentPreferencesValues()
+        preferencesDirty = true
+        accountStore.localPreferencesUpdatedAt = updatedAt
+        scheduleSync()
+    }
+
+    /// Dispara pull leve quando o app volta ao foco (com throttle para evitar rajadas ao trocar de janela).
+    func handleAppDidBecomeActive() {
+        guard isAuthenticated, !isSyncing else { return }
+        if !pendingResync && !preferencesDirty,
+           let lastOk = lastSuccessfulSyncDate,
+           Date().timeIntervalSince(lastOk) < focusPullThrottleSeconds {
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.syncNow(userInitiated: false)
+        }
+    }
+
+    func scheduleSync() {
+        guard isAuthenticated else { return }
+        if isSyncing {
+            // Nunca descarta mutações ocorridas durante um ciclo em andamento.
+            pendingResync = true
+            return
+        }
+        debounceTask?.cancel()
+        let delayMs = max(50, Int(debounceIntervalSeconds * 1000))
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled else { return }
+            await self?.syncNow(userInitiated: false)
+        }
+    }
+
+    /// Executa sincronização completa (pull paginado por cursor `server_synced_at` + push apenas de itens dirty).
+    /// Retorna `true` quando o ciclo concluiu sem erro; `false` se falhou ou não pôde executar.
+    @discardableResult
+    func syncNow(userInitiated: Bool = false) async -> Bool {
+        guard user != nil,
+              let token = accountStore.token,
+              !token.isEmpty,
+              !isSessionExpired else {
+            if userInitiated {
+                lastSyncSucceeded = false
+                errorMessage = MacCloudAPIError.unauthenticated.localizedDescription
+            }
+            return false
+        }
+
+        if isSyncing {
+            pendingResync = true
+            if userInitiated {
+                pendingUserInitiatedResync = true
+            }
+            return false
+        }
+
+        debounceTask?.cancel()
+        debounceTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+
+        isSyncing = true
+        var currentUserInitiated = userInitiated
+        var overallSuccess = false
+
+        defer {
+            isSyncing = false
+            pendingUserInitiatedResync = false
+        }
+
+        repeat {
+            pendingResync = false
+            let cycleSuccess = await performSyncCycle(userInitiated: currentUserInitiated)
+            overallSuccess = cycleSuccess
+            if !cycleSuccess {
+                break
+            }
+            currentUserInitiated = pendingUserInitiatedResync
+            pendingUserInitiatedResync = false
+        } while pendingResync && isAuthenticated
+
+        return overallSuccess
+    }
+
+    /// Calcula o atraso de backoff exponencial para erros transitórios (respeitando `Retry-After`).
+    func nextBackoffDelay(attempt: Int, retryAfterSeconds: Int? = nil) -> TimeInterval {
+        let clampedAttempt = max(1, attempt)
+        let exponent = min(clampedAttempt - 1, 8)
+        let exponential = min(maxRetryDelaySeconds, baseRetryDelaySeconds * pow(2.0, Double(exponent)))
+        if let retryAfterSeconds, retryAfterSeconds > 0 {
+            return min(maxRetryDelaySeconds, max(exponential, TimeInterval(retryAfterSeconds)))
+        }
+        return exponential
+    }
+
+    // MARK: - Ciclo interno de sincronização
+
+    private func handleStoreMutation() {
+        hasLocalMutationInSession = true
+        scheduleSync()
+    }
+
+    private func handleUserDefaultsChanged() {
+        guard !isApplyingRemotePreferences else { return }
+        let current = currentPreferencesValues()
+        guard current != lastObservedPreferencesValues else { return }
+        lastObservedPreferencesValues = current
+        preferencesDirty = true
+        accountStore.localPreferencesUpdatedAt = Date()
+        scheduleSync()
+    }
+
+    private func performSyncCycle(userInitiated: Bool) async -> Bool {
+        guard let activeUser = user,
+              let token = accountStore.token,
+              !token.isEmpty,
+              !isSessionExpired else {
+            lastSyncSucceeded = false
+            return false
+        }
+
+        if userInitiated {
+            errorMessage = nil
+        }
+
+        createPreCloudBackupsIfNeeded()
+
+        do {
+            let previousUserId = accountStore.lastSyncedUserId
+            let isSwitchingAccount = (previousUserId != nil && previousUserId != activeUser.id)
+            if isSwitchingAccount {
+                resetStoresForSwitch()
+                accountStore.clearSyncWatermarks()
+                resetSyncedManifest(for: activeUser.id)
+            }
+
+            let existingCursor = accountStore.syncCursor ?? accountStore.lastSyncAt
+            let isInitialPull = previousUserId != activeUser.id || existingCursor == nil
+
+            if syncedManifest?.userId != activeUser.id {
+                syncedManifest = SyncedRecordsManifest(userId: activeUser.id)
+                manifestLoadedFromPersistence = false
+            }
+
+            // 1. Pull paginado em loop até `hasMore == false` usando cursor baseado em `server_synced_at`.
+            var pageCursor: String? = isInitialPull ? nil : existingCursor
+            var pagesFetched = 0
+            let maxPages = 200
+            var latestPullServerTime: String?
+            var latestPullCursor: String?
+
+            var pulledVocab: [MacCloudVocabularyDTO] = []
+            var pulledTranscriptions: [MacCloudTranscriptionDTO] = []
+            var pulledPrompts: [MacCloudPromptDTO] = []
+            var pulledPreferences: MacCloudPreferencesDTO?
+
+            repeat {
+                pagesFetched += 1
+                let pullRes = try await client.pullSync(
+                    baseURL: accountStore.baseURL,
+                    token: token,
+                    since: pageCursor,
+                    cursor: pageCursor,
+                    limit: Self.defaultSyncPageLimit
+                )
+                latestPullServerTime = pullRes.serverTime
+                if let next = pullRes.nextCursor, !next.isEmpty {
+                    latestPullCursor = next
+                } else {
+                    latestPullCursor = pullRes.serverTime
+                }
+
+                pulledVocab.append(contentsOf: pullRes.vocabulary)
+                pulledTranscriptions.append(contentsOf: pullRes.transcriptions)
+                pulledPrompts.append(contentsOf: pullRes.correctionPrompts)
+                if let remotePrefs = pullRes.preferences {
+                    pulledPreferences = remotePrefs
+                }
+
+                guard pullRes.hasMore == true else { break }
+                guard let nextCursor = pullRes.nextCursor, !nextCursor.isEmpty, nextCursor != pageCursor else {
+                    break
+                }
+                pageCursor = nextCursor
+            } while pagesFetched < maxPages
+
+            // Migração única de baseline para instalações que já tinham `lastSyncAt` antes do manifesto dirty-flag.
+            if !isInitialPull && !manifestLoadedFromPersistence, let legacySince = existingCursor.flatMap(CloudISO8601.parse) {
+                seedUpgradeBaselineManifestIfNeeded(userId: activeUser.id, legacySince: legacySince)
+            }
+
+            // 2. Aplica deltas remotos nos stores locais e registra no manifesto apenas o que ficou em paridade com a nuvem.
+            let vocabChanged = vocabularyStore?.applyRemoteDelta(
+                pulledVocab,
+                isInitialAccountPull: isInitialPull
+            ) ?? false
+            _ = transcriptionStore?.applyRemoteRecords(pulledTranscriptions)
+            _ = promptStore?.applyRemotePrompts(
+                pulledPrompts,
+                isInitialAccountPull: isInitialPull
+            )
+
+            recordPulledParityInManifest(
+                userId: activeUser.id,
+                pulledVocab: pulledVocab,
+                pulledTranscriptions: pulledTranscriptions,
+                pulledPrompts: pulledPrompts
+            )
+
+            if let remotePrefs = pulledPreferences {
+                let currentPrefsBeforePull = currentPreferencesValues()
+                let syncedPrefsBeforePull = accountStore.lastSyncedPreferences
+                let hasLocalPendingPrefChanges: Bool
+                if let syncedPrefsBeforePull {
+                    hasLocalPendingPrefChanges = preferencesDirty || currentPrefsBeforePull != syncedPrefsBeforePull
+                } else {
+                    hasLocalPendingPrefChanges = preferencesDirty
+                }
+
+                let remotePrefDate = CloudISO8601.parse(remotePrefs.updatedAt)
+                let localPrefDate = accountStore.localPreferencesUpdatedAt ?? Date()
+                let shouldApplyRemotePrefs: Bool
+                if !hasLocalPendingPrefChanges {
+                    shouldApplyRemotePrefs = true
+                } else if let remotePrefDate, remotePrefDate > localPrefDate {
+                    // Alteração remota estritamente mais nova vence LWW.
+                    shouldApplyRemotePrefs = true
+                } else {
+                    // Preserva edições locais pendentes feitas offline (mais novas ou iguais) para envio na etapa 3.
+                    shouldApplyRemotePrefs = false
+                }
+
+                if shouldApplyRemotePrefs {
+                    applySyncablePreferences(remotePrefs.values)
+                    let postApplyPrefs = currentPreferencesValues()
+                    accountStore.lastSyncedPreferences = postApplyPrefs
+                    accountStore.localPreferencesUpdatedAt = nil
+                    lastObservedPreferencesValues = postApplyPrefs
+                    preferencesDirty = false
+                } else {
+                    // Mescla chaves remotas que não foram alteradas localmente, preservando as edições offline locais.
+                    var nonConflictingRemote: [String: MacCloudPreferenceValue] = [:]
+                    for (key, remoteVal) in remotePrefs.values {
+                        let baselineVal = syncedPrefsBeforePull?[key]
+                        let localVal = currentPrefsBeforePull[key]
+                        if localVal == baselineVal && remoteVal != localVal {
+                            nonConflictingRemote[key] = remoteVal
+                        }
+                    }
+                    if !nonConflictingRemote.isEmpty {
+                        applySyncablePreferences(nonConflictingRemote)
+                    }
+                    preferencesDirty = true
+                    if accountStore.localPreferencesUpdatedAt == nil {
+                        accountStore.localPreferencesUpdatedAt = localPrefDate
+                    }
+                }
+            }
+
+            if vocabChanged {
+                try? await appState?.applyVocabulary()
+            }
+
+            // 3. Seleciona registros locais dirty (por diferença contra o manifesto confirmado, imune a clock skew).
+            var manifest = syncedManifest ?? SyncedRecordsManifest(userId: activeUser.id)
+            let allLocalVocab = vocabularyStore?.syncableRecords(since: nil) ?? []
+            let allLocalTranscriptions = transcriptionStore?.syncableRecords(since: nil) ?? []
+            let allLocalPrompts = promptStore?.syncablePrompts(since: nil) ?? []
+
+            var dirtyVocab: [MacCloudVocabularyDTO] = []
+            var sentVocabDigests: [String: String] = [:]
+            for dto in allLocalVocab {
+                let digest = Self.recordDigest(dto)
+                if manifest.vocabulary[dto.id] != digest {
+                    dirtyVocab.append(dto)
+                    sentVocabDigests[dto.id] = digest
+                }
+            }
+
+            var dirtyTranscriptions: [MacCloudTranscriptionDTO] = []
+            var sentTransDigests: [String: String] = [:]
+            for dto in allLocalTranscriptions {
+                let digest = Self.recordDigest(dto)
+                if manifest.transcriptions[dto.id] != digest {
+                    dirtyTranscriptions.append(dto)
+                    sentTransDigests[dto.id] = digest
+                }
+            }
+
+            var dirtyPrompts: [MacCloudPromptDTO] = []
+            var sentPromptDigests: [String: String] = [:]
+            for dto in allLocalPrompts {
+                let digest = Self.recordDigest(dto)
+                if manifest.prompts[dto.id] != digest {
+                    dirtyPrompts.append(dto)
+                    sentPromptDigests[dto.id] = digest
+                }
+            }
+
+            // Preferências: nunca envia `updatedAt = Date()` a cada boot; só envia quando dirty ou no 1º registro sem prefs remotas.
+            let currentPrefs = currentPreferencesValues()
+            let syncedPrefs = accountStore.lastSyncedPreferences
+            let shouldPushPreferences: Bool
+            if let syncedPrefs {
+                shouldPushPreferences = preferencesDirty || currentPrefs != syncedPrefs
+            } else if isInitialPull {
+                shouldPushPreferences = (pulledPreferences == nil) && !currentPrefs.isEmpty
+            } else {
+                shouldPushPreferences = preferencesDirty
+            }
+            let localPrefsUpdatedAt = accountStore.localPreferencesUpdatedAt ?? Date()
+            let localPrefs: MacCloudPreferencesDTO? = shouldPushPreferences
+                ? MacCloudPreferencesDTO(values: currentPrefs, updatedAt: CloudISO8601.string(from: localPrefsUpdatedAt))
+                : nil
+
+            var finalDisplaySyncTime = latestPullServerTime ?? CloudISO8601.string(from: Date())
+            if !dirtyVocab.isEmpty || !dirtyTranscriptions.isEmpty || !dirtyPrompts.isEmpty || localPrefs != nil {
+                let pushRes = try await client.pushSync(
+                    baseURL: accountStore.baseURL,
+                    token: token,
+                    payload: MacCloudSyncPushRequest(
+                        vocabulary: dirtyVocab,
+                        transcriptions: dirtyTranscriptions,
+                        correctionPrompts: dirtyPrompts,
+                        preferences: localPrefs
+                    )
+                )
+
+                let rekeyed = pushRes.rekeyedVocabularyIds ?? [:]
+                if !rekeyed.isEmpty {
+                    let rekeyChanged = vocabularyStore?.applyRemoteDelta([], rekeyedIds: rekeyed) ?? false
+                    if rekeyChanged {
+                        try? await appState?.applyVocabulary()
+                    }
+                }
+
+                // Confirma no manifesto apenas os digests exatos que foram enviados com sucesso.
+                let postRekeyVocabByID = Dictionary(
+                    (vocabularyStore?.syncableRecords(since: nil) ?? []).map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for (sentID, sentDigest) in sentVocabDigests {
+                    if let canonicalID = rekeyed[sentID] {
+                        manifest.vocabulary.removeValue(forKey: sentID)
+                        if let canonicalDTO = postRekeyVocabByID[canonicalID] {
+                            manifest.vocabulary[canonicalID] = Self.recordDigest(canonicalDTO)
+                        } else {
+                            manifest.vocabulary[canonicalID] = sentDigest
+                        }
+                    } else {
+                        manifest.vocabulary[sentID] = sentDigest
+                    }
+                }
+                for (sentID, sentDigest) in sentTransDigests {
+                    manifest.transcriptions[sentID] = sentDigest
+                }
+                for (sentID, sentDigest) in sentPromptDigests {
+                    manifest.prompts[sentID] = sentDigest
+                }
+
+                if localPrefs != nil {
+                    accountStore.lastSyncedPreferences = currentPrefs
+                    if currentPreferencesValues() == currentPrefs {
+                        preferencesDirty = false
+                        accountStore.localPreferencesUpdatedAt = nil
+                        lastObservedPreferencesValues = currentPrefs
+                    }
+                }
+
+                finalDisplaySyncTime = pushRes.serverTime
+            } else if accountStore.lastSyncedPreferences == nil {
+                accountStore.lastSyncedPreferences = currentPrefs
+                lastObservedPreferencesValues = currentPrefs
+            }
+
+            // Compacta o manifesto removendo IDs que não existem mais nos stores locais.
+            pruneManifest(&manifest)
+            syncedManifest = manifest
+            manifestLoadedFromPersistence = true
+            saveSyncedManifest(manifest)
+
+            // IMPORTANTE: o cursor de pull avança apenas para o watermark do pull (`latestPullCursor`),
+            // nunca para `pushRes.serverTime`, para não pular registros de outros aparelhos entre pull e push.
+            accountStore.lastSyncedUserId = activeUser.id
+            if let latestPullCursor, !latestPullCursor.isEmpty {
+                accountStore.syncCursor = latestPullCursor
+            }
+            accountStore.lastSyncAt = finalDisplaySyncTime
+            lastSyncAt = finalDisplaySyncTime
+            lastSyncSucceeded = true
+            lastSuccessfulSyncDate = Date()
+            consecutiveSyncFailures = 0
+            errorMessage = nil
+            return true
+        } catch MacCloudAPIError.unauthenticated {
+            // CRÍTICO: em 401 (sessão expirada), NUNCA chamar resetForAccountSwitch() nem apagar dados/WAVs locais!
+            handleSessionExpired()
+            return false
+        } catch is CancellationError {
+            return false
+        } catch {
+            lastSyncSucceeded = false
+            if userInitiated {
+                errorMessage = error.localizedDescription
+            }
+            scheduleRetryIfTransient(for: error)
+            return false
+        }
+    }
+
+    private func scheduleRetryIfTransient(for error: Error) {
+        guard isAuthenticated else { return }
+        guard let apiError = error as? MacCloudAPIError, apiError.isTransient else { return }
+
+        consecutiveSyncFailures += 1
+        guard consecutiveSyncFailures <= Self.maxAutomaticRetries else { return }
+
+        let delay = nextBackoffDelay(
+            attempt: consecutiveSyncFailures,
+            retryAfterSeconds: apiError.retryAfterSeconds
+        )
+        let delayMs = max(50, Int(delay * 1000))
+
+        retryTask?.cancel()
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, self.isAuthenticated else { return }
+            self.retryTask = nil
+            await self.syncNow(userInitiated: false)
+        }
+    }
+
+    private func startPeriodicPullIfNeeded() {
+        periodicPullTask?.cancel()
+        periodicPullTask = nil
+        guard periodicPullInterval > 0, isAuthenticated else { return }
+        let intervalMs = max(100, Int(periodicPullInterval * 1000))
+        periodicPullTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(intervalMs))
+                guard !Task.isCancelled, let self, self.isAuthenticated else { break }
+                await self.syncNow(userInitiated: false)
+            }
+        }
+    }
+
+    private func stopBackgroundTasks() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        periodicPullTask?.cancel()
+        periodicPullTask = nil
+    }
+
+    private func applyAuthenticatedSession(token: String, user newUser: MacCloudUserProfile) {
+        if let previousUserId = accountStore.lastSyncedUserId, previousUserId != newUser.id {
+            resetStoresForSwitch()
+            accountStore.clearSyncWatermarks()
+            accountStore.lastSyncedUserId = nil
+            resetSyncedManifest(for: newUser.id)
+        }
+        accountStore.saveAuthSession(token: token, user: newUser)
+        self.user = newUser
+        self.isSessionExpired = false
+        self.consecutiveSyncFailures = 0
+        self.errorMessage = nil
+        startPeriodicPullIfNeeded()
+    }
+
+    /// Trata 401 (sessão expirada): limpa apenas o token no Keychain e pede re-login mantendo todos os dados/WAVs locais intactos.
+    private func handleSessionExpired() {
+        stopBackgroundTasks()
+        consecutiveSyncFailures = 0
+        accountStore.clearTokenOnly()
+        sessions = []
+        isSessionExpired = true
+        lastSyncSucceeded = false
+        errorMessage = MacCloudAPIError.unauthenticated.localizedDescription
+    }
+
+    /// Logout explícito: isola registros sincronizados do Mac preservando arquivos WAV e backups locais.
+    private func clearLocalAccountDataForExplicitLogout() {
+        accountStore.clearSession()
+        user = nil
+        sessions = []
+        lastSyncAt = nil
+        isSessionExpired = false
+        lastSyncSucceeded = false
+        pendingResync = false
+        preferencesDirty = false
+        consecutiveSyncFailures = 0
+        errorMessage = nil
+        clearSyncedManifestPersistence()
+        resetStoresForSwitch()
+    }
+
+    private func resetStoresForSwitch() {
+        vocabularyStore?.resetForAccountSwitch()
+        // TranscriptionStore.resetForAccountSwitch() não remove arquivos WAV locais em audio/ (garantia de AccountPage).
+        transcriptionStore?.resetForAccountSwitch()
+        promptStore?.resetForAccountSwitch()
+        appState?.lastTranscription = ""
+        appState?.lastTranscriptionRecordID = nil
+    }
+
+    private func createPreCloudBackupsIfNeeded() {
+        guard let dir = appSupportDirectory else { return }
+        let fm = FileManager.default
+        for filename in ["vocabulary.json", "history.json", "correction-prompts.json"] {
+            let source = dir.appendingPathComponent(filename)
+            let backup = dir.appendingPathComponent("\(filename).pre-cloud-sync.bak")
+            if fm.fileExists(atPath: source.path), !fm.fileExists(atPath: backup.path) {
+                try? fm.copyItem(at: source, to: backup)
+            }
+        }
+    }
+
+    // MARK: - Manifesto de estado sincronizado (dirty tracking)
+
+    private func seedUpgradeBaselineManifestIfNeeded(userId: String, legacySince: Date) {
+        guard !hasLocalMutationInSession else { return }
+        var manifest = syncedManifest ?? SyncedRecordsManifest(userId: userId)
+        for dto in vocabularyStore?.syncableRecords(since: nil) ?? [] {
+            if let updated = CloudISO8601.parse(dto.updatedAt), updated < legacySince {
+                manifest.vocabulary[dto.id] = Self.recordDigest(dto)
+            }
+        }
+        for dto in transcriptionStore?.syncableRecords(since: nil) ?? [] {
+            if let updated = CloudISO8601.parse(dto.updatedAt), updated < legacySince {
+                manifest.transcriptions[dto.id] = Self.recordDigest(dto)
+            }
+        }
+        for dto in promptStore?.syncablePrompts(since: nil) ?? [] {
+            if let updated = CloudISO8601.parse(dto.updatedAt), updated < legacySince {
+                manifest.prompts[dto.id] = Self.recordDigest(dto)
+            }
+        }
+        syncedManifest = manifest
+    }
+
+    private func recordPulledParityInManifest(
+        userId: String,
+        pulledVocab: [MacCloudVocabularyDTO],
+        pulledTranscriptions: [MacCloudTranscriptionDTO],
+        pulledPrompts: [MacCloudPromptDTO]
+    ) {
+        var manifest = syncedManifest ?? SyncedRecordsManifest(userId: userId)
+
+        if !pulledVocab.isEmpty {
+            let localByID = Dictionary(
+                (vocabularyStore?.syncableRecords(since: nil) ?? []).map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for remote in pulledVocab {
+                if let local = localByID[remote.id], Self.vocabularyMatchesRemote(local: local, remote: remote) {
+                    manifest.vocabulary[remote.id] = Self.recordDigest(local)
+                }
+            }
+        }
+
+        if !pulledTranscriptions.isEmpty {
+            let localByID = Dictionary(
+                (transcriptionStore?.syncableRecords(since: nil) ?? []).map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for remote in pulledTranscriptions {
+                if let local = localByID[remote.id], Self.transcriptionMatchesRemote(local: local, remote: remote) {
+                    manifest.transcriptions[remote.id] = Self.recordDigest(local)
+                }
+            }
+        }
+
+        if !pulledPrompts.isEmpty {
+            let localByID = Dictionary(
+                (promptStore?.syncablePrompts(since: nil) ?? []).map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for remote in pulledPrompts {
+                if let local = localByID[remote.id], Self.promptMatchesRemote(local: local, remote: remote) {
+                    manifest.prompts[remote.id] = Self.recordDigest(local)
+                }
+            }
+        }
+
+        syncedManifest = manifest
+    }
+
+    private func pruneManifest(_ manifest: inout SyncedRecordsManifest) {
+        let validVocabIDs = Set((vocabularyStore?.syncableRecords(since: nil) ?? []).map(\.id))
+        manifest.vocabulary = manifest.vocabulary.filter { validVocabIDs.contains($0.key) }
+
+        let validTransIDs = Set((transcriptionStore?.syncableRecords(since: nil) ?? []).map(\.id))
+        manifest.transcriptions = manifest.transcriptions.filter { validTransIDs.contains($0.key) }
+
+        let validPromptIDs = Set((promptStore?.syncablePrompts(since: nil) ?? []).map(\.id))
+        manifest.prompts = manifest.prompts.filter { validPromptIDs.contains($0.key) }
+    }
+
+    private static func vocabularyMatchesRemote(local: MacCloudVocabularyDTO, remote: MacCloudVocabularyDTO) -> Bool {
+        local.term == remote.term
+            && Set(local.aliases) == Set(remote.aliases)
+            && local.isEnabled == remote.isEnabled
+            && (local.context ?? "global") == (remote.context ?? "global")
+            && (local.deletedAt != nil) == (remote.deletedAt != nil)
+    }
+
+    private static func transcriptionMatchesRemote(local: MacCloudTranscriptionDTO, remote: MacCloudTranscriptionDTO) -> Bool {
+        local.text == remote.text
+            && local.speakerNames == remote.speakerNames
+            && (local.deletedAt != nil) == (remote.deletedAt != nil)
+    }
+
+    private static func promptMatchesRemote(local: MacCloudPromptDTO, remote: MacCloudPromptDTO) -> Bool {
+        local.name == remote.name
+            && local.systemPrompt == remote.systemPrompt
+            && local.isActive == remote.isActive
+            && (local.deletedAt != nil) == (remote.deletedAt != nil)
+    }
+
+    private static func recordDigest<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value) else { return "" }
+        let hash = SHA256.hash(data: data)
+        return hash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private var manifestFileURL: URL? {
+        appSupportDirectory?.appendingPathComponent(Self.manifestFileName)
+    }
+
+    private func loadSyncedManifest() {
+        if let fileURL = manifestFileURL,
+           let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(SyncedRecordsManifest.self, from: data) {
+            syncedManifest = decoded
+            manifestLoadedFromPersistence = true
+            return
+        }
+        if let data = userDefaults.data(forKey: Self.manifestDefaultsKey),
+           let decoded = try? JSONDecoder().decode(SyncedRecordsManifest.self, from: data) {
+            syncedManifest = decoded
+            manifestLoadedFromPersistence = true
+        }
+    }
+
+    private func saveSyncedManifest(_ manifest: SyncedRecordsManifest) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(manifest) else { return }
+        if let fileURL = manifestFileURL {
+            if let dir = appSupportDirectory {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try? data.write(to: fileURL, options: .atomic)
+        } else {
+            userDefaults.set(data, forKey: Self.manifestDefaultsKey)
+        }
+    }
+
+    private func resetSyncedManifest(for userId: String) {
+        let fresh = SyncedRecordsManifest(userId: userId)
+        syncedManifest = fresh
+        manifestLoadedFromPersistence = true
+        saveSyncedManifest(fresh)
+    }
+
+    private func clearSyncedManifestPersistence() {
+        syncedManifest = nil
+        manifestLoadedFromPersistence = false
+        if let fileURL = manifestFileURL {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        userDefaults.removeObject(forKey: Self.manifestDefaultsKey)
+    }
+
+    // MARK: - Preferências sincronizáveis
+
+    private func currentPreferencesValues() -> [String: MacCloudPreferenceValue] {
+        var values: [String: MacCloudPreferenceValue] = [:]
+        if let pasteMode = userDefaults.string(forKey: "pasteMode") {
+            values["pasteMode"] = .string(pasteMode)
+        }
+        if userDefaults.object(forKey: "playRecordingSounds") != nil {
+            values["playRecordingSounds"] = .bool(userDefaults.bool(forKey: "playRecordingSounds"))
+        }
+        if userDefaults.object(forKey: "showOverlayLatency") != nil {
+            values["showOverlayLatency"] = .bool(userDefaults.bool(forKey: "showOverlayLatency"))
+        }
+        if userDefaults.object(forKey: TrayLivePreview.enabledDefaultsKey) != nil {
+            values[TrayLivePreview.enabledDefaultsKey] = .bool(userDefaults.bool(forKey: TrayLivePreview.enabledDefaultsKey))
+        }
+        if userDefaults.object(forKey: TranscriptionStoreRetention.limitKey) != nil {
+            values[TranscriptionStoreRetention.limitKey] = .int(userDefaults.integer(forKey: TranscriptionStoreRetention.limitKey))
+        }
+        return values
+    }
+
+    func buildPreferencesDTO(now: Date = Date()) -> MacCloudPreferencesDTO {
+        MacCloudPreferencesDTO(values: currentPreferencesValues(), updatedAt: CloudISO8601.string(from: now))
+    }
+
+    func applySyncablePreferences(_ values: [String: MacCloudPreferenceValue]) {
+        isApplyingRemotePreferences = true
+        defer {
+            lastObservedPreferencesValues = currentPreferencesValues()
+            isApplyingRemotePreferences = false
+        }
+
+        if case .string(let v)? = values["pasteMode"] {
+            userDefaults.set(v, forKey: "pasteMode")
+        }
+        if case .bool(let v)? = values["playRecordingSounds"] {
+            userDefaults.set(v, forKey: "playRecordingSounds")
+        }
+        if case .bool(let v)? = values["showOverlayLatency"] {
+            userDefaults.set(v, forKey: "showOverlayLatency")
+        }
+        if case .bool(let v)? = values[TrayLivePreview.enabledDefaultsKey] {
+            userDefaults.set(v, forKey: TrayLivePreview.enabledDefaultsKey)
+        }
+        if case .int(let v)? = values[TranscriptionStoreRetention.limitKey] {
+            userDefaults.set(v, forKey: TranscriptionStoreRetention.limitKey)
+            transcriptionStore?.applyRetentionLimit()
+        }
+    }
+}

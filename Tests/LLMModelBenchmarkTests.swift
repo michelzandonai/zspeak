@@ -172,9 +172,9 @@ struct LLMModelBenchmarkTests {
 
     @Test("Catalogo preserva modelo remoto customizado")
     func catalogPreservesCustomRemoteModel() throws {
-        let suiteName = "zspeak-tests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolated = TestUserDefaults(prefix: "zspeak-tests")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
 
         let remoteID = "mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit"
         LLMModelOption.registerCustomModel(id: remoteID, userDefaults: defaults)

@@ -27,10 +27,26 @@ struct KeyboardPage: View {
                     ZSRowLabel("Tecla", systemImage: "command", color: .gray)
                 }
 
+                if keyManager.selectedKey == .custom {
+                    VStack(alignment: .leading, spacing: 6) {
+                        recorderRow(
+                            "Atalho customizado",
+                            systemImage: "command.square.fill",
+                            color: .orange,
+                            name: .customActivationShortcut
+                        )
+                        if !keyManager.hasCustomShortcutConfigured {
+                            Text("Grave uma combinação acima para ativar o ditado com atalho customizado.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 6) {
                     Picker("Modo", selection: $keyManager.activationMode) {
                         ForEach(ActivationMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
+                            Text(mode.displayName).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -45,29 +61,32 @@ struct KeyboardPage: View {
             }
 
             Section {
+                recorderRow("Re-colar última transcrição", systemImage: "doc.on.clipboard.fill", color: .teal, name: .repasteLastTranscription)
                 recorderRow("Alternar computador / minha voz", systemImage: "arrow.triangle.2.circlepath", color: .blue, name: .toggleRecordingSource)
             } header: {
-                Text("Fonte da gravação")
+                Text("Ditado e fonte de áudio")
             } footer: {
-                Text("Troca a fonte na mesma gravação, preservando o áudio anterior. O atalho de iniciar e parar continua igual.")
+                Text("\"Re-colar última transcrição\" cola (ou copia) o último ditado sem gravar de novo. Alternar a fonte mantém o áudio anterior na mesma gravação.")
             }
 
             Section {
                 recorderRow("Modo Prompt", systemImage: "sparkles", color: .purple, name: .togglePromptMode)
+                recorderRow("Aplicar prompt ativo", systemImage: "wand.and.stars", color: .purple, name: .applyActivePrompt)
+                recorderRow("Ciclar prompt", systemImage: "arrow.2.squarepath", color: .indigo, name: .cycleActivePrompt)
                 recorderRow("Modo Tradução", systemImage: "character.bubble.fill", color: .indigo, name: .toggleSelectionLookupMode)
                 recorderRow("Traduzir seleção", systemImage: "globe", color: .blue, name: .translateSelection)
             } header: {
-                Text("LLM")
+                Text("LLM e Prompts")
             } footer: {
-                Text("O Modo Prompt mantém o overlay aberto para correções. O Modo Tradução mostra uma bolha curta ao selecionar palavras. Traduzir seleção lê o texto selecionado no app ativo e mostra a tradução no overlay.")
+                Text("No Modo Prompt, use ⌃⌥1–9 (ou ⌘1–9 com o zspeak em foco) para escolher um prompt direto pelo teclado, ou use o atalho de ciclo.")
             }
 
             Section {
                 Toggle(isOn: $keyManager.escapeToCancel) {
-                    ZSRowLabel("Escape cancela gravação", systemImage: "escape", color: .red, subtitle: "Interrompe sem transcrever")
+                    ZSRowLabel("Escape cancela gravação", systemImage: "escape", color: .red, subtitle: "1× até 5s · 2× acima de 5s")
                 }
             } footer: {
-                Text("Permite interromper uma gravação em andamento sem transcrever, pressionando ESC.")
+                Text("Permite interromper uma gravação em andamento sem transcrever. Em gravações maiores que 5s, exige duplo ESC para evitar perda acidental.")
             }
         }
         .formStyle(.grouped)
@@ -102,10 +121,10 @@ struct KeyboardPage: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
-                    keycap(activationKeyManager.selectedKey.rawValue)
+                    keycap(activationKeyManager.selectedKeyDisplay)
                     Text("·")
                         .foregroundStyle(.secondary)
-                    Text(activationKeyManager.activationMode.rawValue)
+                    Text(activationKeyManager.activationMode.displayName)
                         .foregroundStyle(.secondary)
                 }
                 .font(.body)
@@ -136,11 +155,13 @@ struct KeyboardPage: View {
     private func modeDescription(for mode: ActivationMode) -> String {
         switch mode {
         case .toggle:
-            return "Toggle: toque a tecla para começar, toque de novo para parar."
+            return mode.descriptionText
         case .hold:
-            return "Hold: mantenha a tecla pressionada enquanto grava; solte para parar."
+            return mode.descriptionText
+        case .hybrid:
+            return mode.descriptionText
         case .doubleTap:
-            return "Double Tap: toque duas vezes rapidamente para iniciar; toque duas vezes para parar."
+            return mode.descriptionText
         }
     }
 }

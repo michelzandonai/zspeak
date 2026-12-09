@@ -470,8 +470,12 @@ struct AudioCaptureHardwareTests {
         try await withRealAudioDevice {
             let capture = AudioCapture()
 
-            // Pré-aquece com o mesmo deviceUID que usaremos no start
+            // Pré-aquece com o mesmo deviceUID que usaremos no start e aguarda o primeiro
+            // callback do HAL popular o pre-roll (simula app ocioso em hot window)
             try await capture.warmUp(deviceUID: uid)
+            try await waitUntil(timeout: .seconds(2), interval: .milliseconds(10)) {
+                await capture.isReceivingAudio()
+            }
 
             // Agora mede start() até first sample
             try await capture.start(deviceUID: uid)
@@ -597,6 +601,9 @@ struct AudioCaptureHardwareTests {
             // Warm — tempo apenas de promover hot window para gravação ativa.
             let warm = AudioCapture()
             try await warm.warmUp(deviceUID: uid)
+            try await waitUntil(timeout: .seconds(2), interval: .milliseconds(10)) {
+                await warm.isReceivingAudio()
+            }
             let t0warm = CFAbsoluteTimeGetCurrent()
             try await warm.start(deviceUID: uid)
             let t1warm = CFAbsoluteTimeGetCurrent()

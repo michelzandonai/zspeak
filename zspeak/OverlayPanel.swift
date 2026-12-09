@@ -34,6 +34,8 @@ final class OverlayPanel: NSPanel {
     /// didMove desses moves não pode adotar o deslocamento na âncora. Contador
     /// (e não Bool) para sobreviver a show/hide sobrepostos.
     private var transientAnimationCount = 0
+    /// Invalida o `orderOut` de um `hide()` em voo caso `show()` chegue antes do fim do fade.
+    private var visibilityGeneration = 0
 
     /// Seam testável do "Reduce Motion" do sistema: no xctest headless o
     /// NSWorkspace reporta true e os caminhos animados de show/hide nunca
@@ -266,6 +268,8 @@ final class OverlayPanel: NSPanel {
     /// garantindo que `preferredContentSize` reflita o estado correto antes
     /// do painel ficar visível.
     func show(near anchorRect: NSRect? = nil) {
+        visibilityGeneration += 1
+        let generation = visibilityGeneration
         currentAnchorRect = anchorRect
         ignoresPositionPersistence = anchorRect != nil
         if let anchorRect {
@@ -277,7 +281,7 @@ final class OverlayPanel: NSPanel {
         orderFrontRegardless()
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.visibilityGeneration == generation else { return }
             self.adjustToPreferredSize(animated: false)
             if let anchorRect = self.currentAnchorRect {
                 self.positionNear(anchorRect: anchorRect)
@@ -375,6 +379,8 @@ final class OverlayPanel: NSPanel {
 
     /// Esconde o painel com fade + leve drift para baixo (espelho da entrada).
     func hide() {
+        visibilityGeneration += 1
+        let generation = visibilityGeneration
         let reduceMotion = prefersReducedMotion()
         // Drift transitório + relayouts durante o fade não podem tocar a âncora.
         transientAnimationCount += 1
@@ -391,6 +397,8 @@ final class OverlayPanel: NSPanel {
         }) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.transientAnimationCount -= 1
+                guard self.visibilityGeneration == generation else { return }
                 self.currentAnchorRect = nil
                 self.lockedOrientation = nil
                 self.orderOut(nil)
@@ -400,7 +408,6 @@ final class OverlayPanel: NSPanel {
                 // restaurar a origem capturada antes do fade deslocaria o
                 // topo — era a causa do overlay "descer" a cada gravação.
                 self.setFrameOrigin(self.derivedOrigin(for: self.frame.size))
-                self.transientAnimationCount -= 1
             }
         }
     }

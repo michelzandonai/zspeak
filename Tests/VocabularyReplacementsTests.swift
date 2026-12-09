@@ -8,7 +8,12 @@ struct VocabularyReplacementsTests {
     func regressionCorpus() {
         for row in TextPostProcessingRegressionCorpus.vocabulary {
             let baseline = VocabularyReplacementReference(entries: row.entries).apply(to: row.input)
-            let actual = VocabularyReplacements(entries: row.entries).apply(to: row.input)
+            // No modo exato (sem dobra de acentos), reproduz o corpus histórico 1:1.
+            let actual = VocabularyReplacements(
+                entries: row.entries,
+                diacriticInsensitive: false,
+                matchPluralSuffix: false
+            ).apply(to: row.input)
             #expect(baseline != row.expected, "\(row.name) precisa reproduzir o defeito anterior")
             #expect(actual == row.expected, "\(row.name): \(actual)")
         }
@@ -114,5 +119,62 @@ struct VocabularyReplacementsTests {
         #expect(VocabularyReplacements(entries: []).apply(to: "foo bar baz") == "foo bar baz")
         #expect(VocabularyReplacements(entries: entries, categories: [.global]).apply(to: "foo bar baz") == "foo bar baz")
         #expect(VocabularyReplacements(entries: entries).apply(to: "") == "")
+    }
+
+    @Test("Aliases explícitos com hífen, barra ou ponto substituem fora de literais estritos")
+    func explicitPunctuatedAliasesWorkOutsideStrictLiterals() {
+        let entries = [
+            VocabularyEntry(term: "zspeak", aliases: ["z-speak"]),
+            VocabularyEntry(term: "Antigravity", aliases: ["anti-gravity"]),
+            VocabularyEntry(term: "CI/CD", aliases: ["ci/cd"]),
+            VocabularyEntry(term: "Package.swift", aliases: ["package.swift"]),
+        ]
+        let plan = VocabularyReplacements(entries: entries)
+
+        let prose = "Testar z-speak: abrir anti-gravity com ci/cd em package.swift"
+        #expect(plan.apply(to: prose) == "Testar zspeak: abrir Antigravity com CI/CD em Package.swift")
+
+        // Literais técnicos estritos (code, URL, path, flag, snake_case) e sub-matches continuam protegidos
+        let protected = "`z-speak` https://z-speak.dev ./z-speak --z-speak foo_z-speak a-z-speak"
+        #expect(plan.apply(to: protected) == protected)
+    }
+
+    @Test("Matching diacritic-insensitive e plural opcional -s preservam flexão sem marca solta")
+    func diacriticInsensitiveAndPluralMatching() {
+        let entries = [
+            VocabularyEntry(term: "merge request", aliases: ["médio request"]),
+            VocabularyEntry(term: "Codex", aliases: ["códex"]),
+            VocabularyEntry(term: "Coffee", aliases: ["cafe"]),
+        ]
+        let plan = VocabularyReplacements(entries: entries)
+
+        #expect(plan.apply(to: "abrir medio request e médio request") == "abrir merge request e merge request")
+        #expect(plan.apply(to: "revisar dois medio requests e MÉDIO REQUESTS") == "revisar dois merge requests e merge requests")
+        #expect(plan.apply(to: "usar codex e códex") == "usar Codex e Codex")
+        // Combining mark decomposto é consumido junto com a letra (sem acento solto)
+        #expect(plan.apply(to: "cafe\u{301} cafe") == "Coffee Coffee")
+    }
+
+    @Test("applyWithMetadata expõe ranges e termos substituídos para proteger a capitalização")
+    func applyWithMetadataProtectsReplacedCasing() {
+        let entries = [
+            VocabularyEntry(term: "zspeak", aliases: ["z-speak"]),
+            VocabularyEntry(term: "macOS", aliases: ["mac os"]),
+        ]
+        let outcome = VocabularyReplacements(entries: entries).applyWithMetadata(to: "z-speak roda bem. mac os também.")
+        #expect(outcome.text == "zspeak roda bem. macOS também.")
+        #expect(outcome.replacedTerms == ["zspeak", "macOS"])
+        #expect(outcome.replacedRanges.count == 2)
+
+        let normalized = PTBRTextNormalizer.normalize(
+            outcome.text,
+            options: .init(
+                convertNumbers: false,
+                capitalizeSentences: true,
+                protectedRanges: outcome.replacedRanges,
+                protectedTokens: outcome.replacedTerms
+            )
+        )
+        #expect(normalized == "zspeak roda bem. macOS também.")
     }
 }

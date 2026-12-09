@@ -122,33 +122,35 @@ struct VADSpeechTrimmerLogicTests {
 
     // MARK: VADTrimSettings
 
-    /// Defaults isolados por teste — nunca toca UserDefaults.standard.
-    private func makeDefaults() -> UserDefaults {
-        let suite = "zspeak-vad-tests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        return defaults
+    /// Defaults isolados por teste — nunca toca UserDefaults.standard e limpa o .plist ao sair.
+    private func makeDefaults() -> (defaults: UserDefaults, cleanup: () -> Void) {
+        let isolated = TestUserDefaults(prefix: "zspeak-vad-tests")
+        return (isolated.defaults, { isolated.cleanup() })
     }
 
-    @Test("Sem chaves gravadas usa os defaults documentados")
+    @Test("Sem chaves gravadas usa os defaults documentados (padding 0.30s cobrindo 1 chunk do Silero)")
     func settingsDefaults() {
-        let defaults = makeDefaults()
+        let (defaults, cleanup) = makeDefaults()
+        defer { cleanup() }
+        #expect(VADTrimSettings.defaultPadding == 0.30)
         #expect(VADTrimSettings.isEnabled(defaults) == true)
         #expect(VADTrimSettings.threshold(defaults) == VADTrimSettings.defaultThreshold)
         #expect(VADTrimSettings.hangover(defaults) == VADTrimSettings.defaultHangover)
-        #expect(VADTrimSettings.padding(defaults) == VADTrimSettings.defaultPadding)
+        #expect(VADTrimSettings.padding(defaults) == 0.30)
     }
 
     @Test("vadTrimEnabled false desliga o caminho VAD")
     func settingsDisable() {
-        let defaults = makeDefaults()
+        let (defaults, cleanup) = makeDefaults()
+        defer { cleanup() }
         defaults.set(false, forKey: VADTrimSettings.enabledKey)
         #expect(VADTrimSettings.isEnabled(defaults) == false)
     }
 
     @Test("Valores absurdos são clampados ou devolvem o default")
     func settingsClamps() {
-        let defaults = makeDefaults()
+        let (defaults, cleanup) = makeDefaults()
+        defer { cleanup() }
 
         // Fora de (0,1): inválido → default
         defaults.set(7.5, forKey: VADTrimSettings.thresholdKey)
@@ -170,7 +172,9 @@ struct VADSpeechTrimmerLogicTests {
 
     @Test("trimForASR devolve nil imediatamente quando desabilitado")
     func trimDesabilitadoDevolveNil() async {
-        let defaults = makeDefaults()
+        let isolated = TestUserDefaults(prefix: "zspeak-vad-tests")
+        defer { isolated.cleanup() }
+        nonisolated(unsafe) let defaults = isolated.defaults
         defaults.set(false, forKey: VADTrimSettings.enabledKey)
 
         let trimmer = VADSpeechTrimmer()
@@ -217,10 +221,10 @@ struct VADSpeechTrimmerIntegrationTests {
         let result = await Self.sharedTrimmer.trimForASR(padded)
         let trimmed = try #require(result, "VAD deveria encontrar fala em pt-short.wav")
 
-        // Removeu ao menos 0,5 s de cada segundo de silêncio adicionado
-        // (padding de 0,15 s + granularidade de chunk de 256 ms dão a folga).
-        #expect(trimmed.startSampleIndex >= 8_000, "início=\(trimmed.startSampleIndex)")
-        #expect(trimmed.endSampleIndex <= padded.count - 8_000, "fim=\(trimmed.endSampleIndex) de \(padded.count)")
+        // Removeu ao menos 0,4 s de cada segundo de silêncio adicionado
+        // (padding de 0,30 s + granularidade de chunk de 256 ms dão a folga).
+        #expect(trimmed.startSampleIndex >= 6_400, "início=\(trimmed.startSampleIndex)")
+        #expect(trimmed.endSampleIndex <= padded.count - 6_400, "fim=\(trimmed.endSampleIndex) de \(padded.count)")
         // Não comeu mais que 0,5 s do arquivo original (a fala precisa sobrar)
         #expect(trimmed.startSampleIndex <= 16_000 + 8_000)
         #expect(trimmed.samples.count >= 16_000, "sobrou pouca fala: \(trimmed.samples.count) samples")

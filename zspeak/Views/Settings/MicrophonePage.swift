@@ -12,10 +12,20 @@ struct MicrophonePage: View {
     @AppStorage(RecordingAudioCapture.microphoneWithSystemAudioKey) private var includeMicrophone = false
     @Environment(MicrophoneManager.self) private var microphoneManager
     @AppStorage(RecordingAudioCapture.systemAudioEnabledKey) private var captureSystemAudio = false
+    @AppStorage(AudioCapture.hotWindowIdleCooldownSecondsKey) private var hotWindowIdleCooldownSeconds: Double = 0
+
+    private static let idleCooldownOptions: [(seconds: Double, label: String)] = [
+        (0, "Sempre pronto (sem cool-down)"),
+        (30, "30 segundos"),
+        (AudioCapture.recommendedBluetoothIdleCooldownSeconds, "60 segundos (recomendado p/ Bluetooth)"),
+        (180, "3 minutos"),
+        (300, "5 minutos"),
+    ]
 
     init(defaults: UserDefaults? = nil) {
         _includeMicrophone = AppStorage(wrappedValue: false, RecordingAudioCapture.microphoneWithSystemAudioKey, store: defaults)
         _captureSystemAudio = AppStorage(wrappedValue: false, RecordingAudioCapture.systemAudioEnabledKey, store: defaults)
+        _hotWindowIdleCooldownSeconds = AppStorage(wrappedValue: 0, AudioCapture.hotWindowIdleCooldownSecondsKey, store: defaults)
     }
 
     var body: some View {
@@ -43,8 +53,21 @@ struct MicrophonePage: View {
                 Toggle(isOn: $mic.useSystemDefault) {
                     ZSRowLabel("Usar padrão do sistema", systemImage: "mic.fill", color: .red, subtitle: "Segue o microfone escolhido no macOS")
                 }
+
+                Picker(selection: $hotWindowIdleCooldownSeconds) {
+                    ForEach(Self.idleCooldownOptions, id: \.seconds) { option in
+                        Text(option.label).tag(option.seconds)
+                    }
+                } label: {
+                    ZSRowLabel(
+                        "Cool-down do microfone em ocioso",
+                        systemImage: "headphones",
+                        color: .indigo,
+                        subtitle: "Libera o microfone para preservar áudio A2DP em Bluetooth"
+                    )
+                }
             } footer: {
-                Text("Quando ligado, zspeak usa sempre o microfone padrão do sistema. Desligue para definir uma ordem de prioridade.")
+                Text("Com fones Bluetooth (AirPods/headsets), definir um cool-down (ex.: 60s) libera o microfone após a inatividade para devolver música/vídeos à qualidade A2DP. Em \"Sempre pronto\", o pré-aquecimento fica ativo para latência mínima.")
             }
 
             Section {
@@ -82,6 +105,14 @@ struct MicrophonePage: View {
         }
         .onChange(of: includeMicrophone) { _, _ in
             Task { await appState.warmUpAudioCapture() }
+        }
+        .onChange(of: hotWindowIdleCooldownSeconds) { _, newValue in
+            Task {
+                if newValue > 0 {
+                    await appState.coolDownAudioCapture()
+                }
+                await appState.warmUpAudioCapture()
+            }
         }
     }
 

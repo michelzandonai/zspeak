@@ -53,7 +53,7 @@ struct OverviewPage: View {
                     ZSMetricTile(title: "Transcrição", value: asrStatus.text, systemImage: "waveform", tone: asrTone)
                     ZSMetricTile(title: "LLM", value: llmStatusText, systemImage: "sparkles", tone: llmTone)
                     ZSMetricTile(title: "Permissões", value: pendingPermissions.isEmpty ? "OK" : "\(pendingPermissions.count) pendente\(pendingPermissions.count == 1 ? "" : "s")", systemImage: "lock.shield.fill", tone: pendingPermissions.isEmpty ? .success : .warning)
-                    ZSMetricTile(title: "Atalho", value: activationKeyManager.selectedKey.rawValue, systemImage: "keyboard.fill", tone: .neutral)
+                    ZSMetricTile(title: "Atalho", value: activationKeyManager.selectedKeyDisplay, systemImage: "keyboard.fill", tone: .neutral)
                 }
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
@@ -106,7 +106,7 @@ struct OverviewPage: View {
                         icon: "keyboard.fill",
                         tint: .gray,
                         title: "Atalho",
-                        status: "\(activationKeyManager.selectedKey.rawValue) · \(activationKeyManager.activationMode.rawValue)",
+                        status: "\(activationKeyManager.selectedKeyDisplay) · \(activationKeyManager.activationMode.displayName)",
                         statusColor: nil
                     )
                     Button("Editar") {

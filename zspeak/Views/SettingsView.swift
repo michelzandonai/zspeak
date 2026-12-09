@@ -14,6 +14,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case correction = "correction"
     case keyboard = "keyboard"
     case microphone = "microphone"
+    case remote = "remote"
+    case account = "account"
     case general = "general"
     case permissions = "permissions"
     case about = "about"
@@ -30,6 +32,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .correction: "Correção LLM"
         case .keyboard: "Atalhos de Teclado"
         case .microphone: "Microfone"
+        case .remote: "Dispositivos"
+        case .account: "Conta e Nuvem"
         case .general: "Geral"
         case .permissions: "Permissões"
         case .about: "Sobre"
@@ -46,6 +50,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .correction: "sparkles"
         case .keyboard: "keyboard.fill"
         case .microphone: "mic.fill"
+        case .remote: "iphone.radiowaves.left.and.right"
+        case .account: "person.crop.circle.fill"
         case .general: "gearshape.fill"
         case .permissions: "lock.shield.fill"
         case .about: "info"
@@ -64,6 +70,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .correction: Color(red: 0.73, green: 0.56, blue: 1.0)
         case .keyboard: ZSDesign.neutralAccent
         case .microphone: ZSDesign.dangerAccent
+        case .remote: ZSDesign.accent
+        case .account: ZSDesign.accent
         case .general: ZSDesign.neutralAccent
         case .permissions: ZSDesign.successAccent
         case .about: ZSDesign.infoAccent
@@ -80,7 +88,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     var section: Section {
         switch self {
         case .overview, .files, .history, .benchmark: .content
-        case .vocabulary, .correction, .keyboard, .microphone, .general: .configuration
+        case .vocabulary, .correction, .keyboard, .microphone, .remote, .account, .general: .configuration
         case .permissions, .about: .system
         }
     }
@@ -247,6 +255,10 @@ struct SettingsView: View {
             KeyboardPage()
         case .microphone:
             MicrophonePage()
+        case .remote:
+            RemotePage()
+        case .account:
+            AccountPage()
         case .general:
             GeneralPage()
         case .permissions:

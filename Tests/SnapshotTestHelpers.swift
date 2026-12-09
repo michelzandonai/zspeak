@@ -12,24 +12,37 @@ enum SnapshotTestHelpers {
         of view: V,
         size: CGSize,
         filePath: String = #filePath
-    ) throws {
-        let image = try render(view: view, size: size)
-        try assertSnapshot(named: name, image: image, filePath: filePath)
+    ) async throws {
+        // Coordena com harnesses sensíveis ao MainActor (OverlayAnimationSmoothness, etc.)
+        // para que rasterizações SwiftUI nunca roubem ticks durante medições de fluidez.
+        await UIHarnessLock.shared.acquire()
+        let image: NSImage
+        do {
+            await Task.yield()
+            image = try render(view: view, size: size)
+        } catch {
+            await UIHarnessLock.shared.release()
+            throw error
+        }
+        await UIHarnessLock.shared.release()
+        try await assertSnapshot(named: name, image: image, filePath: filePath)
     }
 
     static func assertSnapshot(
         named name: String,
         image: NSImage,
         filePath: String = #filePath
-    ) throws {
+    ) async throws {
+        await Task.yield()
         let baselineURL = snapshotURL(named: name, filePath: filePath)
+        let rhsPNG = try pngData(for: image)
 
         if shouldRecord(filePath: filePath) {
             try FileManager.default.createDirectory(
                 at: baselineURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try pngData(for: image).write(to: baselineURL, options: .atomic)
+            try rhsPNG.write(to: baselineURL, options: .atomic)
             return
         }
 
@@ -38,12 +51,11 @@ enum SnapshotTestHelpers {
             return
         }
 
-        guard let baselineImage = NSImage(contentsOf: baselineURL) else {
-            Issue.record("Não foi possível ler snapshot baseline: \(baselineURL.path)")
-            return
-        }
-
-        let diffRatio = try differenceRatio(lhs: baselineImage, rhs: image)
+        let lhsPNG = try Data(contentsOf: baselineURL)
+        // Comparação pixel-a-pixel fora do MainActor (evita bloquear ~400 ms por imagem em Debug).
+        let diffRatio = try await Task.detached(priority: .userInitiated) {
+            try Self.differenceRatio(lhsPNG: lhsPNG, rhsPNG: rhsPNG)
+        }.value
         #expect(diffRatio <= 0.005, "Snapshot \(name) divergiu: diff=\(diffRatio)")
     }
 
@@ -120,10 +132,13 @@ enum SnapshotTestHelpers {
         return png
     }
 
-    private static func differenceRatio(lhs: NSImage, rhs: NSImage) throws -> Double {
+    nonisolated private static func differenceRatio(lhsPNG: Data, rhsPNG: Data) throws -> Double {
+        if lhsPNG == rhsPNG {
+            return 0
+        }
         guard
-            let lhsRep = NSBitmapImageRep(data: try pngData(for: lhs)),
-            let rhsRep = NSBitmapImageRep(data: try pngData(for: rhs))
+            let lhsRep = NSBitmapImageRep(data: lhsPNG),
+            let rhsRep = NSBitmapImageRep(data: rhsPNG)
         else {
             throw SnapshotError.bitmapCreationFailed
         }

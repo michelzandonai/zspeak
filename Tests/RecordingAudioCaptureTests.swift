@@ -81,9 +81,11 @@ struct RecordingAudioCaptureTests {
         #expect(await capture.isReceivingAudio())
         let samples = await capture.stop()
         #expect(samples.count == 6)
-        #expect(abs(samples[0] - 0.4) < 0.00001)
-        #expect(abs(samples[2] - 0.7) < 0.00001)
-        #expect(samples.suffix(2).allSatisfy { abs($0 - 0.3) < 0.00001 })
+        // Ganho unitário evita queda de -6 dB quando só uma fonte fala;
+        // sobreposição (0.8 + 0.6 = 1.4) é suavemente comprimida via soft-clipping até 0.95.
+        #expect(abs(samples[0] - 0.8) < 0.00001)
+        #expect(samples[2] > 0.90 && samples[2] <= SpeechSignalConditioner.peakCeiling + 0.0001)
+        #expect(samples.suffix(2).allSatisfy { abs($0 - 0.6) < 0.00001 })
         #expect(live.samples == samples)
         #expect(await system.isRunning() == false)
         #expect(await system.stopCount == 1)
@@ -269,7 +271,7 @@ struct RecordingAudioCaptureTests {
         #expect(await capture.stop() == computer + computer)
     }
 
-    @Test("Permissão negada na troca retoma microfone e preserva os trechos")
+    @Test("Permissão negada na troca prepara antes de parar e mantém microfone sem interrupção")
     func deniedSwitchRestoresMicrophone() async throws {
         let microphone = TimestampedMicrophoneSpy()
         let system = SystemAudioCaptureSpy(denyPermission: true)
@@ -279,9 +281,28 @@ struct RecordingAudioCaptureTests {
             try await capture.switchSource(deviceUID: nil, includesSystemAudio: true)
             Issue.record("Deveria exigir permissão da captura do computador")
         } catch { #expect(error is SystemAudioCaptureError) }
+        // Como prepare() roda antes de stopSegment(), o microfone nunca foi interrompido.
         #expect(await capture.isReceivingAudio())
-        #expect(await microphone.normalStarts == 2)
-        #expect(await capture.stop() == [0.25, 0.25])
+        #expect(await microphone.normalStarts == 1)
+        #expect(await capture.stop() == [0.25])
+    }
+
+    @Test("Troca de computador para microfone pré-aquece microfone antes de encerrar saída")
+    func switchFromSystemToMicrophoneWarmsUpBeforeStoppingSystem() async throws {
+        let microphone = TimestampedMicrophoneSpy()
+        let system = SystemAudioCaptureSpy()
+        let capture = RecordingAudioCapture(
+            microphone: microphone, systemAudio: system,
+            includesSystemAudio: { true }, includesMicrophone: { false }, hostTime: { 10 }
+        )
+        try await capture.start(deviceUID: nil, onFirstSample: nil, onSamples: nil)
+        #expect(await microphone.warmUpCount == 0)
+
+        try await capture.switchSource(deviceUID: "mic", includesSystemAudio: false)
+        #expect(await microphone.warmUpCount == 1)
+        #expect(await microphone.normalStarts == 1)
+        #expect(await system.stopCount == 1)
+        _ = await capture.stop()
     }
 
     @Test("Parar durante troca aguarda limpeza e preserva trecho anterior")

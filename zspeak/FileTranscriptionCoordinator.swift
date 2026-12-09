@@ -21,8 +21,25 @@ final class FileTranscriptionCoordinator {
     /// Manager de diarização — necessário apenas para modo `.meeting`.
     var diarizationManager: DiarizationManager?
 
-    /// Aplica substituições de vocabulário no texto final.
+    /// Aplica substituições de vocabulário (e opcionalmente normalização) no texto final.
     var applyVocabularyReplacements: (@MainActor (String) -> String)?
+
+    /// Variante com metadados (`replacedRanges` e `replacedTerms`) usada para proteger
+    /// termos lowercase/mixed-case customizados do usuário contra capitalização indevida
+    /// no início de frases e segmentos `.meeting`. Quando configurado, tem precedência
+    /// sobre `applyVocabularyReplacements`.
+    var applyVocabularyReplacementsWithMetadata: (@MainActor (String) -> VocabularyReplacements.ReplacementOutcome)?
+
+    /// Fornece termos customizados com inicial minúscula/mixed-case do vocabulário
+    /// (ex.: `VocabularyStore.caseSensitiveProtectedTerms()`) para proteção na capitalização.
+    var protectedTokensProvider: (@MainActor () -> Set<String>)?
+
+    /// Hook opcional para arquivos longos (>30s) via `Transcriber.transcribeFileDiskBacked`
+    /// (`dualDecodeArbitration: true` + `transcriptionProgressStream`).
+    var transcribeLongFile: (@MainActor (_ url: URL, _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> String)?
+
+    /// Hook opcional em memória para arquivos longos (>30s) com `dualDecodeArbitration: true`.
+    var transcribeLongSamples: (@MainActor (_ samples: [Float], _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> String)?
 
     /// Persiste o record completo no histórico (opcionalmente com samples).
     /// Retorna o UUID do record criado, ou nil se o store não foi configurado.
@@ -69,7 +86,9 @@ final class FileTranscriptionCoordinator {
             transcribe: { [transcribe] samples in
                 try await transcribe(samples)
             },
-            diarizer: diarizationManager
+            diarizer: diarizationManager,
+            transcribeLongFile: transcribeLongFile,
+            transcribeLongSamples: transcribeLongSamples
         )
 
         let rawResult = try await fileTranscriber.transcribe(
@@ -80,14 +99,15 @@ final class FileTranscriptionCoordinator {
             onProgress: onProgress
         )
 
-        // Aplica vocabulário customizado (substituições alias → term) no texto final
-        let correctedText = applyVocabularyReplacements?(rawResult.text) ?? rawResult.text
-        let result = FileTranscriptionResult(
-            text: correctedText,
-            segments: rawResult.segments,
-            sourceFileName: rawResult.sourceFileName,
-            durationSeconds: rawResult.durationSeconds,
-            samples: rawResult.samples
+        // Aplica vocabulário customizado + normalização PT-BR tanto no texto corrido
+        // quanto individualmente em cada `segments[i].text` no modo `.meeting`,
+        // preservando casing de termos customizados via ranges/tokens protegidos.
+        let result = Self.postProcessResult(
+            rawResult,
+            applyReplacements: applyVocabularyReplacements,
+            applyReplacementsWithMetadata: applyVocabularyReplacementsWithMetadata,
+            protectedTokens: protectedTokensProvider?() ?? [],
+            normalizeText: TextNormalizationSettings.isEnabled()
         )
 
         let modelName: String = {
@@ -122,5 +142,76 @@ final class FileTranscriptionCoordinator {
     /// Atualiza o map de nomes de speakers de um registro de transcrição (modo Reunião).
     func updateSpeakerNames(recordID: UUID, names: [String: String]) {
         updateSpeakerNamesInStore?(recordID, names)
+    }
+
+    /// Aplica substituições de vocabulário e normalização PT-BR ao resultado da
+    /// transcrição de arquivo. No modo `.meeting`, processa cada `segments[i].text`
+    /// individualmente e recompõe o texto formatado com timestamps e interlocutores,
+    /// protegendo termos lowercase/mixed-case customizados contra capitalização indevida.
+    static func postProcessResult(
+        _ rawResult: FileTranscriptionResult,
+        applyReplacements: ((String) -> String)?,
+        applyReplacementsWithMetadata: ((String) -> VocabularyReplacements.ReplacementOutcome)? = nil,
+        protectedTokens: Set<String> = [],
+        normalizeText: Bool = TextNormalizationSettings.isEnabled()
+    ) -> FileTranscriptionResult {
+        func process(_ input: String) -> String {
+            if let applyReplacementsWithMetadata {
+                let outcome = applyReplacementsWithMetadata(input)
+                guard normalizeText else { return outcome.text }
+                return PTBRTextNormalizer.normalize(
+                    outcome.text,
+                    options: .init(
+                        convertNumbers: true,
+                        capitalizeSentences: true,
+                        protectedRanges: outcome.replacedRanges,
+                        protectedTokens: protectedTokens.union(outcome.replacedTerms)
+                    )
+                )
+            }
+
+            var output = applyReplacements?(input) ?? input
+            if normalizeText {
+                output = PTBRTextNormalizer.normalize(
+                    output,
+                    options: .init(
+                        convertNumbers: true,
+                        capitalizeSentences: true,
+                        protectedTokens: protectedTokens
+                    )
+                )
+            }
+            return output
+        }
+
+        if let rawSegments = rawResult.segments {
+            let processedSegments = rawSegments.map { segment in
+                TranscribedSegment(
+                    id: segment.id,
+                    speakerId: segment.speakerId,
+                    startTimeSeconds: segment.startTimeSeconds,
+                    endTimeSeconds: segment.endTimeSeconds,
+                    text: process(segment.text)
+                )
+            }
+            let formattedText = processedSegments
+                .map { "\(AudioFileTranscriber.formatTimestamp($0.startTimeSeconds)) \($0.speakerId): \($0.text)" }
+                .joined(separator: "\n\n")
+            return FileTranscriptionResult(
+                text: formattedText,
+                segments: processedSegments,
+                sourceFileName: rawResult.sourceFileName,
+                durationSeconds: rawResult.durationSeconds,
+                samples: rawResult.samples
+            )
+        }
+
+        return FileTranscriptionResult(
+            text: process(rawResult.text),
+            segments: nil,
+            sourceFileName: rawResult.sourceFileName,
+            durationSeconds: rawResult.durationSeconds,
+            samples: rawResult.samples
+        )
     }
 }

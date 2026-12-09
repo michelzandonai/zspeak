@@ -37,11 +37,17 @@ struct AppDockIconInstaller {
     func showDockIcon() {
         _ = setActivationPolicy(.regular)
     }
+
+    func hideDockIcon() {
+        _ = setActivationPolicy(.accessory)
+    }
 }
 
 @MainActor
 final class ZSpeakAppDelegate: NSObject, NSApplicationDelegate {
     static var onDidFinishLaunching: (() -> Void)?
+    static var onWillTerminate: (() -> Void)?
+    static var onShouldHandleReopen: (() -> Void)?
 
     /// Handler de "Abrir com" / arrastar no ícone do Dock. Instalado no
     /// `onDidFinishLaunching`; até lá as URLs ficam represadas em
@@ -80,6 +86,10 @@ final class ZSpeakAppDelegate: NSObject, NSApplicationDelegate {
         Self.onDidFinishLaunching?()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        Self.onWillTerminate?()
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         if let handler = Self.onOpenURLs {
             handler(urls)
@@ -87,18 +97,54 @@ final class ZSpeakAppDelegate: NSObject, NSApplicationDelegate {
             Self.pendingOpenURLs.append(contentsOf: urls)
         }
     }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            Self.onShouldHandleReopen?()
+        }
+        return true
+    }
 }
 
 @MainActor
 struct StartupWindowPresenter {
+    private let hasPendingPermissions: () -> Bool
+    private let isSilentLoginLaunch: () -> Bool
     private let showSettings: (SettingsPage) -> Void
 
-    init(showSettings: @escaping (SettingsPage) -> Void) {
+    init(
+        hasPendingPermissions: @escaping () -> Bool = { false },
+        isSilentLoginLaunch: @escaping () -> Bool = { StartupWindowPresenter.detectSilentLoginLaunch() },
+        showSettings: @escaping (SettingsPage) -> Void
+    ) {
+        self.hasPendingPermissions = hasPendingPermissions
+        self.isSilentLoginLaunch = isSilentLoginLaunch
         self.showSettings = showSettings
     }
 
-    func showInitialWindow() {
+    /// Abre Configurações no startup APENAS quando há permissão pendente
+    /// (direto em `.permissions`) ou abertura manual (`.overview`).
+    /// No login silencioso (`LaunchAtLogin`) com todas as permissões OK,
+    /// não abre janela. Retorna `true` se abriu Settings.
+    @discardableResult
+    func showInitialWindow() -> Bool {
+        if hasPendingPermissions() {
+            showSettings(.permissions)
+            return true
+        }
+        guard !isSilentLoginLaunch() else { return false }
         showSettings(.overview)
+        return true
+    }
+
+    /// Detecta inicialização silenciosa via Login Item do macOS (`keyAELaunchedAsLogInItem`).
+    static func detectSilentLoginLaunch() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventID == AEEventID(kAEOpenApplication),
+              let prop = event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData)) else {
+            return false
+        }
+        return prop.enumCodeValue == DescType(keyAELaunchedAsLogInItem)
     }
 }
 
@@ -139,6 +185,7 @@ final class SettingsWindowController {
     private let vocabularyStore: VocabularyStore
     private let correctionPromptStore: CorrectionPromptStore
     private let promptModeManager: PromptModeManager
+    private let cloudSyncManager: CloudSyncManager
     private var window: NSWindow?
     private lazy var presenter = SettingsWindowPresenter(
         setInitialPage: { page in
@@ -163,7 +210,8 @@ final class SettingsWindowController {
         benchmarkStore: BenchmarkStore,
         vocabularyStore: VocabularyStore,
         correctionPromptStore: CorrectionPromptStore,
-        promptModeManager: PromptModeManager
+        promptModeManager: PromptModeManager,
+        cloudSyncManager: CloudSyncManager
     ) {
         self.appState = appState
         self.activationKeyManager = activationKeyManager
@@ -173,6 +221,7 @@ final class SettingsWindowController {
         self.vocabularyStore = vocabularyStore
         self.correctionPromptStore = correctionPromptStore
         self.promptModeManager = promptModeManager
+        self.cloudSyncManager = cloudSyncManager
     }
 
     func show(initialPage: SettingsPage = .overview) {
@@ -192,6 +241,8 @@ final class SettingsWindowController {
                 .environment(vocabularyStore)
                 .environment(correctionPromptStore)
                 .environment(promptModeManager)
+                .environment(appState.remoteBridgeServer)
+                .environment(cloudSyncManager)
 
             let hostingController = NSHostingController(rootView: content)
             let settingsWindow = NSWindow(contentViewController: hostingController)
@@ -252,6 +303,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let accessibilityManager: AccessibilityManager
     private let settingsWindowController: SettingsWindowController
     private let audioFileWindowController: AudioFileWindowController
+    private let activationKeyManager: ActivationKeyManager?
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     /// Mini-overlay do modo tray — mostra a cauda recente da transcrição em
@@ -264,7 +316,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         promptModeManager: PromptModeManager,
         accessibilityManager: AccessibilityManager,
         settingsWindowController: SettingsWindowController,
-        audioFileWindowController: AudioFileWindowController
+        audioFileWindowController: AudioFileWindowController,
+        activationKeyManager: ActivationKeyManager? = nil
     ) {
         self.appState = appState
         self.store = store
@@ -272,6 +325,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.accessibilityManager = accessibilityManager
         self.settingsWindowController = settingsWindowController
         self.audioFileWindowController = audioFileWindowController
+        self.activationKeyManager = activationKeyManager
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
 
@@ -284,6 +338,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
         infoPanel.overlayModel.getAudioLevel = { [weak appState] in
             appState?.currentAudioLevel() ?? 0
+        }
+        infoPanel.overlayModel.getMicClipping = { [weak appState] in
+            appState?.isMicClipping() ?? false
         }
         updateButton()
         startObserving()
@@ -300,10 +357,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             _ = appState.recordingController.recordingSourceLabel
             _ = appState.isModelReady
             _ = appState.microphoneManager.permissionState
+            _ = appState.errorMessage
+            _ = appState.transientNotice
+            _ = appState.isAwaitingEscapeConfirmation
+            _ = appState.lastCaptureStartLatencyMs
             // Modo compacto: o texto ao vivo aparece no próprio item do tray.
             _ = appState.liveTranscriptionPreview
             // Modo Prompt esconde o mini-overlay (overlay grande em cena).
             _ = promptModeManager.isEnabled
+            _ = activationKeyManager?.escapeToCancel
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.updateButton()
@@ -314,35 +376,51 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func updateButton() {
         let trayModeEnabled = TrayLivePreview.isEnabled()
+        let hasTransientNotice = appState.transientNotice != nil
         let infoOverlayVisible = TrayInfoOverlay.isVisible(
             state: appState.state,
             trayModeEnabled: trayModeEnabled,
-            promptModeActive: promptModeManager.isEnabled
+            promptModeActive: promptModeManager.isEnabled,
+            hasTransientNotice: hasTransientNotice
         )
+        let hasWarning = appState.hasRecentError
 
         // Com o mini-overlay em cena o texto já aparece logo abaixo da barra —
-        // o item do tray fica no selo compacto (ZS + indicador de estado) em
-        // vez de expandir e duplicar o conteúdo.
+        // o item do tray fica no selo compacto (ZS + indicador de estado/aviso).
         let itemPresentation = infoOverlayVisible
-            ? TrayLivePreview.compactBadge(state: appState.state)
+            ? TrayLivePreview.compactBadge(state: appState.state, hasWarning: hasWarning)
             : TrayLivePreview.presentation(
                 state: appState.state,
                 previewText: appState.liveTranscriptionPreview,
                 enabled: trayModeEnabled,
-                maxWidth: TrayLivePreview.maxWidth()
+                maxWidth: TrayLivePreview.maxWidth(),
+                hasWarning: hasWarning
             )
         TrayLivePreview.apply(itemPresentation, to: statusItem)
-        statusItem.button?.toolTip = "\(statusText) · \(appState.recordingController.recordingSourceLabel)"
-        infoPanel.overlayModel.sourceLabel = appState.isRecordingOrPreparing ? appState.recordingController.recordingSourceLabel : nil
+        let errorSuffix = appState.errorMessage.map { " · ⚠️ \($0)" } ?? ""
+        statusItem.button?.toolTip = "\(statusText) · \(appState.recordingController.recordingSourceLabel)\(errorSuffix)"
 
-        // Mini-overlay sob a barra de menu com a cauda recente do texto.
+        let activeDictation = appState.isRecordingOrPreparing || appState.state == .processing
+        infoPanel.overlayModel.sourceLabel = appState.isRecordingOrPreparing ? appState.recordingController.recordingSourceLabel : nil
+        infoPanel.overlayModel.focusedAppName = activeDictation ? TextInserter.previousApp?.localizedName : nil
+        infoPanel.overlayModel.isDevContext = (activeDictation && TextInserter.previousApp != nil)
+            ? appState.isFocusedAppDevContext
+            : nil
+        infoPanel.overlayModel.escapeToCancel = activationKeyManager?.escapeToCancel ?? true
+        infoPanel.overlayModel.isAwaitingEscapeConfirmation = appState.isAwaitingEscapeConfirmation
+        infoPanel.overlayModel.captureLatencyMs = appState.lastCaptureStartLatencyMs
+        infoPanel.overlayModel.showLatency = UserDefaults.standard.bool(forKey: "showOverlayLatency")
+        infoPanel.overlayModel.transientNotice = appState.transientNotice
+
+        // Mini-overlay sob a barra de menu com a cauda recente do texto ou toast transitório.
         if infoOverlayVisible {
             infoPanel.present(
                 TrayLivePreview.presentation(
                     state: appState.state,
                     previewText: appState.liveTranscriptionPreview,
                     enabled: trayModeEnabled,
-                    maxWidth: TrayLivePreview.maxWidth()
+                    maxWidth: TrayLivePreview.maxWidth(),
+                    hasWarning: hasWarning
                 ),
                 recordingStartedAt: appState.recordingStartedAt,
                 anchoredTo: statusItem.button
@@ -412,20 +490,43 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        if let lastRecord = store.records.first {
+        let recentRecords = Array(store.records.prefix(5))
+        if let lastRecord = recentRecords.first {
             addItem(title: "Última transcrição:", enabled: false)
             addCopyItem(text: lastRecord.text)
+            addCorrectInVocabularyItem(title: "Corrigir última no Vocabulário…", text: lastRecord.text)
+            if recentRecords.count > 1 {
+                addRecentTranscriptionsSubmenu(records: recentRecords)
+            }
             menu.addItem(.separator())
         } else if !appState.lastTranscription.isEmpty {
             addItem(title: "Última transcrição:", enabled: false)
             addCopyItem(text: appState.lastTranscription)
+            addCorrectInVocabularyItem(title: "Corrigir no Vocabulário…", text: appState.lastTranscription)
             menu.addItem(.separator())
         }
 
         if let error = appState.errorMessage {
             addItem(title: error, symbolName: "exclamationmark.triangle", enabled: false)
+            addItem(
+                title: "Dispensar aviso",
+                symbolName: "xmark.circle",
+                action: #selector(dismissRecentError)
+            )
             menu.addItem(.separator())
         }
+
+        addItem(
+            title: "Histórico...",
+            symbolName: "clock.arrow.circlepath",
+            action: #selector(openHistorySettings)
+        )
+
+        addItem(
+            title: "Vocabulário...",
+            symbolName: "text.book.closed",
+            action: #selector(openVocabularySettings)
+        )
 
         addItem(
             title: "Transcrever arquivo...",
@@ -467,11 +568,60 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func addCopyItem(text: String) {
-        let truncatedText = text.prefix(100) + (text.count > 100 ? "..." : "")
+        let singleLine = TrayLivePreview.sanitizedSingleLine(text)
+        let truncatedText = singleLine.prefix(80) + (singleLine.count > 80 ? "..." : "")
         let item = NSMenuItem(title: String(truncatedText), action: #selector(copyTranscription(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = text
+        item.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
         menu.addItem(item)
+    }
+
+    private func addCorrectInVocabularyItem(title: String, text: String) {
+        let item = NSMenuItem(title: title, action: #selector(correctInVocabulary(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = text
+        item.image = NSImage(systemSymbolName: "text.book.closed", accessibilityDescription: nil)
+        menu.addItem(item)
+    }
+
+    private func addRecentTranscriptionsSubmenu(records: [TranscriptionRecord]) {
+        let parentItem = NSMenuItem(title: "Últimas 5 transcrições", action: nil, keyEquivalent: "")
+        parentItem.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
+
+        let submenu = NSMenu(title: "Últimas 5 transcrições")
+        submenu.appearance = NSAppearance(named: .darkAqua)
+        submenu.autoenablesItems = false
+
+        for record in records {
+            let singleLine = TrayLivePreview.sanitizedSingleLine(record.text)
+            let label = String(singleLine.prefix(58)) + (singleLine.count > 58 ? "…" : "")
+            let entryItem = NSMenuItem(title: label, action: #selector(copyTranscription(_:)), keyEquivalent: "")
+            entryItem.target = self
+            entryItem.representedObject = record.text
+
+            let actionsMenu = NSMenu(title: label)
+            actionsMenu.appearance = NSAppearance(named: .darkAqua)
+            actionsMenu.autoenablesItems = false
+
+            let copyAction = NSMenuItem(title: "Copiar texto", action: #selector(copyTranscription(_:)), keyEquivalent: "")
+            copyAction.target = self
+            copyAction.representedObject = record.text
+            copyAction.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+            actionsMenu.addItem(copyAction)
+
+            let vocabAction = NSMenuItem(title: "Corrigir no Vocabulário…", action: #selector(correctInVocabulary(_:)), keyEquivalent: "")
+            vocabAction.target = self
+            vocabAction.representedObject = record.text
+            vocabAction.image = NSImage(systemSymbolName: "text.book.closed", accessibilityDescription: nil)
+            actionsMenu.addItem(vocabAction)
+
+            entryItem.submenu = actionsMenu
+            submenu.addItem(entryItem)
+        }
+
+        parentItem.submenu = submenu
+        menu.addItem(parentItem)
     }
 
     @objc private func togglePromptMode() {
@@ -500,6 +650,32 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         guard let text = sender.representedObject as? String else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        appState.showTransientNotice(
+            OverlayNotice(message: "Transcrição copiada para o clipboard.", kind: .info, symbolName: "doc.on.doc.fill"),
+            duration: .seconds(2.0)
+        )
+    }
+
+    @objc private func correctInVocabulary(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String {
+            appState.pendingVocabularyCorrectionDraft = text
+        }
+        settingsWindowController.show(initialPage: .vocabulary)
+    }
+
+    @objc private func dismissRecentError() {
+        appState.errorMessage = nil
+        appState.dismissTransientNotice()
+        updateButton()
+        rebuildMenu()
+    }
+
+    @objc private func openHistorySettings() {
+        settingsWindowController.show(initialPage: .history)
+    }
+
+    @objc private func openVocabularySettings() {
+        settingsWindowController.show(initialPage: .vocabulary)
     }
 
     @objc private func openAudioFileWindow() {

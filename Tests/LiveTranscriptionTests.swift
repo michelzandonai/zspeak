@@ -91,7 +91,8 @@ struct LiveTranscriptionTests {
         signal.replaceSubrange((39 * 16_000)..<signal.count, with: repeatElement(0, count: 16_000))
         let session = CumulativeLiveTranscriptionSession(
             transcribePreview: { samples in collector.add(samples); return "trecho" },
-            onUpdate: { updates.append($0) }
+            onUpdate: { updates.append($0) },
+            conditionAudio: false
         )
 
         await session.append(signal)
@@ -131,7 +132,9 @@ struct LiveTranscriptionTests {
         try await waitUntil { updates.texts.count >= 2 }
         _ = try await session.finish()
 
-        #expect(collector.buffers.allSatisfy { $0.count <= 12 * 16_000 + 3_200 })
+        #expect(collector.buffers.allSatisfy {
+            $0.count <= 12 * 16_000 + CumulativeLiveTranscriptionSession.leadingPaddingSamples + CumulativeLiveTranscriptionSession.trailingPaddingSamples
+        })
     }
 
     // Regressão do bug "texto some e volta" no overlay: ao estourar a janela,
@@ -270,7 +273,8 @@ struct LiveTranscriptionTests {
         let signal = (0..<208_000).map { Float($0 % 23 - 11) / 200 }
         let session = CumulativeLiveTranscriptionSession(
             transcribePreview: { samples in collector.add(samples); return "fala" },
-            onUpdate: { _ in }
+            onUpdate: { _ in },
+            conditionAudio: false
         )
         await session.append(signal)
         try await waitUntil { collector.buffers.count >= 2 }
@@ -279,6 +283,55 @@ struct LiveTranscriptionTests {
         let expectedPreview = SpeechPreparationReference.padded(Array(signal[cut...]), leading: 0, trailing: 3_200, minimumCount: 16_000)
         #expect(collector.buffers == [expectedCommit, expectedPreview])
         _ = try await session.finish()
+    }
+
+    @Test("Preview aplica condicionamento leve e padding frontal/final por padrão")
+    func previewAppliesConditioningAndBoundaryPaddingByDefault() async throws {
+        let collector = PreviewSignalCollector()
+        let quietVoice = (0..<16_000).map { index in
+            Float(0.02) * sin(2 * .pi * 220 * Float(index) / 16_000)
+        }
+        let session = CumulativeLiveTranscriptionSession(
+            transcribePreview: { samples in collector.add(samples); return "oi" },
+            onUpdate: { _ in }
+        )
+
+        await session.append(quietVoice)
+        try await waitUntil { collector.buffers.count == 1 }
+        _ = try await session.finish()
+
+        let buffer = try #require(collector.buffers.first)
+        let lead = CumulativeLiveTranscriptionSession.leadingPaddingSamples
+        let trail = CumulativeLiveTranscriptionSession.trailingPaddingSamples
+        #expect(buffer.count == quietVoice.count + lead + trail)
+        #expect(buffer.prefix(lead).allSatisfy { $0 == 0 })
+        #expect(buffer.suffix(trail).allSatisfy { $0 == 0 })
+
+        let body = Array(buffer[lead..<(buffer.count - trail)])
+        let bodyRMS = sqrt(body.reduce(Float(0)) { $0 + $1 * $1 } / Float(body.count))
+        #expect(abs(bodyRMS - SpeechSignalConditioner.targetRMS) < 0.02)
+    }
+
+    @Test("cancelImmediately retorna sem bloquear na inferência em voo e descarta publicação tardia")
+    func cancelImmediatelyDoesNotBlockOnInFlightInference() async throws {
+        let gate = ControlledPreviewInference()
+        let collector = LiveTranscriptionUpdateCollector()
+        let session = CumulativeLiveTranscriptionSession(
+            transcribePreview: { _ in await gate.transcribe() },
+            onUpdate: { collector.append($0) }
+        )
+
+        await session.append([Float](repeating: 0.05, count: 16_000))
+        try await waitUntil { await gate.isActive }
+
+        // Deve concluir imediatamente mesmo com o gate bloqueado.
+        await session.cancelImmediately()
+        #expect(await gate.isActive == true)
+
+        // Quando a inferência descartada finalmente retornar, não publica nada.
+        await gate.release()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(collector.texts.isEmpty)
     }
 }
 

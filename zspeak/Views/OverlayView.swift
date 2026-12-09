@@ -94,6 +94,20 @@ final class OverlayModel {
     /// Mostra o hint "esc cancela" durante a gravação — espelha a preferência
     /// `escapeToCancel` do ActivationKeyManager (wired em App.swift).
     var escHintEnabled: Bool = true
+    /// Indica que o 1º ESC foi pressionado numa gravação longa (>5s) e aguarda confirmação.
+    var isAwaitingEscapeConfirmation: Bool = false
+    /// Contexto discreto do app em foco (`true` = `.dev`, `false` = `.global`, `nil` = oculto).
+    var isDevContext: Bool? = nil
+    /// Latência entre press da hotkey e 1º sample (ms), exibida quando `showLatency == true`.
+    var captureLatencyMs: Int? = nil
+    /// Espelha `@AppStorage("showOverlayLatency")`.
+    var showLatency: Bool = false
+    /// Controla se o bloco de preview ao vivo é exibido durante a gravação.
+    var livePreviewEnabled: Bool = true
+    /// Toast transitório (erros fora do Modo Prompt, troca de fonte `⌃⌥A`, re-colagem).
+    var transientNotice: OverlayNotice? = nil
+    /// Abre Configurações diretamente na aba de Correção LLM (evita `openSettings()` → `EmptyView`).
+    var onOpenPromptSettings: (() -> Void)?
 
     // Modo Prompt
     var promptModeEnabled: Bool = false
@@ -197,6 +211,8 @@ struct OverlayView: View {
                 } else {
                     SelectionTranslationOverlayContent(model: model)
                 }
+            } else if state == .idle && !model.promptModeEnabled, let notice = model.transientNotice {
+                OverlayNoticeBanner(notice: notice)
             } else {
             // Header: app em foco à esquerda + chip de estado à direita.
             OverlayHeader(model: model)
@@ -215,13 +231,19 @@ struct OverlayView: View {
                     .transition(.opacity)
             }
 
-            if state == .recording || state == .processing {
+            if (state == .recording || state == .processing)
+                && (model.livePreviewEnabled || !model.liveTranscriptionPreview.isEmpty) {
                 TranscriptionPreviewBlock(
                     text: model.liveTranscriptionPreview,
                     state: state,
                     animateText: model.waveformAnimationPhaseOverride == nil
                 )
                 .transition(.opacity)
+            }
+
+            if !model.promptModeEnabled, let notice = model.transientNotice {
+                OverlayNoticeBanner(notice: notice)
+                    .transition(.opacity)
             }
 
             if model.promptModeEnabled && state != .recording && state != .processing {
@@ -345,6 +367,22 @@ private struct OverlayHeader: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .accessibilityLabel("App em foco: \(model.focusedAppName)")
+
+            if let isDev = model.isDevContext {
+                Text(isDev ? "dev" : "global")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isDev ? ZSDesign.accent : OverlayTheme.textTertiary)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule().fill(
+                            isDev
+                                ? ZSDesign.accent.opacity(0.16)
+                                : Color.white.opacity(0.07)
+                        )
+                    )
+                    .accessibilityLabel(isDev ? "Contexto dev ativo" : "Contexto global ativo")
+            }
 
             Spacer(minLength: 12)
 
@@ -530,7 +568,21 @@ private struct RecordingMetaRow: View {
 
             Spacer(minLength: 8)
 
-            if model.escHintEnabled && model.state == .recording {
+            if model.showLatency, let ms = model.captureLatencyMs, model.state == .recording {
+                Text("\(ms) ms")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(OverlayTheme.textTertiary)
+                    .accessibilityLabel("Latência de captura: \(ms) milissegundos")
+            }
+
+            if model.isAwaitingEscapeConfirmation && model.state == .recording {
+                Text("Pressione ESC de novo p/ cancelar")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(ZSDesign.warningAccent)
+                    .lineLimit(1)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Pressione Escape novamente para confirmar o cancelamento da gravação")
+            } else if model.escHintEnabled && model.state == .recording {
                 Text("Esc para cancelar")
                     .font(.system(size: 11.5, weight: .regular))
                     .foregroundStyle(OverlayTheme.textTertiary)
@@ -940,15 +992,16 @@ struct PromptSelectorBar: View {
                 // Dynamic Type limitado a xLarge para manter o dropdown dentro da
                 // largura do overlay em tamanhos de acessibilidade.
                 Menu {
-                    ForEach(model.prompts) { prompt in
+                    ForEach(Array(model.prompts.enumerated()), id: \.element.id) { idx, prompt in
                         Button {
                             model.selectedPromptID = prompt.id
                             model.onPromptSelected?(prompt)
                         } label: {
+                            let shortcutHint = idx < 9 ? "  ⌃⌥\(idx + 1)" : ""
                             if prompt.id == model.selectedPromptID {
-                                Label(prompt.name, systemImage: "checkmark")
+                                Label("\(prompt.name)\(shortcutHint)", systemImage: "checkmark")
                             } else {
-                                Text(prompt.name)
+                                Text("\(prompt.name)\(shortcutHint)")
                             }
                         }
                     }
@@ -1011,9 +1064,58 @@ struct PromptSelectorBar: View {
                 .accessibilityHint("Usa o texto atual do clipboard como entrada do prompt")
 
                 Spacer()
+
+                if model.prompts.count > 1 {
+                    Text("⌃⌥1–\(min(model.prompts.count, 9))")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(OverlayTheme.textTertiary)
+                        .help("Use ⌃⌥1..\(min(model.prompts.count, 9)) (ou ⌘1..\(min(model.prompts.count, 9)) com zspeak em foco) para trocar de prompt rapidamente")
+                }
             }
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// Banner transitório exibido no overlay para erros fora do Modo Prompt, troca
+/// de fonte (`⌃⌥A`) e confirmações rápidas de atalho.
+struct OverlayNoticeBanner: View {
+    let notice: OverlayNotice
+
+    private var accentColor: Color {
+        switch notice.kind {
+        case .info: return ZSDesign.accent
+        case .warning: return ZSDesign.warningAccent
+        case .error: return ZSDesign.dangerAccent
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: notice.symbolName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(accentColor)
+                .accessibilityHidden(true)
+
+            Text(notice.message)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(OverlayTheme.textPrimary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: OverlayTheme.innerRadius, style: .continuous)
+                .fill(accentColor.opacity(0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: OverlayTheme.innerRadius, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.38), lineWidth: 0.7)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(notice.message)
     }
 }
 
@@ -1511,7 +1613,6 @@ struct TextInputBlock: View {
     let model: OverlayModel
     @State private var text: String = ""
     @FocusState private var isFocused: Bool
-    @Environment(\.openSettings) private var openSettings
 
     /// Botão só habilita quando: (1) existe prompt selecionado, (2) campo não
     /// está vazio após trim, (3) LLM não está ocupado. Evita disparos espúrios.
@@ -1634,10 +1735,7 @@ struct TextInputBlock: View {
             }
 
             Button {
-                // LSUIElement: precisa ativar o app antes, senão Settings
-                // abre atrás de outras janelas.
-                NSApp.activate(ignoringOtherApps: true)
-                openSettings()
+                model.onOpenPromptSettings?()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "gear")

@@ -5,6 +5,7 @@ import Testing
 @MainActor
 @Suite(
     "Tray Info Overlay Snapshot",
+    .serialized,
     .disabled(
         if: ProcessInfo.processInfo.environment["CI"] != nil,
         "Materiais e fontes variam no runner CI; a baseline é validada localmente."
@@ -13,7 +14,7 @@ import Testing
 struct TrayInfoOverlaySnapshotTests {
 
     @Test("Gravação preserva a faixa aprovada", arguments: ["", "Computador", "Microfone", "Trocando fonte…"])
-    func recordingDesign(source: String) throws {
+    func recordingDesign(source: String) async throws {
         let model = TrayInfoOverlayModel()
         model.presentation = TrayLivePreview.presentation(
             state: .recording,
@@ -46,7 +47,7 @@ struct TrayInfoOverlaySnapshotTests {
         renderer.proposedSize = ProposedViewSize(width: size.width, height: size.height)
         let image = try #require(renderer.nsImage, "Falha ao renderizar o tray")
 
-        try SnapshotTestHelpers.assertSnapshot(
+        try await SnapshotTestHelpers.assertSnapshot(
             named: "tray-info-overlay-recording" + (source.isEmpty ? "" : "-" + source),
             image: image
         )

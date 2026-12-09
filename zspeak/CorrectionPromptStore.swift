@@ -4,9 +4,20 @@ import Foundation
 @Observable
 @MainActor
 final class CorrectionPromptStore {
+    /// Janela de retenção de tombstones de exclusão (30 dias) antes da compactação.
+    static let tombstoneRetentionInterval: TimeInterval = 30 * 24 * 60 * 60
+
     var prompts: [CorrectionPrompt] = []
 
+    var onLocalMutation: (@MainActor () -> Void)?
+
+    private var deletedTombstones: [CorrectionPrompt] = []
+    private var lastKnownPromptsByID: [UUID: CorrectionPrompt] = [:]
+    private let baseDirectory: URL
     private let promptsFile: URL
+
+    /// Quantidade atual de tombstones retidos para sincronização.
+    var tombstoneCount: Int { deletedTombstones.count }
 
     /// Fila serial dedicada a encode + I/O. Fora da main thread.
     @ObservationIgnored
@@ -15,22 +26,38 @@ final class CorrectionPromptStore {
     init() {
         let base = SafePath.firstURL(for: .applicationSupportDirectory)
         let appDir = base.appendingPathComponent("zspeak", isDirectory: true)
+        baseDirectory = appDir
         promptsFile = appDir.appendingPathComponent("correction-prompts.json")
         persistQueue = StorePersistQueue.shared(forFileAt: promptsFile)
         let promptsFileExists = FileManager.default.fileExists(atPath: promptsFile.path)
         try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
         prompts = loadPrompts()
+        let compacted = compactDeletedTombstones()
         seedDefaultsIfNeeded(in: appDir, promptsFileExists: promptsFileExists)
+        if compacted > 0 {
+            saveJSON()
+        }
+        captureSyncSnapshot()
     }
 
     /// Inicializador com DI para testes
     init(baseDirectory: URL) {
+        self.baseDirectory = baseDirectory
         promptsFile = baseDirectory.appendingPathComponent("correction-prompts.json")
         persistQueue = StorePersistQueue.shared(forFileAt: promptsFile)
         let promptsFileExists = FileManager.default.fileExists(atPath: promptsFile.path)
         try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         prompts = loadPrompts()
+        let compacted = compactDeletedTombstones()
         seedDefaultsIfNeeded(in: baseDirectory, promptsFileExists: promptsFileExists)
+        if compacted > 0 {
+            saveJSON()
+        }
+        captureSyncSnapshot()
+    }
+
+    private func captureSyncSnapshot() {
+        lastKnownPromptsByID = Dictionary(uniqueKeysWithValues: prompts.map { ($0.id, $0) })
     }
 
     static let languageCleanupPromptName = "Clareza sem vícios"
@@ -50,8 +77,6 @@ final class CorrectionPromptStore {
     """
 
     /// Defaults v1 — prompts presentes desde a primeira versão do store.
-    /// Em upgrades sem flag antiga, não são ressuscitados caso o usuário já tenha
-    /// um arquivo persistido e tenha removido algum deles manualmente.
     private static let defaultPromptsV1: [CorrectionPrompt] = [
         CorrectionPrompt(
             name: "Correção geral",
@@ -78,50 +103,275 @@ final class CorrectionPromptStore {
         defaultPromptsV1 + defaultPromptsV2
     }
 
+    private static func isUnmodifiedBuiltInDefault(_ prompt: CorrectionPrompt) -> Bool {
+        defaultPrompts.contains { builtIn in
+            builtIn.name.caseInsensitiveCompare(prompt.name) == .orderedSame
+                && builtIn.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    == prompt.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
     // MARK: - API pública
 
-    /// Adiciona um novo prompt de correção
+    /// Adiciona um novo prompt de correção.
     func addPrompt(name: String, systemPrompt: String) {
-        let prompt = CorrectionPrompt(name: name, systemPrompt: systemPrompt)
+        let prompt = CorrectionPrompt(name: name, systemPrompt: systemPrompt, updatedAt: Date())
         prompts.append(prompt)
+        captureSyncSnapshot()
         saveJSON()
+        onLocalMutation?()
     }
 
-    /// Remove um prompt de correção
+    /// Remove um prompt de correção e compacta tombstones antigos.
     func deletePrompt(_ prompt: CorrectionPrompt) {
+        let now = Date()
+        var tomb = prompt
+        tomb.updatedAt = now
+        tomb.deletedAt = now
+        deletedTombstones.removeAll { $0.id == prompt.id }
+        deletedTombstones.append(tomb)
+        _ = compactDeletedTombstones(referenceDate: now)
+
         prompts.removeAll { $0.id == prompt.id }
+        captureSyncSnapshot()
         saveJSON()
+        onLocalMutation?()
     }
 
-    /// Define o prompt ativo (radio behavior: desativa todos, ativa só esse)
+    /// Define o prompt ativo (radio behavior: desativa todos, ativa só esse).
     func setActive(_ prompt: CorrectionPrompt) {
+        let now = Date()
         for i in prompts.indices {
-            prompts[i].isActive = (prompts[i].id == prompt.id)
+            let newState = (prompts[i].id == prompt.id)
+            if prompts[i].isActive != newState {
+                prompts[i].isActive = newState
+                prompts[i].updatedAt = now
+            }
         }
+        captureSyncSnapshot()
         saveJSON()
+        onLocalMutation?()
     }
 
-    /// Prompt atualmente ativo (computed)
+    /// Seleciona o prompt na posição `index` (0-based, usado pelos atalhos 1..9 no Modo Prompt).
+    @discardableResult
+    func selectPrompt(at index: Int) -> CorrectionPrompt? {
+        guard prompts.indices.contains(index) else { return nil }
+        let target = prompts[index]
+        setActive(target)
+        return prompts.first { $0.id == target.id }
+    }
+
+    /// Alterna para o próximo prompt disponível (cíclico) e retorna o novo prompt ativo.
+    @discardableResult
+    func cycleActivePrompt() -> CorrectionPrompt? {
+        guard !prompts.isEmpty else { return nil }
+        let nextIndex: Int
+        if let currentIndex = prompts.firstIndex(where: \.isActive) {
+            nextIndex = (currentIndex + 1) % prompts.count
+        } else {
+            nextIndex = 0
+        }
+        return selectPrompt(at: nextIndex)
+    }
+
+    /// Prompt atualmente ativo (computed).
     var activePrompt: CorrectionPrompt? {
         prompts.first { $0.isActive }
     }
 
-    /// Persiste prompts no disco (chamado após edições inline na view)
+    /// Remove tombstones de exclusão com mais de 30 dias para evitar crescimento infinito do JSON.
+    @discardableResult
+    func compactDeletedTombstones(referenceDate: Date = Date()) -> Int {
+        let cutoff = referenceDate.addingTimeInterval(-Self.tombstoneRetentionInterval)
+        let before = deletedTombstones.count
+        deletedTombstones.removeAll { tombstone in
+            let timestamp = tombstone.deletedAt ?? tombstone.updatedAt
+            return timestamp < cutoff
+        }
+        return before - deletedTombstones.count
+    }
+
+    /// Persiste prompts no disco (chamado após edições inline na view).
     func save() {
+        let now = Date()
+        var anyModified = false
+        for idx in prompts.indices {
+            let cur = prompts[idx]
+            if let prev = lastKnownPromptsByID[cur.id] {
+                if prev.name != cur.name || prev.systemPrompt != cur.systemPrompt || prev.isActive != cur.isActive {
+                    prompts[idx].updatedAt = now
+                    anyModified = true
+                }
+            } else {
+                prompts[idx].updatedAt = now
+                anyModified = true
+            }
+        }
+        captureSyncSnapshot()
+        saveJSON()
+        if anyModified {
+            onLocalMutation?()
+        }
+    }
+
+    func syncablePrompts(since: Date? = nil) -> [MacCloudPromptDTO] {
+        let combined = prompts + deletedTombstones
+        return combined
+            .filter { prompt in
+                guard let since else { return true }
+                return prompt.updatedAt >= since
+            }
+            .map { prompt in
+                MacCloudPromptDTO(
+                    id: prompt.id.uuidString.lowercased(),
+                    name: prompt.name,
+                    systemPrompt: prompt.systemPrompt,
+                    isActive: prompt.isActive,
+                    updatedAt: CloudISO8601.string(from: prompt.updatedAt),
+                    deletedAt: prompt.deletedAt.map { CloudISO8601.string(from: $0) }
+                )
+            }
+    }
+
+    /// Aplica prompts remotos fazendo merge seguro sem descartar customizações locais
+    /// no pull inicial da conta.
+    @discardableResult
+    func applyRemotePrompts(_ remoteItems: [MacCloudPromptDTO], isInitialAccountPull: Bool = false) -> Bool {
+        guard !remoteItems.isEmpty else { return false }
+        var changed = false
+
+        for remote in remoteItems {
+            guard let remoteID = UUID(uuidString: remote.id) else { continue }
+            let updatedAt = CloudISO8601.parse(remote.updatedAt) ?? Date()
+            let deletedAt = remote.deletedAt.flatMap(CloudISO8601.parse)
+            let mapped = CorrectionPrompt(
+                id: remoteID,
+                name: remote.name,
+                systemPrompt: remote.systemPrompt,
+                isActive: remote.isActive,
+                updatedAt: updatedAt,
+                deletedAt: deletedAt
+            )
+
+            if let deletedAt {
+                if let idx = prompts.firstIndex(where: { $0.id == remoteID }), updatedAt >= prompts[idx].updatedAt {
+                    prompts.remove(at: idx)
+                    changed = true
+                }
+                if let tombIdx = deletedTombstones.firstIndex(where: { $0.id == remoteID }) {
+                    if updatedAt >= deletedTombstones[tombIdx].updatedAt {
+                        deletedTombstones[tombIdx] = mapped
+                        deletedTombstones[tombIdx].deletedAt = deletedAt
+                        changed = true
+                    }
+                } else {
+                    deletedTombstones.append(mapped)
+                    changed = true
+                }
+                continue
+            }
+
+            if let idx = prompts.firstIndex(where: { $0.id == remoteID }) {
+                if updatedAt >= prompts[idx].updatedAt {
+                    if prompts[idx].name != mapped.name
+                        || prompts[idx].systemPrompt != mapped.systemPrompt
+                        || prompts[idx].isActive != mapped.isActive {
+                        changed = true
+                    }
+                    prompts[idx] = mapped
+                }
+            } else if let nameIdx = prompts.firstIndex(where: { $0.name.caseInsensitiveCompare(mapped.name) == .orderedSame }) {
+                let local = prompts[nameIdx]
+                let sameContent = local.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    == mapped.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if sameContent || Self.isUnmodifiedBuiltInDefault(local) {
+                    // Mesmo conteúdo ou default de fábrica intocado: adota o canônico remoto (evita duplicata).
+                    prompts[nameIdx] = mapped
+                    changed = true
+                } else if isInitialAccountPull && Self.isUnmodifiedBuiltInDefault(mapped) {
+                    // Local foi customizado e o remoto ainda é o default de fábrica:
+                    // adota o ID remoto preservando o conteúdo customizado local.
+                    prompts[nameIdx] = CorrectionPrompt(
+                        id: mapped.id,
+                        name: local.name,
+                        systemPrompt: local.systemPrompt,
+                        isActive: local.isActive || mapped.isActive,
+                        updatedAt: max(local.updatedAt, mapped.updatedAt.addingTimeInterval(0.001)),
+                        deletedAt: nil
+                    )
+                    changed = true
+                } else if isInitialAccountPull {
+                    // Ambos local e remoto foram customizados com mesmo nome: mantém o remoto
+                    // e preserva a versão local renomeada para não perder o texto do usuário.
+                    let localCopyName = uniqueLocalConflictName(baseName: local.name)
+                    var preservedLocal = local
+                    preservedLocal.name = localCopyName
+                    preservedLocal.isActive = false
+                    prompts[nameIdx] = mapped
+                    prompts.append(preservedLocal)
+                    changed = true
+                } else if updatedAt >= local.updatedAt {
+                    prompts[nameIdx] = mapped
+                    changed = true
+                }
+            } else {
+                prompts.append(mapped)
+                changed = true
+            }
+            deletedTombstones.removeAll { $0.id == remoteID }
+        }
+
+        let compacted = compactDeletedTombstones()
+        if compacted > 0 {
+            changed = true
+        }
+
+        if changed {
+            ensureSingleActivePrompt()
+            markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded", in: baseDirectory)
+            markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded_v2", in: baseDirectory)
+            captureSyncSnapshot()
+            saveJSON()
+        }
+        return changed
+    }
+
+    private func uniqueLocalConflictName(baseName: String) -> String {
+        let candidate = "\(baseName) (Local)"
+        if !containsPrompt(named: candidate) {
+            return candidate
+        }
+        var suffix = 2
+        while containsPrompt(named: "\(baseName) (Local \(suffix))") {
+            suffix += 1
+        }
+        return "\(baseName) (Local \(suffix))"
+    }
+
+    func resetForAccountSwitch() {
+        prompts.removeAll()
+        deletedTombstones.removeAll()
+        markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded", in: baseDirectory)
+        markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded_v2", in: baseDirectory)
+        captureSyncSnapshot()
         saveJSON()
     }
 
     // MARK: - Persistência JSON
 
-    /// Envelope versionado: `{ schemaVersion: 1, prompts: [...] }`.
+    /// Envelope versionado: `{ schemaVersion: 1, prompts: [...], tombstones?: [...] }`.
     fileprivate struct Envelope: Codable {
         let schemaVersion: Int
         let prompts: [CorrectionPrompt]
+        let tombstones: [CorrectionPrompt]?
     }
 
     /// Captura snapshot no main e enfileira encode+write no background.
     private func saveJSON() {
         let snapshot = prompts
+        let tombstoneSnapshot = deletedTombstones
         let file = promptsFile
         persistQueue.async {
             let encoder = JSONEncoder()
@@ -130,7 +380,8 @@ final class CorrectionPromptStore {
 
             let envelope = Envelope(
                 schemaVersion: CorrectionPromptStoreSchema.currentVersion,
-                prompts: snapshot
+                prompts: snapshot,
+                tombstones: tombstoneSnapshot.isEmpty ? nil : tombstoneSnapshot
             )
 
             guard let data = try? encoder.encode(envelope) else { return }
@@ -159,7 +410,8 @@ final class CorrectionPromptStore {
 
         if let envelope = try? decoder.decode(Envelope.self, from: data) {
             if envelope.schemaVersion == CorrectionPromptStoreSchema.currentVersion {
-                return envelope.prompts
+                deletedTombstones = envelope.tombstones ?? []
+                return envelope.prompts.filter { $0.deletedAt == nil }
             }
             StoreLog.shared.log("CorrectionPromptStore: schemaVersion desconhecida \(envelope.schemaVersion); fazendo backup e começando vazio")
             StoreLog.shared.backup(fileURL: promptsFile)
@@ -177,12 +429,6 @@ final class CorrectionPromptStore {
 
     // MARK: - Defaults
 
-    /// Semeia prompts padrão em instalação nova e aplica upgrades incrementais.
-    ///
-    /// Instalações antigas não tinham flags de seed. Por isso, quando já existe
-    /// arquivo persistido, marcamos a v1 como semeada sem reintroduzir prompts
-    /// v1 removidos pelo usuário. Batches novos continuam entrando por flag
-    /// própria, seguindo o mesmo padrão usado em `VocabularyStore`.
     private func seedDefaultsIfNeeded(in directory: URL, promptsFileExists: Bool) {
         if promptsFileExists {
             markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded", in: directory)

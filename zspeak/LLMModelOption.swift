@@ -24,7 +24,19 @@ struct LLMModelOption: Identifiable, Hashable, Codable, Sendable {
             || id.contains("DeepSeek-R1-Distill")
     }
 
+    var isRetiredModel: Bool {
+        Self.isRetiredBuiltInModel(id: id)
+    }
+
+    var migrationSuggestion: String? {
+        guard isRetiredModel else { return nil }
+        return "Modelo legado aposentado. Considere migrar para \(Self.defaultModel.displayName) ou Phi-4 mini Instruct 4-bit."
+    }
+
     var usageWarning: String? {
+        if let migrationSuggestion {
+            return migrationSuggestion
+        }
         if id == "mlx-community/Qwen3.5-9B-OptiQ-4bit" {
             return "Modelo de alta qualidade: use com saida curta e guardrail ativo para manter o modo sem raciocinio."
         }
@@ -35,6 +47,10 @@ struct LLMModelOption: Identifiable, Hashable, Codable, Sendable {
             return "Modelo pesado ou experimental: pode baixar muitos GB e nao e recomendado para uso diario no zspeak."
         }
         return nil
+    }
+
+    static func isRetiredBuiltInModel(id rawID: String) -> Bool {
+        retiredBuiltInModelIDs.contains(rawID.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     static let defaultID = "Qwen/Qwen3-8B-MLX-4bit"

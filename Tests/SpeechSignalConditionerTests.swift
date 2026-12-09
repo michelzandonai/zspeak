@@ -36,17 +36,29 @@ struct SpeechSignalConditionerTests {
         #expect(abs(rms(normalized) - SpeechSignalConditioner.targetRMS) < 0.01)
     }
 
-    @Test("Ganho respeita o teto e nunca introduz clipping")
-    func normalizationNeverClips() {
-        // Fala fraca com um pico isolado alto: o ganho pelo RMS estouraria o
-        // pico — o limitador precisa reduzir o ganho para caber no teto.
+    @Test("Pico isolado não neutraliza ganho da fala baixa e sofre soft-clipping até peakCeiling")
+    func normalizationNeverClipsAndPreservesSpeechGain() {
+        // Fala fraca com um clique/plosiva isolada em 0.90: o limitador p99
+        // continua amplificando a fala para o alvo e comprime só o transiente via tanh.
         var samples = sine(frequencyHz: 220, amplitude: 0.02)
-        samples[100] = 0.5
+        samples[100] = 0.90
 
         let normalized = SpeechSignalConditioner.normalizedLoudness(samples)
         let peak = normalized.map(abs).max() ?? 0
 
         #expect(peak <= SpeechSignalConditioner.peakCeiling + 0.0001)
+        // Fala normal (excluindo o spike) atingiu o alvo (~0.10) em vez de ficar travada em ~0.015.
+        let speechBodyRMS = rms(Array(normalized.dropFirst(200)))
+        #expect(abs(speechBodyRMS - SpeechSignalConditioner.targetRMS) < 0.015)
+    }
+
+    @Test("softClip é linear até 0.90 e comprime assintoticamente até 0.95 com simetria ímpar")
+    func softClipCurveProperties() {
+        #expect(SpeechSignalConditioner.softClip(0.5) == 0.5)
+        #expect(SpeechSignalConditioner.softClip(0.90) == 0.90)
+        let clippedHigh = SpeechSignalConditioner.softClip(2.0)
+        #expect(clippedHigh > 0.90 && clippedHigh <= SpeechSignalConditioner.peakCeiling)
+        #expect(SpeechSignalConditioner.softClip(-2.0) == -clippedHigh)
     }
 
     @Test("Silêncio passa intacto — ruído de fundo não é amplificado")
@@ -86,8 +98,9 @@ struct SpeechSignalConditionerTests {
 
     @Test("Toggle desligado devolve o áudio intacto nas duas etapas")
     func toggleDisablesConditioning() {
-        let defaults = UserDefaults(suiteName: "test-signal-conditioner")!
-        defaults.removePersistentDomain(forName: "test-signal-conditioner")
+        let isolated = TestUserDefaults(prefix: "test-signal-conditioner")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
         defaults.set(false, forKey: SpeechSignalConditioner.defaultsEnabledKey)
 
         let samples = sine(frequencyHz: 220, amplitude: 0.02)

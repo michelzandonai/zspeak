@@ -20,11 +20,25 @@ struct FileTranscriptionResult: Sendable {
 
 /// Segmento transcrito + identificação do interlocutor
 struct TranscribedSegment: Identifiable, Sendable {
-    let id = UUID()
+    let id: UUID
     let speakerId: String
     let startTimeSeconds: Double
     let endTimeSeconds: Double
     let text: String
+
+    init(
+        id: UUID = UUID(),
+        speakerId: String,
+        startTimeSeconds: Double,
+        endTimeSeconds: Double,
+        text: String
+    ) {
+        self.id = id
+        self.speakerId = speakerId
+        self.startTimeSeconds = startTimeSeconds
+        self.endTimeSeconds = endTimeSeconds
+        self.text = text
+    }
 }
 
 /// Progresso da transcrição de arquivo — exposto para UI mostrar fase atual
@@ -109,23 +123,40 @@ final class AudioFileTranscriber {
     }
 
     private let loadSamples: @Sendable (URL) throws -> [Float]
+    private let writeTempWAV: @Sendable ([Float], Int) throws -> URL
     private let ffmpeg = FFmpegTranscoder.shared
     private let transcribe: ([Float]) async throws -> String
+    private let transcribeLongFile: (@MainActor (_ url: URL, _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> String)?
+    private let transcribeLongSamples: (@MainActor (_ samples: [Float], _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> String)?
     private let diarizer: DiarizationManager?
 
     /// - Parameters:
-    ///   - transcribe: closure que chama `AppState.transcribe(_:)` — injetado para facilitar testes
+    ///   - transcribe: closure padrão de transcrição (arquivos curtos e segmentos de reunião)
     ///   - diarizer: manager de diarização — necessário apenas para modo `.meeting`
+    ///   - loadSamples: loader injetável para testes
+    ///   - transcribeLongFile: closure disk-backed com `dualDecodeArbitration: true` e progresso
+    ///     real via `transcriptionProgressStream` para arquivos `.plain` acima de 30s
+    ///   - transcribeLongSamples: closure em memória com `dualDecodeArbitration: true` e progresso
+    ///     para arquivos `.plain` acima de 30s quando disk-backed não estiver configurado
+    ///   - writeTempWAV: gravador de WAV temporário (injetável para testes; roda fora do MainActor)
     init(
         transcribe: @escaping ([Float]) async throws -> String,
         diarizer: DiarizationManager?,
         loadSamples: @escaping @Sendable (URL) throws -> [Float] = { url in
             try AudioConverter().resampleAudioFile(url)
+        },
+        transcribeLongFile: (@MainActor (_ url: URL, _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> String)? = nil,
+        transcribeLongSamples: (@MainActor (_ samples: [Float], _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> String)? = nil,
+        writeTempWAV: @escaping @Sendable ([Float], Int) throws -> URL = { samples, sampleRate in
+            try AudioFileTranscriber.writeTemporaryWAV(samples: samples, sampleRate: sampleRate)
         }
     ) {
         self.transcribe = transcribe
         self.diarizer = diarizer
         self.loadSamples = loadSamples
+        self.transcribeLongFile = transcribeLongFile
+        self.transcribeLongSamples = transcribeLongSamples
+        self.writeTempWAV = writeTempWAV
     }
 
     /// Valida se a extensão do arquivo é suportada
@@ -272,7 +303,10 @@ final class AudioFileTranscriber {
 
                 let segmentText: String
                 do {
-                    segmentText = try await transcribe(Self.prepareSamplesForASR(slice))
+                    let preparedSegment = try await Self.prepareSegmentOffMainActor(slice)
+                    segmentText = try await transcribe(preparedSegment)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     Self.logger.error("Segmento \(idx) falhou: \(error.localizedDescription, privacy: .public)")
                     continue
@@ -304,25 +338,246 @@ final class AudioFileTranscriber {
         }
     }
 
+    /// Gate monotônico no MainActor para impedir que callbacks tardios de
+    /// `Task { @MainActor }` regridam a barra de progresso após `100/100` ou cancelamento.
+    @MainActor
+    private final class MonotonicProgressEmitter {
+        private var closed = false
+        private var highestPercent = 0
+        private let onProgress: @MainActor (FileTranscriptionPhase) -> Void
+
+        init(onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void) {
+            self.onProgress = onProgress
+        }
+
+        func emitInitial() {
+            guard !closed else { return }
+            onProgress(.transcribing(current: 0, total: 100))
+        }
+
+        func emit(fraction: Double) {
+            guard !closed, fraction.isFinite else { return }
+            let pct = min(99, max(1, Int((fraction * 100.0).rounded())))
+            guard pct > highestPercent else { return }
+            highestPercent = pct
+            onProgress(.transcribing(current: pct, total: 100))
+        }
+
+        func finish() {
+            guard !closed else { return }
+            closed = true
+            highestPercent = 100
+            onProgress(.transcribing(current: 100, total: 100))
+        }
+
+        func close() {
+            closed = true
+        }
+    }
+
     private func transcribePlain(
         samples: [Float],
         onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
     ) async throws -> String {
         try Task.checkCancellation()
-        onProgress(.transcribing(current: 1, total: 1))
+        let durationSeconds = Double(samples.count) / 16000.0
+        let isLongFile = durationSeconds > Self.longFileDurationThresholdSeconds
+        let shouldWriteDiskBackedWAV = isLongFile && transcribeLongFile != nil
 
         do {
-            let shouldPadBoundaries = Self.shouldApplyPlainBoundaryPadding(sampleCount: samples.count)
-            let text = try await transcribe(Self.prepareSamplesForASR(
-                samples,
-                addBoundaryPadding: shouldPadBoundaries
-            ))
+            let progressGate: MonotonicProgressEmitter? = (shouldWriteDiskBackedWAV || (isLongFile && transcribeLongSamples != nil))
+                ? MonotonicProgressEmitter(onProgress: onProgress)
+                : nil
+            progressGate?.emitInitial()
+            defer { progressGate?.close() }
+
+            // Condicionamento, padding e gravação do WAV temporário rodam fora do
+            // MainActor para não travar a UI em arquivos longos (ex.: 30 min+).
+            let preparedArtifact = try await Self.preparePlainAudioOffMainActor(
+                samples: samples,
+                writeDiskBackedWAV: shouldWriteDiskBackedWAV,
+                writeWAV: writeTempWAV
+            )
+            defer {
+                if let tempWAV = preparedArtifact.tempWAV {
+                    try? FileManager.default.removeItem(at: tempWAV)
+                }
+            }
+            try Task.checkCancellation()
+
+            // Arquivos longos (>30s): prioriza transcrição disk-backed com
+            // `dualDecodeArbitration: true` e progresso real via `transcriptionProgressStream`.
+            if isLongFile, let transcribeLongFile, let tempWAV = preparedArtifact.tempWAV, let progressGate {
+                let text = try await transcribeLongFile(tempWAV) { fraction in
+                    Task { @MainActor in
+                        progressGate.emit(fraction: fraction)
+                    }
+                }
+                progressGate.finish()
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            if isLongFile, let transcribeLongSamples, let progressGate {
+                let text = try await transcribeLongSamples(preparedArtifact.samples) { fraction in
+                    Task { @MainActor in
+                        progressGate.emit(fraction: fraction)
+                    }
+                }
+                progressGate.finish()
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            onProgress(.transcribing(current: 1, total: 1))
+            let text = try await transcribe(preparedArtifact.samples)
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             throw TranscriberError.transcriptionFailed(error.localizedDescription)
         }
+    }
+
+    /// Executa condicionamento, padding e gravação opcional do WAV temporário fora do MainActor,
+    /// respeitando cancelamento e limpando o arquivo temporário caso a task seja cancelada no meio.
+    nonisolated static func preparePlainAudioOffMainActor(
+        samples: [Float],
+        writeDiskBackedWAV: Bool,
+        writeWAV: @escaping @Sendable ([Float], Int) throws -> URL = { samples, sampleRate in
+            try AudioFileTranscriber.writeTemporaryWAV(samples: samples, sampleRate: sampleRate)
+        }
+    ) async throws -> (samples: [Float], tempWAV: URL?) {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) { () throws -> (samples: [Float], tempWAV: URL?) in
+            try Task.checkCancellation()
+            let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(samples)
+            try Task.checkCancellation()
+            let shouldPadBoundaries = shouldApplyPlainBoundaryPadding(sampleCount: conditioned.count)
+            let prepared = prepareSamplesForASR(
+                conditioned,
+                addBoundaryPadding: shouldPadBoundaries
+            )
+            try Task.checkCancellation()
+
+            guard writeDiskBackedWAV else {
+                return (prepared, nil)
+            }
+            let wavURL = try writeWAV(prepared, 16_000)
+            do {
+                try Task.checkCancellation()
+            } catch {
+                try? FileManager.default.removeItem(at: wavURL)
+                throw error
+            }
+            return (prepared, wavURL)
+        }
+        return try await withTaskCancellationHandler {
+            do {
+                let result = try await task.value
+                do {
+                    try Task.checkCancellation()
+                } catch {
+                    if let tempWAV = result.tempWAV {
+                        try? FileManager.default.removeItem(at: tempWAV)
+                    }
+                    throw error
+                }
+                return result
+            } catch {
+                try Task.checkCancellation()
+                throw error
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    nonisolated static func prepareSegmentOffMainActor(_ slice: [Float]) async throws -> [Float] {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) { () throws -> [Float] in
+            try Task.checkCancellation()
+            let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(slice)
+            try Task.checkCancellation()
+            return prepareSamplesForASR(conditioned)
+        }
+        return try await withTaskCancellationHandler {
+            let result = try await task.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    /// Limite a partir do qual arquivos `.plain` ativam `transcribeDiskBacked` +
+    /// `dualDecodeArbitration: true` + `transcriptionProgressStream`.
+    nonisolated static let longFileDurationThresholdSeconds: Double = 30.0
+
+    /// Máximo de samples PCM 16-bit mono suportado pelo cabeçalho RIFF/WAV de 32 bits (~4 GB).
+    nonisolated static let maxWAVSampleCount: Int = (Int(UInt32.max) - 36) / MemoryLayout<Int16>.size
+
+    /// Valida os limites do cabeçalho RIFF/WAV antes de converter para evitar overflow de UInt32.
+    nonisolated static func validateWAVHeaderBounds(sampleCount: Int, sampleRate: Int) throws {
+        guard sampleRate > 0, sampleRate <= Int(UInt32.max / 2) else {
+            throw TranscriberError.audioLoadFailed("Sample rate inválido para WAV temporário: \(sampleRate).")
+        }
+        guard sampleCount >= 0, sampleCount <= maxWAVSampleCount else {
+            throw TranscriberError.audioLoadFailed("Áudio excede o limite de 4 GB do formato WAV temporário.")
+        }
+    }
+
+    /// Grava samples PCM 16 kHz mono float32 em WAV PCM 16-bit temporário
+    /// usando buffer contíguo `[Int16]` (zero alocações por sample).
+    nonisolated static func writeTemporaryWAV(
+        samples: [Float],
+        sampleRate: Int = 16_000
+    ) throws -> URL {
+        try validateWAVHeaderBounds(sampleCount: samples.count, sampleRate: sampleRate)
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zspeak-long-\(UUID().uuidString).wav")
+        let rate = UInt32(sampleRate)
+        let dataByteCount = samples.count * MemoryLayout<Int16>.size
+        let dataSize = UInt32(dataByteCount)
+        let fileSize = UInt32(36) + dataSize
+
+        @inline(__always)
+        func appendLE<T: FixedWidthInteger>(_ value: T, to buffer: inout Data) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { buffer.append(contentsOf: $0) }
+        }
+
+        // Converte todo o áudio para um único buffer contíguo de Int16 little-endian.
+        let pcmSamples = [Int16](unsafeUninitializedCapacity: samples.count) { destination, initializedCount in
+            let scale = Float(Int16.max)
+            for index in 0..<samples.count {
+                let sample = samples[index]
+                let clamped = sample.isFinite ? max(-1.0, min(1.0, sample)) : 0
+                destination[index] = Int16((clamped * scale).rounded()).littleEndian
+            }
+            initializedCount = samples.count
+        }
+
+        var data = Data()
+        data.reserveCapacity(44 + dataByteCount)
+        data.append(contentsOf: "RIFF".utf8)
+        appendLE(fileSize, to: &data)
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16), to: &data)
+        appendLE(UInt16(1), to: &data)
+        appendLE(UInt16(1), to: &data)
+        appendLE(rate, to: &data)
+        appendLE(rate * 2, to: &data)
+        appendLE(UInt16(2), to: &data)
+        appendLE(UInt16(16), to: &data)
+        data.append(contentsOf: "data".utf8)
+        appendLE(dataSize, to: &data)
+        pcmSamples.withUnsafeBytes { rawBytes in
+            data.append(contentsOf: rawBytes)
+        }
+
+        try data.write(to: url, options: .atomic)
+        return url
     }
 
     /// Duração do chunk de fallback manual. O caminho principal usa single-pass
