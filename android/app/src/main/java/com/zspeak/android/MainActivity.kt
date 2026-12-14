@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var store: PairingStore
     private lateinit var retryStore: PendingAudioRetryStore
+    private var visibleRetryId: String? = null
     private lateinit var historyStore: TranscriptionHistoryStore
     private lateinit var vocabularyStore: AndroidVocabularyStore
     private lateinit var cloudAuthStore: CloudAuthStore
@@ -112,10 +113,11 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         store = PairingStore(this)
-        retryStore = PendingAudioRetryStore(filesDir)
-        historyStore = TranscriptionHistoryStore(filesDir)
+        historyStore = TranscriptionHistoryStore(filesDir) { cloudAuthStore.dirtyHistoryIds }
         vocabularyStore = AndroidVocabularyStore(filesDir)
         cloudAuthStore = CloudAuthStore(this)
+        retryStore = PendingAudioRetryStore(filesDir) { cloudAuthStore.localOwner }
+        runCatching { retryStore.migrateLegacyAudio() }
         cloudSyncManager = CloudSyncManager(
             authStore = cloudAuthStore,
             pairingStore = store,
@@ -200,7 +202,7 @@ class MainActivity : AppCompatActivity() {
 
         btnRetryApp.setOnClickListener { retryPendingFromApp() }
         findViewById<Button>(R.id.btnDiscardApp).setOnClickListener {
-            retryStore.clear()
+            visibleRetryId?.let { retryStore.clear(it) }
             updatePendingRetryCard()
             Toast.makeText(this, "Gravação pendente descartada.", Toast.LENGTH_SHORT).show()
         }
@@ -403,6 +405,7 @@ class MainActivity : AppCompatActivity() {
                     editCloudPassword.setText("")
                     editCloudInviteCode.setText("")
                     refreshSwitchesFromStore()
+                    updatePendingRetryCard()
                     if (outcome.ok) {
                         lastCloudMessage = "Conta conectada e sincronizada."
                         isCloudMessageError = false
@@ -551,24 +554,27 @@ class MainActivity : AppCompatActivity() {
     private fun loadConfigIntoFields() {
         val config = store.load()
         if (config != null) {
-            editBaseUrl.setText(config.normalizedBaseUrl)
+            editBaseUrl.setText(config.displayOrigin)
             editToken.setText(config.cleanToken)
         }
         updateRouteBadge(config)
     }
 
     private fun updateRouteBadge(config: PairingConfig? = store.load()) {
+        val destination = config?.audioDestination ?: "o servidor que você parear"
+        findViewById<TextView>(R.id.txtAudioDestination).text =
+            "Enquanto você fala, o zspeak envia trechos de áudio para $destination. Ao terminar, envia a gravação completa. Cancelar interrompe novos envios."
         when {
             config == null -> {
                 txtRouteBadge.text = "Não pareado"
                 txtRouteBadge.setTextColor(Color.parseColor("#FBBF24"))
             }
             config.normalizedBaseUrl.startsWith("https://", ignoreCase = true) -> {
-                txtRouteBadge.text = "VPS TLS"
+                txtRouteBadge.text = "HTTPS"
                 txtRouteBadge.setTextColor(Color.parseColor("#4FD19E"))
             }
             else -> {
-                txtRouteBadge.text = "Local"
+                txtRouteBadge.text = "Remoto"
                 txtRouteBadge.setTextColor(Color.parseColor("#68A8FF"))
             }
         }
@@ -589,8 +595,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveManualConfig() {
+        val address = editBaseUrl.text.toString().trim()
+        val saved = store.load()
         val config = PairingConfig(
-            baseUrl = editBaseUrl.text.toString(),
+            baseUrl = if (saved != null && address == saved.displayOrigin) saved.normalizedBaseUrl else address,
             token = editToken.text.toString(),
         )
         if (!config.isValid) {
@@ -598,6 +606,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         store.save(config)
+        editBaseUrl.setText(config.displayOrigin)
         updateRouteBadge(config)
         Toast.makeText(this, "Configuração salva.", Toast.LENGTH_SHORT).show()
         testConnection()
@@ -642,12 +651,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePendingRetryCard() {
         val meta = retryStore.metadata()
+        visibleRetryId = meta?.requestId
         if (meta == null) {
             cardPendingRetry.visibility = View.GONE
             return
         }
         val secs = kotlin.math.round(meta.durationSeconds).toInt().coerceAtLeast(1)
-        txtPendingRetryTitle.text = "Áudio salvo para reenvio (${secs}s)"
+        val count = retryStore.pendingCount()
+        txtPendingRetryTitle.text = if (count > 1) "$count áudios pendentes • próximo ${secs}s" else "Áudio salvo para reenvio (${secs}s)"
         txtPendingRetryError.text = meta.errorMessage ?: "O áudio foi preservado após a falha."
         btnRetryApp.isEnabled = true
         btnRetryApp.text = "Reenviar transcrição"
@@ -660,18 +671,14 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Pareie com o Mac antes de reenviar.", Toast.LENGTH_SHORT).show()
             return
         }
-        val pcmBytes = retryStore.load()
-        if (pcmBytes == null || pcmBytes.isEmpty()) {
-            retryStore.clear()
-            updatePendingRetryCard()
-            return
-        }
-        val reqId = retryStore.metadata()?.requestId ?: java.util.UUID.randomUUID().toString()
+        val reqId = visibleRetryId ?: return
+        val owner = cloudAuthStore.localOwner
         btnRetryApp.isEnabled = false
         btnRetryApp.text = "Reenviando..."
 
         worker.execute {
             try {
+                val pcmBytes = retryStore.load(reqId) ?: error("Não foi possível ler a gravação. Tente novamente.")
                 val result = apiClient.transcribePcm16(
                     config = config,
                     pcmBytes = pcmBytes,
@@ -681,12 +688,10 @@ class MainActivity : AppCompatActivity() {
                     deviceId = store.deviceId,
                     deviceName = store.deviceName,
                 )
-                runOnUiThread {
-                    retryStore.clear()
-                    val text = result.text.trim()
+                val text = result.text.trim()
+                synchronized(CloudAuthStore.localDataLock) {
+                    check(cloudAuthStore.localOwner == owner) { "A conta mudou. O áudio continua salvo na conta anterior." }
                     if (text.isNotEmpty()) {
-                        store.lastText = text
-                        store.lastLatencyMs = result.processingMs
                         cloudSyncManager.recordLocalTranscription(
                             id = reqId,
                             text = text,
@@ -694,6 +699,17 @@ class MainActivity : AppCompatActivity() {
                             processingMs = result.processingMs,
                             sourceApp = "Android",
                         )
+                        store.lastText = text
+                        store.lastLatencyMs = result.processingMs
+                    }
+                    retryStore.clear(reqId)
+                }
+                runOnUiThread {
+                    if (cloudAuthStore.localOwner != owner) {
+                        updatePendingRetryCard()
+                        return@runOnUiThread
+                    }
+                    if (text.isNotEmpty()) {
                         if (cloudSyncManager.isAuthenticated) {
                             triggerCloudSync(userInitiated = false)
                         }
@@ -707,7 +723,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 val msg = e.message ?: "Erro ao reenviar"
-                retryStore.updateError(msg)
+                runCatching { retryStore.updateError(msg, reqId) }
                 runOnUiThread {
                     updatePendingRetryCard()
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
@@ -728,7 +744,7 @@ class MainActivity : AppCompatActivity() {
 
         txtMacStatus.text = "Conectando ao Mac..."
         txtMacStatus.setTextColor(Color.parseColor("#FBBF24"))
-        txtMacDetail.text = config.normalizedBaseUrl
+        txtMacDetail.text = config.audioDestination
 
         worker.execute {
             try {
@@ -758,7 +774,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     txtMacStatus.text = "Mac desconectado"
                     txtMacStatus.setTextColor(Color.parseColor("#FBBF24"))
-                    txtMacDetail.text = e.message ?: "Verifique Tailscale ou Wi-Fi."
+                    txtMacDetail.text = "Confira o endereço do servidor e sua conexão com a rede."
                 }
             }
         }
@@ -767,10 +783,10 @@ class MainActivity : AppCompatActivity() {
     private fun currentVersionInfo(): Pair<String, Int> {
         return runCatching {
             val info = packageManager.getPackageInfo(packageName, 0)
-            val name = info.versionName ?: "1.0.103"
+            val name = info.versionName ?: "1.0.108"
             val code = PackageInfoCompat.getLongVersionCode(info).toInt()
             name to code
-        }.getOrDefault("1.0.103" to 203)
+        }.getOrDefault("1.0.108" to 208)
     }
 
     private fun checkForUpdates(force: Boolean) {

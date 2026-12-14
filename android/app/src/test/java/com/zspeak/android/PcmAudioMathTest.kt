@@ -5,6 +5,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PcmAudioMathTest {
+    @Test
+    fun previewCopiesOnlyTailAndStopsExactlyAtLimitOnce() {
+        val buffer = PcmCaptureBuffer(maxBytes = 20)
+        val block = ByteArray(12) { it.toByte() }
+        org.junit.Assert.assertFalse(buffer.appendChunk(block, block.size))
+        org.junit.Assert.assertTrue(buffer.appendChunk(block, block.size))
+        org.junit.Assert.assertFalse(buffer.appendChunk(block, block.size))
+        val preview = buffer.preview(6)
+        org.junit.Assert.assertEquals(20, preview.totalBytes)
+        org.junit.Assert.assertTrue(preview.truncated)
+        org.junit.Assert.assertArrayEquals(byteArrayOf(2, 3, 4, 5, 6, 7), preview.bytes)
+        org.junit.Assert.assertEquals(20, buffer.toByteArray().size)
+    }
+
+    @Test
+    fun tenMinutesOfPcmHaveOneLimitEventAndAConstantPreviewWindow() {
+        val buffer = PcmCaptureBuffer()
+        val block = ByteArray(32_000)
+        repeat(599) { org.junit.Assert.assertFalse(buffer.appendChunk(block, block.size)) }
+        org.junit.Assert.assertTrue(buffer.appendChunk(block, block.size))
+        org.junit.Assert.assertFalse(buffer.appendChunk(block, block.size))
+        val preview = buffer.preview(384_000)
+        org.junit.Assert.assertEquals(19_200_000, preview.totalBytes)
+        org.junit.Assert.assertEquals(384_000, preview.bytes.size)
+    }
+
 
     @Test
     fun normalizedRmsHandlesSilencePeakAndOddBytes() {

@@ -17,7 +17,7 @@ interface CloudSyncClientApi {
         password: String,
         inviteCode: String? = null,
         deviceName: String = "Android",
-        appVersion: String = "1.0.103",
+        appVersion: String = "1.0.108",
     ): CloudAuthResponse
 
     fun login(
@@ -25,7 +25,7 @@ interface CloudSyncClientApi {
         email: String,
         password: String,
         deviceName: String = "Android",
-        appVersion: String = "1.0.103",
+        appVersion: String = "1.0.108",
     ): CloudAuthResponse
 
     fun logout(baseUrl: String, token: String)
@@ -252,6 +252,7 @@ class CloudSyncClient : CloudSyncClientApi {
                 appliedTranscriptions = applied?.optInt("transcriptions", 0) ?: 0,
                 appliedPreferences = applied?.optBoolean("preferences", false) ?: false,
                 rekeyedVocabularyIds = rekeyed,
+                skippedCrossTenant = applied?.optInt("skippedCrossTenant", 0) ?: 0,
             )
         } finally {
             conn.disconnect()

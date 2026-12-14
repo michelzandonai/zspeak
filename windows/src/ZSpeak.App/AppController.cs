@@ -29,6 +29,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     private readonly AppStateMachine _stateMachine = new();
     private readonly SemaphoreSlim _toggleGate = new(1, 1);
     private readonly StatusOverlay _overlay = new();
+    private readonly System.Windows.Threading.DispatcherTimer _warningTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private CancellationTokenSource? _modelDownload;
     private ParakeetAsrService? _asr;
     private WasapiMicrophoneCapture? _capture;
@@ -45,7 +46,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     public AppController()
     {
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.103";
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.108";
         _cloudAccountStore = new CloudAccountStore(tokenStorage: new DpapiCloudTokenStorage());
         _cloudClient = new CloudSyncClient(appVersion: version);
         _cloudSync = new CloudSyncManager(
@@ -56,6 +57,11 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             () => _settings,
             ApplyRemoteSettingsAsync);
 
+        _warningTimer.Tick += (_, _) =>
+        {
+            _warningTimer.Stop();
+            if (Status == AppStatus.Ready) _overlay.Hide();
+        };
         _cloudSync.StateChanged += OnCloudStateChanged;
         _cloudSync.DataChanged += OnCloudDataChanged;
     }
@@ -86,6 +92,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public string StatusTitle => Status switch
     {
         AppStatus.Loading => "Preparando o zspeak",
+        AppStatus.Ready when SelectedMicrophone is null => "Conecte um microfone",
         AppStatus.Ready => "Pronto para transcrever",
         AppStatus.Recording => "Gravando áudio",
         AppStatus.Transcribing => "Transcrevendo localmente",
@@ -95,14 +102,27 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public string StatusChip => Status switch
     {
         AppStatus.Loading => "CARREGANDO",
+        AppStatus.Ready when SelectedMicrophone is null => "SEM MICROFONE",
         AppStatus.Ready => "PRONTO",
         AppStatus.Recording => "AO VIVO",
         AppStatus.Transcribing => "PROCESSANDO",
         _ => "ERRO"
     };
 
+    public string StatusSymbol => Status switch
+    {
+        AppStatus.Ready when SelectedMicrophone is not null => "\uE73E",
+        AppStatus.Recording => "\uE720",
+        AppStatus.Loading or AppStatus.Transcribing => "\uE895",
+        _ => "\uE7BA"
+    };
+
+    public Visibility RetryVisibility => Status == AppStatus.Error || (Status == AppStatus.Ready && SelectedMicrophone is null)
+        ? Visibility.Visible : Visibility.Collapsed;
+
     public System.Windows.Media.Brush StatusBrush => Status switch
     {
+        AppStatus.Ready when SelectedMicrophone is null => new SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 168, 61)),
         AppStatus.Ready => new SolidColorBrush(System.Windows.Media.Color.FromRgb(84, 209, 158)),
         AppStatus.Recording or AppStatus.Error => new SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 77, 82)),
         AppStatus.Transcribing => new SolidColorBrush(System.Windows.Media.Color.FromRgb(89, 199, 237)),
@@ -122,8 +142,11 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         ? $"{item.CreatedAt.LocalDateTime:dd/MM/yyyy · HH:mm} · {item.AudioSeconds:F1}s de áudio · RTF {item.RealTimeFactor:F2}"
         : string.Empty;
     public string MicrophoneSummary => SelectedMicrophone?.Name ?? "Não encontrado";
-    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.103"}";
-    public string HistoryRetentionSummary => $"{_settings.HistoryRetentionLimit} textos · {_settings.AudioRetentionLimit} WAVs";
+    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.108"}";
+    public string HistoryRetentionSummary => $"{_settings.HistoryRetentionLimit:N0} textos · {_settings.AudioRetentionLimit:N0} áudios";
+    public string AudioRetentionDescription => _settings.SaveHistoryAudio
+        ? $"Mantém até {_settings.AudioRetentionLimit:N0} áudios recentes neste computador para transcrever novamente."
+        : "As próximas gravações serão salvas apenas como texto.";
 
     // Estado de Conta e Cloud Sync
     public string CloudBaseUrl
@@ -151,10 +174,10 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         {
             if (_cloudSync.IsSyncing) return "Sincronizando…";
             if (_cloudSync.SessionExpired) return "Sessão expirada — entre novamente";
-            if (!_cloudSync.IsAuthenticated) return "Desconectado (100% local)";
+            if (!_cloudSync.IsAuthenticated) return "Desconectado";
             var parsed = CloudTimestamp.ParseOrNull(_cloudSync.LastSyncAt);
             return parsed is { } dt
-                ? $"Último sync: {dt.LocalDateTime:dd/MM/yyyy · HH:mm}"
+                ? $"Última sincronização em {dt.LocalDateTime:dd/MM/yyyy · HH:mm}"
                 : "Sincronização pendente";
         }
     }
@@ -170,12 +193,24 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public Visibility CloudFeedbackVisibility => string.IsNullOrWhiteSpace(CloudFeedbackMessage) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility CloudSessionsVisibility => CloudSessions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     public string HistoryScopeSubtitle => IsCloudAuthenticated
-        ? "Textos sincronizados com sua conta · WAVs ficam apenas neste PC"
-        : "Transcrições e WAVs salvos apenas neste computador";
-    public string OverviewHistorySubtitle => IsCloudAuthenticated ? "Nuvem ativa" : "Só neste PC";
+        ? "O histórico de textos é sincronizado com a conta. Os áudios ficam neste computador."
+        : "O histórico está neste computador. Ao entrar na conta, você pode sincronizar os textos.";
+    public string OverviewHistorySubtitle => IsCloudAuthenticated ? "Conta conectada" : "Sem sincronização";
     public string OverviewPrivacySummary => IsCloudAuthenticated
-        ? "ASR local · textos na nuvem · WAVs nunca saem do PC"
-        : "Áudio e texto nunca saem do PC";
+        ? "Áudio local · textos sincronizados"
+        : "Áudio local · sincronização inativa";
+    public string LogoutWarning
+    {
+        get
+        {
+            var pending = _historyStore.DirtyIds.Count + _vocabularyStore.DirtyIds.Count;
+            var notice = pending > 0 || _cloudAccountStore.PreferencesDirty
+                ? "Há alterações pendentes. Elas ficam reservadas para esta conta até você entrar novamente.\n\n"
+                : string.Empty;
+            return notice + "O histórico de textos e o vocabulário desta conta deixarão de aparecer neste PC. "
+                + "Os arquivos de áudio locais serão mantidos. Deseja sair?";
+        }
+    }
 
     public MicrophoneDevice? SelectedMicrophone
     {
@@ -238,7 +273,15 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public bool SoundFeedback { get => _settings.SoundFeedback; set => SetSetting(value, _settings.SoundFeedback, s => s with { SoundFeedback = value }, syncPreference: true); }
     public bool ShowLatency { get => _settings.ShowLatency; set => SetSetting(value, _settings.ShowLatency, s => s with { ShowLatency = value }, syncPreference: true); }
     public bool EscapeCancelsRecording { get => _settings.EscapeCancelsRecording; set => SetSetting(value, _settings.EscapeCancelsRecording, s => s with { EscapeCancelsRecording = value }); }
-    public bool SaveHistoryAudio { get => _settings.SaveHistoryAudio; set => SetSetting(value, _settings.SaveHistoryAudio, s => s with { SaveHistoryAudio = value }); }
+    public bool SaveHistoryAudio
+    {
+        get => _settings.SaveHistoryAudio;
+        set
+        {
+            SetSetting(value, _settings.SaveHistoryAudio, s => s with { SaveHistoryAudio = value });
+            OnPropertyChanged(nameof(AudioRetentionDescription));
+        }
+    }
 
     public bool LaunchAtStartup
     {
@@ -315,7 +358,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         _asr = await Task.Run(() => new ParakeetAsrService(model), _modelDownload.Token);
         Status = AppStatus.Ready;
         StatusMessage = Microphones.Count == 0
-            ? "Modelo pronto; nenhum microfone ativo foi encontrado."
+            ? "O modelo está pronto. Conecte o microfone e tente novamente."
             : "Pronto — Ctrl+Alt+Espaço inicia a gravação.";
     }
 
@@ -336,6 +379,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         if (_asr is null) throw new InvalidOperationException("O modelo local ainda não está pronto.");
         if (SelectedMicrophone is null) throw new InvalidOperationException("Nenhum microfone ativo foi encontrado.");
 
+        _warningTimer.Stop();
         _targetWindow = TextInserter.CaptureForegroundWindow();
         _capture = new WasapiMicrophoneCapture();
         _capture.LevelChanged += OnCaptureLevelChanged;
@@ -374,7 +418,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         if (samples.Length < 1_600)
         {
             Status = AppStatus.Ready;
-            StatusMessage = "Gravação curta demais; nenhum texto foi inserido.";
+            StatusMessage = "A gravação foi curta demais para gerar texto.";
             _overlay.Hide();
             return;
         }
@@ -393,32 +437,61 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
                 capitalizeSentences: !isDevContext,
                 protectedLowercaseTerms: _vocabularyStore.GetProtectedLowercaseTerms(contexts));
 
-            await _historyStore.AddRecordAsync(
-                text: text,
-                audioSeconds: result.AudioDuration.TotalSeconds,
-                inferenceSeconds: result.InferenceDuration.TotalSeconds,
-                samples: samples,
-                saveAudio: _settings.SaveHistoryAudio,
-                targetAppName: targetTitle);
-            RefreshHistoryCollection();
+            var delivery = await TranscriptionDelivery.RunAsync(
+                async () =>
+                {
+                    if (!_settings.AutoPaste)
+                    {
+                        await TextInserter.CopyAsync(text);
+                        return ClipboardDelivery.Copied;
+                    }
 
-            if (_settings.AutoPaste)
+                    var paste = await TextInserter.CopyAndPasteAsync(text, _targetWindow);
+                    return paste.InputSent ? ClipboardDelivery.PasteRequested : ClipboardDelivery.PasteUnavailable;
+                },
+                () => _historyStore.AddRecordAsync(
+                    text: text,
+                    audioSeconds: result.AudioDuration.TotalSeconds,
+                    inferenceSeconds: result.InferenceDuration.TotalSeconds,
+                    samples: samples,
+                    saveAudio: _settings.SaveHistoryAudio,
+                    targetAppName: targetTitle));
+            if (delivery.HistorySaved) RefreshHistoryCollection();
+            Status = AppStatus.Ready;
+            StatusMessage = DescribeDelivery(delivery);
+            if (delivery.NeedsRecovery)
             {
-                var paste = await TextInserter.CopyAndPasteAsync(text, _targetWindow);
-                StatusMessage = paste.InputSent
-                    ? "Transcrição inserida; o texto também está no clipboard."
-                    : "Não foi possível enviar Ctrl+V; o texto permanece no clipboard.";
+                _overlay.Hide();
+                MainWindow.ShowUnsentTranscription(text);
+            }
+            else if (delivery.HasWarning && _settings.ShowOverlay)
+            {
+                _overlay.ShowError(StatusMessage);
+                _warningTimer.Start();
             }
             else
             {
-                await TextInserter.CopyAsync(text);
-                StatusMessage = "Transcrição copiada para o clipboard.";
+                _overlay.Hide();
             }
+            return;
         }
-        else StatusMessage = "Nenhuma fala foi reconhecida.";
 
+        StatusMessage = "Nenhuma fala foi reconhecida.";
         Status = AppStatus.Ready;
         _overlay.Hide();
+    }
+
+    private static string DescribeDelivery(TranscriptionDeliveryResult result)
+    {
+        if (result.NeedsRecovery) return "Não foi possível copiar nem salvar. Recupere o texto na janela aberta.";
+        if (result.Clipboard == ClipboardDelivery.Failed) return "Não foi possível copiar. O texto foi salvo no Histórico.";
+        var message = result.Clipboard switch
+        {
+            ClipboardDelivery.PasteRequested => "Texto copiado e Ctrl+V enviado ao aplicativo.",
+            ClipboardDelivery.PasteUnavailable => "Texto copiado. Use Ctrl+V no aplicativo de destino.",
+            _ => "Texto copiado para a área de transferência."
+        };
+        return result.HistorySaved ? message : message + " Não foi possível salvar no Histórico.";
     }
 
     public async Task RetranscribeHistoryAsync(TranscriptionRecord record)
@@ -440,7 +513,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         {
             if (Status != AppStatus.Ready) return;
             Status = AppStatus.Transcribing;
-            StatusMessage = "Re-transcrevendo áudio com o vocabulário atual…";
+            StatusMessage = "Transcrevendo novamente com o vocabulário atual…";
             var isDev = FocusedAppContext.IsDevApp(null, record.TargetAppName, _settings.CustomDevProcesses);
             var contexts = isDev
                 ? new HashSet<VocabularyEntryContext> { VocabularyEntryContext.Global, VocabularyEntryContext.Dev }
@@ -454,12 +527,12 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
                 capitalizeSentences: !isDev);
             RefreshHistoryCollection();
             Status = AppStatus.Ready;
-            StatusMessage = "Registro re-transcrito com o vocabulário atual.";
+            StatusMessage = "Texto atualizado com o vocabulário atual.";
         }
         catch (Exception exception)
         {
             Status = AppStatus.Ready;
-            StatusMessage = $"Falha ao re-transcrever: {exception.Message}";
+            StatusMessage = $"Não foi possível transcrever novamente. {exception.Message}";
         }
         finally
         {
@@ -625,7 +698,11 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             RefreshCloudSessionsCollection();
             RefreshHistoryCollection();
             RefreshVocabularyCollection();
-            _cloudFeedbackMessage = "Sessão encerrada. Arquivos de áudio locais foram preservados.";
+            _cloudFeedbackMessage = "Você saiu da conta. Os arquivos de áudio foram mantidos neste PC.";
+        }
+        catch (Exception)
+        {
+            _cloudErrorMessage = "Não foi possível concluir a saída com segurança. Verifique o armazenamento deste PC e tente novamente.";
         }
         finally
         {
@@ -778,6 +855,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     {
         OnPropertyChanged(nameof(Status)); OnPropertyChanged(nameof(StatusTitle)); OnPropertyChanged(nameof(StatusChip));
         OnPropertyChanged(nameof(StatusBrush)); OnPropertyChanged(nameof(CanSelectMicrophone));
+        OnPropertyChanged(nameof(StatusSymbol)); OnPropertyChanged(nameof(RetryVisibility));
     }
 
     private void NotifySettings()
@@ -786,6 +864,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(UseSystemMicrophone)); OnPropertyChanged(nameof(AutoPaste)); OnPropertyChanged(nameof(InsertionMode)); OnPropertyChanged(nameof(ShowOverlay));
         OnPropertyChanged(nameof(SoundFeedback)); OnPropertyChanged(nameof(ShowLatency)); OnPropertyChanged(nameof(EscapeCancelsRecording));
         OnPropertyChanged(nameof(SaveHistoryAudio)); OnPropertyChanged(nameof(HistoryRetentionSummary));
+        OnPropertyChanged(nameof(AudioRetentionDescription));
         OnPropertyChanged(nameof(LaunchAtStartup));
     }
 
@@ -836,6 +915,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     private void DisposeRuntime()
     {
+        _warningTimer.Stop();
+        _overlay.Hide();
         DisposeEscapeHotkey();
         _hotkey?.Dispose(); _hotkey = null;
         _capture?.Dispose(); _capture = null;
@@ -858,7 +939,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
                 capture.Dispose();
             }
             Status = AppStatus.Ready;
-            StatusMessage = "Gravação cancelada; clipboard e histórico não foram alterados.";
+            StatusMessage = "Gravação cancelada. A área de transferência e o histórico continuam iguais.";
             _overlay.Hide();
         }
         catch (Exception exception) { SetFatalError(exception.Message); }

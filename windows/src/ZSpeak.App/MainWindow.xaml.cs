@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using ZSpeak.Core.Cloud;
 using ZSpeak.Core.Models;
+using ZSpeak.Platform.Win32;
 
 namespace ZSpeak.App;
 
@@ -77,12 +78,104 @@ public partial class MainWindow : Window
     private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
-    private void CopyHistory_Click(object sender, RoutedEventArgs e)
+    private async void RetryInitialization_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is System.Windows.Controls.Button { CommandParameter: TranscriptionRecord record })
+        if (_controller.RetryVisibility != Visibility.Visible) return;
+        try
         {
-            System.Windows.Clipboard.SetText(record.Text);
+            await _controller.InitializeAsync();
         }
+        catch (OperationCanceledException)
+        {
+            _controller.SetFatalError("Download cancelado. Tente novamente quando quiser.");
+        }
+        catch (Exception exception)
+        {
+            _controller.SetFatalError(exception.Message);
+        }
+    }
+
+    private async void CopyHistory_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button { CommandParameter: TranscriptionRecord record }) return;
+        try
+        {
+            await TextInserter.CopyAsync(record.Text);
+        }
+        catch (Exception)
+        {
+            System.Windows.MessageBox.Show(this,
+                "A área de transferência está ocupada. O texto continua no histórico. Tente copiar novamente.",
+                "Não foi possível copiar", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    // Última saída quando nem a área de transferência nem o disco aceitam o
+    // texto. A janela não depende das configurações estarem abertas.
+    internal static void ShowUnsentTranscription(string text)
+    {
+        var content = new System.Windows.Controls.StackPanel { Margin = new Thickness(20) };
+        var explanation = new TextBlock
+        {
+            Text = "Não foi possível copiar nem salvar no histórico. Guarde o texto antes de fechar esta janela.",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        var transcript = new System.Windows.Controls.TextBox
+        {
+            Text = text,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Height = 210,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        System.Windows.Automation.AutomationProperties.SetName(transcript, "Transcrição para recuperar");
+        var copy = new System.Windows.Controls.Button
+        {
+            Content = "Tentar copiar novamente",
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right
+        };
+        content.Children.Add(explanation);
+        content.Children.Add(transcript);
+        content.Children.Add(copy);
+        var recovery = new Window
+        {
+            Title = "Recupere sua transcrição",
+            Content = content,
+            Width = 540,
+            MinWidth = 360,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen
+        };
+        var copied = false;
+        copy.Click += async (_, _) =>
+        {
+            copy.IsEnabled = false;
+            try
+            {
+                await TextInserter.CopyAsync(text);
+                copied = true;
+                explanation.Text = "Texto copiado. Cole no aplicativo de destino com Ctrl+V.";
+            }
+            catch (Exception)
+            {
+                explanation.Text = "Ainda não foi possível copiar. Selecione o texto e arraste-o até o aplicativo de destino.";
+            }
+            finally { copy.IsEnabled = true; }
+        };
+        recovery.Loaded += (_, _) => { transcript.Focus(); transcript.SelectAll(); };
+        recovery.Closing += (_, args) =>
+        {
+            if (!copied)
+            {
+                args.Cancel = System.Windows.MessageBox.Show(recovery,
+                    "Esta é a única cópia disponível no zspeak. Fechar mesmo assim?",
+                    "Descartar transcrição?", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                    != MessageBoxResult.Yes;
+            }
+        };
+        recovery.ShowDialog();
     }
 
     private async void RetranscribeHistory_Click(object sender, RoutedEventArgs e)
@@ -148,8 +241,11 @@ public partial class MainWindow : Window
         }
 
         var answer = System.Windows.MessageBox.Show(
-            "Apagar todo o histórico local? Esta ação não pode ser desfeita.",
-            "zspeak", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Warning);
+            this,
+            _controller.IsCloudAuthenticated
+                ? "Apagar os textos e áudios do histórico? A exclusão dos textos também será sincronizada com a conta."
+                : "Apagar os textos e os áudios do histórico deste computador? Esta ação não pode ser desfeita.",
+            "Apagar histórico?", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
         if (answer == System.Windows.MessageBoxResult.Yes)
         {
             await _controller.ClearHistoryAsync();
@@ -236,10 +332,9 @@ public partial class MainWindow : Window
     private async void CloudLogout_Click(object sender, RoutedEventArgs e)
     {
         var answer = System.Windows.MessageBox.Show(
-            "Os registros sincronizados serão removidos deste computador para isolar sua conta. Arquivos de áudio WAV e backups locais não são apagados.",
+            this, _controller.LogoutWarning,
             "Sair da conta neste PC?",
-            System.Windows.MessageBoxButton.YesNo,
-            System.Windows.MessageBoxImage.Question);
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
         if (answer == System.Windows.MessageBoxResult.Yes)
         {
             await _controller.LogoutCloudAsync();

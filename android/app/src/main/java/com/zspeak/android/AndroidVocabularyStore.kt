@@ -13,7 +13,7 @@ import java.util.UUID
 class AndroidVocabularyStore(
     directory: File,
 ) {
-    private val lock = Any()
+    private val lock = CloudAuthStore.localDataLock
     private val vocabFile = File(directory, "vocabulary.json")
 
     fun activeEntries(): List<CloudVocabularyItem> = synchronized(lock) {
@@ -121,7 +121,8 @@ class AndroidVocabularyStore(
             if (idxById >= 0) {
                 val local = records[idxById]
                 val localUpdated = CloudIsoTime.parseEpochSeconds(local.updatedAt) ?: 0.0
-                if (remoteUpdated >= localUpdated) {
+                if (remoteUpdated > localUpdated ||
+                    (remoteUpdated == localUpdated && (local.deletedAt == null || remote.deletedAt != null))) {
                     val normalizedRemote = remote.copy(id = remoteId)
                     if (local != normalizedRemote) {
                         records[idxById] = normalizedRemote
@@ -189,15 +190,7 @@ class AndroidVocabularyStore(
         for (item in items) {
             array.put(item.toJson())
         }
-        val tmp = File(vocabFile.parentFile, "${vocabFile.name}.tmp")
-        runCatching {
-            tmp.writeText(array.toString())
-            if (vocabFile.exists()) vocabFile.delete()
-            if (!tmp.renameTo(vocabFile)) {
-                tmp.copyTo(vocabFile, overwrite = true)
-                tmp.delete()
-            }
-        }
+        atomicWrite(vocabFile, array.toString().toByteArray())
     }
 
     companion object {

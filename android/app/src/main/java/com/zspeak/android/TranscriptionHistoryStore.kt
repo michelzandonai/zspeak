@@ -50,10 +50,12 @@ object SubmitActionResolver {
  * Persistência local do histórico de transcrições do teclado Android ordenada do mais novo ao mais antigo.
  */
 class TranscriptionHistoryStore(
-    directory: File,
+    internal val directory: File,
     private val maxItems: Int = 500,
+    private val pendingIds: () -> Set<String> = { emptySet() },
 ) {
-    private val lock = Any()
+    // O teclado e a tela principal podem atualizar o mesmo arquivo simultaneamente.
+    private val lock = CloudAuthStore.localDataLock
     private val historyFile = File(directory, "transcription_history.json")
     private val safeMaxItems = maxOf(1, maxItems)
 
@@ -100,8 +102,7 @@ class TranscriptionHistoryStore(
         synchronized(lock) {
             val existing = loadLocked()
             val merged = mergeUniqueNewestFirst(existing, listOf(incoming))
-            val capped = if (merged.size > safeMaxItems) merged.take(safeMaxItems) else merged
-            saveLocked(capped)
+            saveLocked(retainPending(merged))
         }
         return effectiveId
     }
@@ -197,8 +198,7 @@ class TranscriptionHistoryStore(
         synchronized(lock) {
             val existing = loadLocked()
             val merged = mergeUniqueNewestFirst(existing, mapped)
-            val capped = if (merged.size > safeMaxItems) merged.take(safeMaxItems) else merged
-            saveLocked(capped)
+            saveLocked(retainPending(merged))
         }
     }
 
@@ -273,40 +273,50 @@ class TranscriptionHistoryStore(
             }
             array.put(obj)
         }
-        val tmp = File(historyFile.parentFile, "${historyFile.name}.tmp")
-        runCatching {
-            tmp.writeText(array.toString())
-            if (historyFile.exists()) {
-                historyFile.delete()
-            }
-            if (!tmp.renameTo(historyFile)) {
-                tmp.copyTo(historyFile, overwrite = true)
-                tmp.delete()
-            }
-        }
+        atomicWrite(historyFile, array.toString().toByteArray())
+    }
+
+    private fun retainPending(items: List<TranscriptionHistoryItem>): List<TranscriptionHistoryItem> {
+        if (items.size <= safeMaxItems) return items
+        val protected = pendingIds()
+        return items.filterIndexed { index, item -> index < safeMaxItems || item.id.lowercase() in protected }
     }
 
     companion object {
+        private val whitespace = Regex("\\s+")
+
         fun mergeUniqueNewestFirst(
             existing: List<TranscriptionHistoryItem>,
             incoming: List<TranscriptionHistoryItem>,
         ): List<TranscriptionHistoryItem> {
             val result = ArrayList<TranscriptionHistoryItem>(existing.size + incoming.size)
-            for (candidate in existing + incoming) {
-                val candidateNorm = normalizeForDedup(candidate.text)
-                if (candidateNorm.isEmpty() && candidate.deletedAtEpochSeconds == null) continue
-
-                val dupIndex = result.indexOfFirst { item ->
-                    item.id.equals(candidate.id, ignoreCase = true) ||
-                        (candidateNorm.isNotEmpty() &&
-                            normalizeForDedup(item.text) == candidateNorm &&
-                            abs(item.timestampEpochSeconds - candidate.timestampEpochSeconds) <= 15.0)
-                }
-                if (dupIndex >= 0) {
-                    result[dupIndex] = preferRicherItem(result[dupIndex], candidate)
+            val idIndex = hashMapOf<String, Int>()
+            val textIndex = hashMapOf<String, MutableSet<Int>>()
+            val normalized = mutableListOf<String>()
+            for (candidate in existing.asSequence() + incoming.asSequence()) {
+                val key = candidate.id.lowercase()
+                val text = normalizeForDedup(candidate.text)
+                if (text.isEmpty() && candidate.deletedAtEpochSeconds == null) continue
+                // Uma exclusão só vale para o ID exato. Uma fala repetida é independente.
+                val duplicate = idIndex[key] ?: if (candidate.deletedAtEpochSeconds == null) {
+                    textIndex[text]?.firstOrNull {
+                        abs(result[it].timestampEpochSeconds - candidate.timestampEpochSeconds) <= 15.0
+                    }
+                } else null
+                val index = duplicate ?: result.size
+                if (duplicate != null) {
+                    val previous = result[index]
+                    if (preferRicherItem(previous, candidate) === previous) continue
+                    idIndex.remove(previous.id.lowercase())
+                    textIndex[normalized[index]]?.remove(index)
+                    result[index] = candidate
+                    normalized[index] = text
                 } else {
                     result.add(candidate)
+                    normalized.add(text)
                 }
+                idIndex[key] = index
+                if (candidate.deletedAtEpochSeconds == null) textIndex.getOrPut(text) { linkedSetOf() }.add(index)
             }
             return result.sortedWith(
                 compareByDescending<TranscriptionHistoryItem> { it.timestampEpochSeconds }
@@ -315,7 +325,7 @@ class TranscriptionHistoryStore(
         }
 
         private fun normalizeForDedup(text: String): String =
-            text.trim().replace(Regex("\\s+"), " ").lowercase()
+            text.trim().replace(whitespace, " ").lowercase()
 
         private fun preferRicherItem(
             a: TranscriptionHistoryItem,
@@ -323,11 +333,10 @@ class TranscriptionHistoryStore(
         ): TranscriptionHistoryItem {
             val updatedA = a.updatedAtEpochSeconds ?: a.timestampEpochSeconds
             val updatedB = b.updatedAtEpochSeconds ?: b.timestampEpochSeconds
-            if ((a.deletedAtEpochSeconds != null || b.deletedAtEpochSeconds != null) && updatedB >= updatedA) {
-                return b
-            }
-            if (a.deletedAtEpochSeconds != null && b.deletedAtEpochSeconds == null && updatedA > updatedB) {
-                return a
+            if (a.id.equals(b.id, ignoreCase = true)) {
+                if (updatedA != updatedB) return if (updatedA > updatedB) a else b
+                if (a.deletedAtEpochSeconds != null) return a
+                if (b.deletedAtEpochSeconds != null) return b
             }
             val scoreA = (if (a.processingMs != null) 2 else 0) +
                 (if (a.durationSeconds != null) 1 else 0) +

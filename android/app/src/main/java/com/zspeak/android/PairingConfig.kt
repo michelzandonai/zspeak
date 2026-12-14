@@ -16,6 +16,17 @@ data class PairingConfig(
     val normalizedBaseUrl: String = normalizeBaseUrl(baseUrl)
     val cleanToken: String = token.trim()
 
+    /** Não mostra credenciais, caminho, parâmetros ou fragmento no aviso de transmissão. */
+    val audioDestination: String
+        get() {
+            val uri = runCatching { URI(normalizedBaseUrl) }.getOrNull() ?: return "o servidor pareado"
+            val host = uri.host ?: return "o servidor pareado"
+            return if (uri.port >= 0) "$host:${uri.port}" else host
+        }
+
+    val displayOrigin: String
+        get() = normalizedBaseUrl.substringBefore("://") + "://" + audioDestination
+
     val isValid: Boolean
         get() {
             if (cleanToken.isEmpty()) return false

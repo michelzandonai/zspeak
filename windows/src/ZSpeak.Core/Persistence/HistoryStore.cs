@@ -44,6 +44,7 @@ public sealed class HistoryStore
     private volatile HashSet<Guid> _dirtyIdsSnapshot = new();
 
     public event Action? LocalMutation;
+    internal Func<bool>? HasCloudOwner { get; set; }
 
     public int MaxTextRecords { get; set; } = DefaultMaxTextRecords;
     public int MaxAudioFiles { get; set; } = DefaultMaxAudioFiles;
@@ -112,7 +113,7 @@ public sealed class HistoryStore
             }
 
             _records.Sort(static (a, b) => b.CreatedAt.CompareTo(a.CreatedAt));
-            if (ApplyRetentionUnlocked())
+            if (ApplyRetentionUnlocked(preserveDirty: true))
             {
                 needsSave = true;
             }
@@ -185,7 +186,7 @@ public sealed class HistoryStore
             _records.Insert(0, record);
             _records.Sort(static (a, b) => b.CreatedAt.CompareTo(a.CreatedAt));
             _dirtyIds.Add(record.Id);
-            ApplyRetentionUnlocked();
+            ApplyRetentionUnlocked(preserveDirty: HasCloudOwner?.Invoke() == true);
             await SaveUnlockedAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -375,9 +376,9 @@ public sealed class HistoryStore
                 _tombstones.RemoveAll(t => t.Id == id);
                 _tombstones.Add(record with { AudioFileName = null, UpdatedAt = now, DeletedAt = now });
                 _dirtyIds.Add(id);
+                await SaveUnlockedAsync(cancellationToken).ConfigureAwait(false);
                 TryDeleteAudioFile(record.AudioFileName);
                 removed = true;
-                await SaveUnlockedAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         finally
@@ -429,7 +430,7 @@ public sealed class HistoryStore
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (ApplyRetentionUnlocked())
+            if (ApplyRetentionUnlocked(preserveDirty: HasCloudOwner?.Invoke() == true))
             {
                 await SaveUnlockedAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -519,9 +520,19 @@ public sealed class HistoryStore
         }
     }
 
-    public async Task<bool> ApplyRemoteRecordsAsync(
+    internal Task RestorePendingAsync(IReadOnlyList<CloudTranscriptionDto> items,
+        IReadOnlySet<Guid> audioIds, CancellationToken cancellationToken) =>
+        MergeRecordsAsync(items, audioIds, cancellationToken);
+
+    public Task<bool> ApplyRemoteRecordsAsync(
         IReadOnlyList<CloudTranscriptionDto> remoteItems,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        MergeRecordsAsync(remoteItems, null, cancellationToken);
+
+    private async Task<bool> MergeRecordsAsync(
+        IReadOnlyList<CloudTranscriptionDto> remoteItems,
+        IReadOnlySet<Guid>? restoredAudioIds,
+        CancellationToken cancellationToken)
     {
         if (remoteItems.Count == 0)
         {
@@ -539,9 +550,12 @@ public sealed class HistoryStore
                     continue;
                 }
 
-                var recordedAt = CloudTimestamp.ParseOrDefault(remote.RecordedAt, DateTimeOffset.UtcNow);
-                var updatedAt = CloudTimestamp.ParseOrNull(remote.UpdatedAt) ?? recordedAt;
+                if (CloudTimestamp.ParseOrNull(remote.RecordedAt) is not { } recordedAt ||
+                    CloudTimestamp.ParseOrNull(remote.UpdatedAt) is not { } updatedAt) continue;
                 var deletedAt = CloudTimestamp.ParseOrNull(remote.DeletedAt);
+                if (remote.DeletedAt is not null && deletedAt is null) continue;
+                if (deletedAt is null && _tombstones.Any(t => t.Id == remoteId && t.UpdatedAt >= updatedAt))
+                    continue;
                 var sourceRecordId = Guid.TryParse(remote.SourceRecordId, out var src) ? src : (Guid?)null;
                 var inferenceSeconds = remote.ProcessingMs is { } ms ? ms / 1000d : 0d;
 
@@ -637,13 +651,37 @@ public sealed class HistoryStore
                     changed = true;
                 }
 
-                _tombstones.RemoveAll(t => t.Id == remoteId);
+                if (_tombstones.RemoveAll(t => t.Id == remoteId) > 0) _dirtyIds.Remove(remoteId);
+            }
+
+            // A restauração e o corte de histórico compartilham a mesma trava. Assim,
+            // nem a primeira página remota pode apagar um ditado ainda não confirmado.
+            if (restoredAudioIds is not null)
+            {
+                var restoredIds = new HashSet<Guid>();
+                foreach (var item in remoteItems)
+                {
+                    if (!Guid.TryParse(item.Id, out var id)) throw new InvalidDataException("ID de ditado inválido.");
+                    restoredIds.Add(id);
+                }
+                if (!restoredIds.IsSubsetOf(_records.Select(r => r.Id).Concat(_tombstones.Select(t => t.Id))))
+                    throw new InvalidDataException("Não foi possível recuperar todos os ditados pendentes.");
+                _dirtyIds.UnionWith(restoredIds);
+                for (var index = 0; index < _records.Count; index++)
+                {
+                    var id = _records[index].Id;
+                    if (!restoredIds.Contains(id) || !restoredAudioIds.Contains(id)) continue;
+                    var file = $"{id:D}.wav";
+                    if (File.Exists(Path.Combine(_audioDirectory, file)))
+                        _records[index] = _records[index] with { AudioFileName = file };
+                }
+                changed = true;
             }
 
             if (changed)
             {
                 _records.Sort(static (a, b) => b.CreatedAt.CompareTo(a.CreatedAt));
-                ApplyRetentionUnlocked();
+                ApplyRetentionUnlocked(preserveDirty: true);
                 await SaveUnlockedAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -678,18 +716,26 @@ public sealed class HistoryStore
     /// 1) Limite de textos (padrão 1.000): remove registros mais antigos e seus WAVs.
     /// 2) Limite de WAVs (padrão 100): mantém os textos antigos, removendo apenas os WAVs excedentes.
     /// </summary>
-    private bool ApplyRetentionUnlocked()
+    private bool ApplyRetentionUnlocked(bool preserveDirty = false)
     {
         var mutated = false;
 
         if (MaxTextRecords > 0 && _records.Count > MaxTextRecords)
         {
+            var keep = MaxTextRecords;
             for (var i = MaxTextRecords; i < _records.Count; i++)
             {
-                TryDeleteAudioFile(_records[i].AudioFileName);
+                var record = _records[i];
+                if (preserveDirty && _dirtyIds.Contains(record.Id))
+                {
+                    _records[keep++] = record;
+                    continue;
+                }
+                TryDeleteAudioFile(record.AudioFileName);
+                _dirtyIds.Remove(record.Id);
+                mutated = true;
             }
-            _records.RemoveRange(MaxTextRecords, _records.Count - MaxTextRecords);
-            mutated = true;
+            if (keep < _records.Count) _records.RemoveRange(keep, _records.Count - keep);
         }
 
         if (MaxAudioFiles > 0)
@@ -704,7 +750,7 @@ public sealed class HistoryStore
                 }
 
                 keptAudioCount++;
-                if (keptAudioCount > MaxAudioFiles)
+                if (keptAudioCount > MaxAudioFiles && !(preserveDirty && _dirtyIds.Contains(record.Id)))
                 {
                     TryDeleteAudioFile(record.AudioFileName);
                     _records[i] = record with { AudioFileName = null };

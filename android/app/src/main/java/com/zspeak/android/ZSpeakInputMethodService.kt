@@ -104,6 +104,11 @@ class ZSpeakInputMethodService : InputMethodService() {
     private var stagedDraftText: String = ""
     private var finishAction: FinishAction = FinishAction.PASTE_ONLY
     private var isInputViewVisible: Boolean = false
+    private var editorGeneration = 0L
+    private var recordingEditor: Long? = null
+    private var recordingOwner: String? = null
+    private var pendingRequestId: String? = null
+    private var recordingSourceApp = "Android"
     private var recordingStartedElapsedMs: Long = 0L
     private var floatingOverlay: FloatingRecordingOverlay? = null
 
@@ -187,8 +192,9 @@ class ZSpeakInputMethodService : InputMethodService() {
         super.onCreate()
         store = PairingStore(this)
         cloudAuthStore = CloudAuthStore(this)
-        retryStore = PendingAudioRetryStore(filesDir)
-        historyStore = TranscriptionHistoryStore(filesDir)
+        retryStore = PendingAudioRetryStore(filesDir) { cloudAuthStore.localOwner }
+        runCatching { retryStore.migrateLegacyAudio() }
+        historyStore = TranscriptionHistoryStore(filesDir) { cloudAuthStore.dirtyHistoryIds }
         historyStore.seedFromLastTextIfEmpty(store.lastText, store.lastLatencyMs)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         touchSlopPaddingPx = dpToPx(16).toFloat()
@@ -301,6 +307,16 @@ class ZSpeakInputMethodService : InputMethodService() {
         return root
     }
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        editorGeneration++
+    }
+
+    override fun onFinishInput() {
+        editorGeneration++
+        super.onFinishInput()
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         isInputViewVisible = true
@@ -308,6 +324,10 @@ class ZSpeakInputMethodService : InputMethodService() {
         shiftState = ShiftState.OFF
         currentLayer = KeyboardLayer.LETTERS
         renderKeyboardLayer()
+        if (state == State.READY_TO_INSERT && recordingOwner != cloudAuthStore.localOwner) {
+            stagedDraftText = ""
+            state = State.IDLE
+        }
         when (state) {
             State.RECORDING -> {
                 renderState()
@@ -706,8 +726,10 @@ class ZSpeakInputMethodService : InputMethodService() {
 
     private fun confirmInsertDraft(submit: Boolean = false) {
         val text = stagedDraftText.trim()
-        if (text.isNotEmpty()) {
-            insertFormattedText(text, submit = false)
+        if (text.isNotEmpty() && !insertFormattedText(text, submit = false)) {
+            statusMessage = "Selecione o campo e tente colar novamente."
+            renderState()
+            return
         }
         stagedDraftText = ""
         finishAction = FinishAction.PASTE_ONLY
@@ -750,7 +772,18 @@ class ZSpeakInputMethodService : InputMethodService() {
             floatingOverlay?.hide()
 
             requestRecordingAudioFocus()
-            recorder.start { rms ->
+            recordingEditor = editorGeneration
+            recordingOwner = cloudAuthStore.localOwner
+            pendingRequestId = null
+            recordingSourceApp = currentInputEditorInfo?.packageName?.substringAfterLast('.') ?: "Android"
+            recorder.start(onLimitReached = {
+                mainHandler.post {
+                    if (recordingSessionId.get() == session && state == State.RECORDING) {
+                        Toast.makeText(this, "Limite de 10 minutos. Transcrevendo a gravação.", Toast.LENGTH_LONG).show()
+                        stopAndInsert()
+                    }
+                }
+            }) { rms ->
                 voiceRibbon?.pushAudioLevel(rms)
             }
             if (recordingSessionId.get() == session) {
@@ -796,7 +829,7 @@ class ZSpeakInputMethodService : InputMethodService() {
     private fun updateCardTimerText() {
         if (state != State.RECORDING) return
         val elapsed = SystemClock.elapsedRealtime() - recordingStartedElapsedMs
-        txtCardTimer?.text = "● ${FloatingOverlayMath.formatElapsed(elapsed)}"
+        txtCardTimer?.text = "● ${FloatingOverlayMath.formatElapsed(elapsed)} / 10:00"
     }
 
     private fun requestLivePreviewIfReady() {
@@ -804,18 +837,17 @@ class ZSpeakInputMethodService : InputMethodService() {
         if (previewInFlight.get()) return
         val config = store.load() ?: return
 
-        val snapshot = recorder.snapshotForPreview(maxDurationSeconds = PREVIEW_WINDOW_SECONDS)
-        if (snapshot.totalBytes < MIN_PREVIEW_BYTES) return
-        if (snapshot.totalBytes - lastPreviewBytes.get() < PREVIEW_STRIDE_BYTES) return
         if (!previewInFlight.compareAndSet(false, true)) return
         updateIndicators()
-
-        lastPreviewBytes.set(snapshot.totalBytes)
         val mySession = recordingSessionId.get()
-        val sourceApp = currentInputEditorInfo?.packageName?.substringAfterLast('.') ?: "Android"
+        val sourceApp = recordingSourceApp
 
         previewWorker.execute {
             try {
+                val snapshot = recorder.snapshotForPreview(maxDurationSeconds = PREVIEW_WINDOW_SECONDS)
+                if (mySession != recordingSessionId.get() || snapshot.totalBytes < MIN_PREVIEW_BYTES ||
+                    snapshot.totalBytes - lastPreviewBytes.get() < PREVIEW_STRIDE_BYTES) return@execute
+                lastPreviewBytes.set(snapshot.totalBytes)
                 val boostedBytes = PcmAudioMath.normalizeForSpeechPcm16(snapshot.bytes)
                 val result = apiClient.transcribePcm16(
                     config = config,
@@ -838,7 +870,7 @@ class ZSpeakInputMethodService : InputMethodService() {
             } catch (_: Exception) {
                 // Prévia é melhor-esforço; falha transitória não interrompe a gravação.
             } finally {
-                previewInFlight.set(false)
+                if (recordingSessionId.get() == mySession) previewInFlight.set(false)
                 mainHandler.post { updateIndicators() }
             }
         }
@@ -873,18 +905,12 @@ class ZSpeakInputMethodService : InputMethodService() {
             return
         }
 
-        val pcmBytes = PcmAudioMath.normalizeForSpeechPcm16(rawPcmBytes)
-        val reqId = java.util.UUID.randomUUID().toString()
-        retryStore.save(
-            pcmBytes = pcmBytes,
-            requestId = reqId,
-            durationSeconds = PcmAudioMath.durationSeconds(pcmBytes.size),
-        )
         uploadFinalPcm(
             config = config,
-            pcmBytes = pcmBytes,
-            requestId = reqId,
+            pcmBytes = rawPcmBytes,
+            requestId = java.util.UUID.randomUUID().toString(),
             transcribingSession = transcribingSession,
+            prepareAudio = true,
         )
     }
 
@@ -896,25 +922,23 @@ class ZSpeakInputMethodService : InputMethodService() {
             renderState()
             return
         }
-        val pcmBytes = retryStore.load()
-        if (pcmBytes == null || pcmBytes.isEmpty()) {
-            retryStore.clear()
-            renderState()
-            return
-        }
+        val reqId = retryStore.metadata()?.requestId ?: return
+        recordingOwner = cloudAuthStore.localOwner
         finishAction = FinishAction.PASTE_ONLY
         val transcribingSession = recordingSessionId.incrementAndGet()
-        val reqId = retryStore.metadata()?.requestId ?: java.util.UUID.randomUUID().toString()
+        recordingEditor = null
+        recordingSourceApp = "Android"
         uploadFinalPcm(
             config = config,
-            pcmBytes = pcmBytes,
+            pcmBytes = null,
             requestId = reqId,
             transcribingSession = transcribingSession,
         )
     }
 
     private fun discardPendingRetry() {
-        retryStore.clear()
+        if (state == State.ERROR) pendingRequestId?.let { retryStore.clear(it) }
+        pendingRequestId = null
         stagedDraftText = ""
         if (state == State.ERROR || state == State.READY_TO_INSERT) {
             state = if (store.load() == null) State.UNPAIRED else State.IDLE
@@ -925,77 +949,109 @@ class ZSpeakInputMethodService : InputMethodService() {
 
     private fun uploadFinalPcm(
         config: PairingConfig,
-        pcmBytes: ByteArray,
+        pcmBytes: ByteArray?,
         requestId: String,
         transcribingSession: Long,
+        prepareAudio: Boolean = false,
     ) {
         state = State.TRANSCRIBING
         statusMessage = ""
         renderState()
 
-        val sourceApp = currentInputEditorInfo?.packageName?.substringAfterLast('.') ?: "Android"
+        val sourceApp = recordingSourceApp
+        val target = recordingEditor
+        val owner = recordingOwner
+        val queue = PendingAudioRetryStore(filesDir) { owner }
+        pendingRequestId = requestId
         worker.execute {
             try {
+                val audio = if (prepareAudio) {
+                    PcmAudioMath.normalizeForSpeechPcm16(requireNotNull(pcmBytes))
+                } else {
+                    queue.load(requestId) ?: error("Não foi possível ler a gravação. Tente novamente.")
+                }
+                if (recordingSessionId.get() != transcribingSession) {
+                    if (prepareAudio) runCatching { queue.clear(requestId) }
+                    return@execute
+                }
+                if (prepareAudio) queue.save(pcmBytes = audio, requestId = requestId)
+                check(owner == cloudAuthStore.localOwner) { "A conta mudou. O áudio ficou salvo na conta anterior." }
                 val result = apiClient.transcribePcm16(
                     config = config,
-                    pcmBytes = pcmBytes,
+                    pcmBytes = audio,
                     sourceApp = sourceApp,
                     requestId = requestId,
                     mode = "final",
                     deviceId = store.deviceId,
                     deviceName = store.deviceName,
                 )
+                if (recordingSessionId.get() != transcribingSession) {
+                    if (prepareAudio) runCatching { queue.clear(requestId) }
+                    return@execute
+                }
+                val trimmed = result.text.trim()
+                // A colagem não aguarda a leitura e a gravação do histórico;
+                // a leitura de `localOwner` e escrita de `lastText` ficam sob `localDataLock` para evitar corrida na troca de conta.
                 mainHandler.post {
                     if (recordingSessionId.get() != transcribingSession) return@post
-                    retryStore.clear()
-                    val action = finishAction
-                    finishAction = FinishAction.PASTE_ONLY
-                    val trimmed = result.text.trim()
-                    if (trimmed.isNotEmpty()) {
-                        store.lastText = trimmed
-                        store.lastLatencyMs = result.processingMs
-                        val savedHistoryId = historyStore.append(
-                            id = requestId,
-                            text = trimmed,
-                            durationSeconds = result.durationSeconds,
-                            processingMs = result.processingMs,
-                            sourceApp = sourceApp,
-                            deviceName = store.deviceName,
-                            devicePlatform = "android",
-                        )
-                        if (savedHistoryId.isNotEmpty()) {
-                            cloudAuthStore.markHistoryDirty(savedHistoryId)
-                        }
-                        macReachable = true
-                        statusMessage = ""
-                        val canCommitDirectly = isInputViewVisible && currentInputConnection != null
-                        if (canCommitDirectly) {
-                            insertFormattedText(trimmed, submit = false, switchBackOnDone = store.autoSwitchBack)
-                            stagedDraftText = ""
-                            state = State.IDLE
-                            triggerHaptic(btnCardInsert, HapticKind.RECORD_DONE)
-                            renderState()
+                    val sameOwner = synchronized(CloudAuthStore.localDataLock) {
+                        if (owner != cloudAuthStore.localOwner) {
+                            false
                         } else {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("zspeak", trimmed))
-                            stagedDraftText = trimmed
-                            state = State.READY_TO_INSERT
-                            triggerHaptic(btnCardInsert, HapticKind.RECORD_DONE)
-                            renderState()
+                            if (trimmed.isNotEmpty()) {
+                                store.lastText = trimmed
+                                store.lastLatencyMs = result.processingMs
+                            }
+                            true
                         }
+                    }
+                    if (!sameOwner) {
+                        stagedDraftText = ""
+                        state = State.IDLE
+                        renderState()
+                        return@post
+                    }
+                    finishAction = FinishAction.PASTE_ONLY
+                    macReachable = true
+                    if (trimmed.isNotEmpty()) {
+                        val shouldPaste = LiveComposingHelper.canInsertAutomatically(target, editorGeneration, isInputViewVisible)
+                        val inserted = shouldPaste && insertFormattedText(trimmed, submit = false, switchBackOnDone = store.autoSwitchBack)
+                        stagedDraftText = if (inserted) "" else trimmed
+                        state = if (inserted) State.IDLE else State.READY_TO_INSERT
+                        statusMessage = if (inserted) "" else "Confira o destino e toque em colar."
+                        triggerHaptic(btnCardInsert, HapticKind.RECORD_DONE)
                     } else {
                         stagedDraftText = ""
                         state = State.IDLE
                         statusMessage = "Sem fala"
-                        renderState()
                     }
+                    renderState()
+                }
+                // Isola erros de I/O do histórico após o texto já ter sido entregue para nunca reverter a UI para erro nem reter o áudio na fila.
+                synchronized(CloudAuthStore.localDataLock) {
+                    if (owner != cloudAuthStore.localOwner) return@execute
+                    if (trimmed.isNotEmpty()) {
+                        runCatching {
+                            val savedID = historyStore.append(
+                                id = requestId,
+                                text = trimmed,
+                                durationSeconds = result.durationSeconds,
+                                processingMs = result.processingMs,
+                                sourceApp = sourceApp,
+                                deviceName = store.deviceName,
+                                devicePlatform = "android",
+                            )
+                            if (savedID.isNotEmpty()) cloudAuthStore.markHistoryDirty(savedID)
+                        }
+                    }
+                    runCatching { queue.clear(requestId) }
                 }
             } catch (e: Exception) {
                 val message = e.message ?: "Erro no Mac"
-                retryStore.updateError(message)
-                finishAction = FinishAction.PASTE_ONLY
+                runCatching { queue.updateError(message, requestId) }
                 mainHandler.post {
                     if (recordingSessionId.get() != transcribingSession) return@post
+                    finishAction = FinishAction.PASTE_ONLY
                     macReachable = false
                     state = State.ERROR
                     statusMessage = message
@@ -1009,17 +1065,18 @@ class ZSpeakInputMethodService : InputMethodService() {
         rawText: String,
         submit: Boolean,
         switchBackOnDone: Boolean = false,
-    ) {
+    ): Boolean {
         val formattedFinal = LiveComposingHelper.formatForInlineInsert(
             rawText = rawText,
             charBeforeCursor = readCharBeforeCursor(),
         )
-        if (formattedFinal.isNotEmpty()) {
-            currentInputConnection?.commitText(formattedFinal, 1)
-        }
+        if (formattedFinal.isEmpty() ||
+            runCatching { currentInputConnection?.commitText(formattedFinal, 1) }.getOrNull() != true) return false
         if (submit) {
+            val target = editorGeneration
             mainHandler.postDelayed(
                 {
+                    if (!LiveComposingHelper.canInsertAutomatically(target, editorGeneration, isInputViewVisible)) return@postDelayed
                     performSubmitAction()
                     if (switchBackOnDone) {
                         switchKeyboard()
@@ -1030,6 +1087,7 @@ class ZSpeakInputMethodService : InputMethodService() {
         } else if (switchBackOnDone) {
             switchKeyboard()
         }
+        return true
     }
 
     private fun performSubmitAction() {
@@ -1047,9 +1105,16 @@ class ZSpeakInputMethodService : InputMethodService() {
         stopRecordingTimer()
         floatingOverlay?.hide()
         RecordingKeepAliveService.stop(this)
+        val wasTranscribing = state == State.TRANSCRIBING
+        val cancelledRequestId = pendingRequestId
         recordingSessionId.incrementAndGet()
         if (state == State.RECORDING) {
             recorder.cancel()
+        } else if (wasTranscribing && !cancelledRequestId.isNullOrBlank()) {
+            val owner = recordingOwner
+            val queue = PendingAudioRetryStore(filesDir) { owner }
+            pendingRequestId = null
+            worker.execute { runCatching { queue.clear(cancelledRequestId) } }
         }
         abandonRecordingAudioFocus()
         stagedDraftText = ""
@@ -1168,12 +1233,16 @@ class ZSpeakInputMethodService : InputMethodService() {
         } else {
             View.GONE
         }
-        updateRouteIcon(store.load())
+        val config = store.load()
+        updateRouteIcon(config)
 
-        val showHint = state == State.ERROR || state == State.UNPAIRED ||
+        val showDestination = state == State.IDLE && statusMessage.isBlank() && config != null
+        val showHint = showDestination || state == State.ERROR || state == State.UNPAIRED ||
             state == State.NO_MIC_PERMISSION || (state == State.IDLE && statusMessage.isNotBlank())
         if (showHint) {
+            txtErrorHint?.setTextColor(Color.parseColor(if (showDestination) "#93C5FD" else "#FF9F0A"))
             txtErrorHint?.text = when (state) {
+                State.IDLE -> if (showDestination) "Áudio → ${config?.audioDestination}" else statusMessage
                 State.UNPAIRED -> "Parear app"
                 State.NO_MIC_PERMISSION -> "Liberar mic"
                 else -> statusMessage
@@ -1254,7 +1323,7 @@ class ZSpeakInputMethodService : InputMethodService() {
                 txtVoicePreview?.setTextColor(Color.parseColor("#F8FAFC"))
                 txtCardTimer?.visibility = View.GONE
                 txtCardStatus?.visibility = View.VISIBLE
-                txtCardStatus?.text = if (latency != null) "Pronto • $latency ms" else "Pronto para colar"
+                txtCardStatus?.text = statusMessage.ifBlank { if (latency != null) "Pronto • $latency ms" else "Pronto para colar" }
                 txtCardStatus?.setTextColor(Color.parseColor("#4FD19E"))
                 btnCardStop?.visibility = View.VISIBLE
                 btnCardStop?.text = "🎤"

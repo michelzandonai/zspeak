@@ -349,7 +349,7 @@
                     android:layout_marginTop="8dp"
                     android:background="@drawable/bg_input_dark"
                     android:hint="Código de convite (opcional)"
-                    android:inputType="textVisiblePassword"
+                    android:inputType="textPassword"
                     android:padding="11dp"
                     android:textColor="#F8FAFC"
                     android:textColorHint="#52627A"
@@ -555,6 +555,15 @@
                 android:text="Abra no Mac: zspeak → Configurações → Dispositivos"
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/txtAudioDestination"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:lineSpacingExtra="2dp"
+                android:textColor="#CBD5E1"
+                android:textSize="13sp" />
 
             <Button
                 android:id="@+id/btnPingMac"
@@ -911,7 +920,7 @@
                 android:background="@drawable/bg_input_dark"
                 android:fontFamily="monospace"
                 android:hint="Token Bearer"
-                android:inputType="textVisiblePassword"
+                android:inputType="textPassword"
                 android:padding="12dp"
                 android:textColor="#F8FAFC"
                 android:textColorHint="#52627A"
@@ -938,9 +947,9 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:gravity="center"
-                android:text="Somente áudio → texto • Bearer 192 bits • Zero terminal"
-                android:textColor="#64748B"
-                android:textSize="11sp" />
+                android:text="Confira o servidor antes de ditar. Ele recebe trechos de áudio enquanto você fala e a gravação completa ao terminar."
+                android:textColor="#CBD5E1"
+                android:textSize="13sp" />
         </LinearLayout>
 
         <!-- Card 4: Teste rápido -->

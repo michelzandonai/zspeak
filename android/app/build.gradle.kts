@@ -23,8 +23,8 @@ android {
         applicationId = "com.zspeak.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 203
-        versionName = "1.0.103"
+        versionCode = 208
+        versionName = "1.0.108"
     }
 
     signingConfigs {

@@ -1,6 +1,8 @@
 package com.zspeak.android
 
 import org.json.JSONObject
+import java.io.File
+import java.util.UUID
 
 /** Resultado resumido de um ciclo de sincronização Cloud Sync. */
 data class CloudSyncOutcome(
@@ -31,7 +33,7 @@ class CloudSyncManager(
     private val vocabularyStore: AndroidVocabularyStore,
     private val cloudClient: CloudSyncClientApi = CloudSyncClient(),
     private val remoteApiClient: ZSpeakApiClient = ZSpeakApiClient(),
-    private val appVersionProvider: () -> String = { "1.0.103" },
+    private val appVersionProvider: () -> String = { "1.0.108" },
     private val deviceNameProvider: () -> String = { pairingStore.deviceName },
 ) {
     private val syncLock = Any()
@@ -61,9 +63,9 @@ class CloudSyncManager(
         password: String,
         inviteCode: String? = null,
     ): CloudSyncOutcome {
-        authStore.baseUrl = baseUrl
+        val endpoint = PairingConfig.normalizeBaseUrl(baseUrl).ifEmpty { CloudAuthStore.DEFAULT_BASE_URL }
         val res = cloudClient.register(
-            baseUrl = authStore.baseUrl,
+            baseUrl = endpoint,
             name = name,
             email = email,
             password = password,
@@ -71,8 +73,7 @@ class CloudSyncManager(
             deviceName = deviceNameProvider(),
             appVersion = appVersionProvider(),
         )
-        isolateAccountIfSwitched(res.user.id)
-        authStore.saveAuthSession(res.token, res.user)
+        activateSession(endpoint, res)
         // Inclui preferências atuais no primeiro sync após cadastro.
         authStore.markPreferencesDirty()
         return syncNow(userInitiated = true)
@@ -83,32 +84,61 @@ class CloudSyncManager(
         email: String,
         password: String,
     ): CloudSyncOutcome {
-        authStore.baseUrl = baseUrl
+        val endpoint = PairingConfig.normalizeBaseUrl(baseUrl).ifEmpty { CloudAuthStore.DEFAULT_BASE_URL }
         val res = cloudClient.login(
-            baseUrl = authStore.baseUrl,
+            baseUrl = endpoint,
             email = email,
             password = password,
             deviceName = deviceNameProvider(),
             appVersion = appVersionProvider(),
         )
-        isolateAccountIfSwitched(res.user.id)
-        authStore.saveAuthSession(res.token, res.user)
+        activateSession(endpoint, res)
         return syncNow(userInitiated = true)
     }
 
-    /**
-     * Garante isolamento multi-tenant: se o usuário autenticado mudou em relação ao último
-     * sincronizado neste aparelho (mesmo após logout prévio), limpa stores locais e dirty-flags
-     * antes do pull da nova conta. Re-login na mesma conta ou expiração 401 preserva tudo.
-     */
-    private fun isolateAccountIfSwitched(newUserId: String) {
-        val previousUserId = authStore.lastSyncedUserId
-        if (previousUserId != null && previousUserId != newUserId) {
+    private fun pendingFile(owner: String) = File(
+        historyStore.directory, "pending-sync-${UUID.nameUUIDFromBytes(owner.toByteArray())}.json",
+    )
+
+    /** Só a mesma conta no mesmo servidor pode recuperar alterações ainda sem confirmação. */
+    private fun activateSession(endpoint: String, session: CloudAuthResponse) = synchronized(CloudAuthStore.localDataLock) {
+        val previous = authStore.localOwner
+        val owner = "$endpoint\n${session.user.id}"
+        val switching = previous != null && previous != owner
+        val saved = pendingFile(owner)
+        val restored = if (switching && saved.exists()) {
+            CloudSyncPushRequest.fromArchive(JSONObject(saved.readText()))
+        } else null
+        if (previous != null && switching) {
+            val pending = CloudSyncPushRequest(
+                vocabulary = vocabularyStore.syncableRecords(authStore.dirtyVocabularyIds),
+                transcriptions = historyStore.syncableItems(authStore.dirtyHistoryIds),
+                preferences = if (authStore.preferencesDirty) buildLocalPreferencesPayload() else null,
+            )
+            if (pending.vocabulary.isNotEmpty() || pending.transcriptions.isNotEmpty() || pending.preferences != null) {
+                atomicWrite(pendingFile(previous), pending.toJson().toString().toByteArray())
+            }
             historyStore.clearAll()
             vocabularyStore.clearAll()
             authStore.resetForAccountSwitch()
             pairingStore.lastText = ""
             pairingStore.lastLatencyMs = null
+        }
+        authStore.baseUrl = endpoint
+        authStore.saveAuthSession(session.token, session.user)
+        authStore.lastSyncedUserId = session.user.id
+        if (previous == null) {
+            PendingAudioRetryStore(historyStore.directory).assignFirstAccount(owner)
+        }
+        if (restored != null) {
+            vocabularyStore.applyRemoteDelta(restored.vocabulary)
+            restored.vocabulary.forEach { authStore.markVocabularyDirty(it.id) }
+            restored.transcriptions.forEach { authStore.markHistoryDirty(it.id) }
+            historyStore.applyRemoteItems(restored.transcriptions)
+            restored.preferences?.let {
+                applyRemotePreferences(it)
+                authStore.markPreferencesDirty(it.updatedAt)
+            }
         }
     }
 
@@ -251,8 +281,14 @@ class CloudSyncManager(
         }
 
         val baseUrl = authStore.baseUrl
-        isolateAccountIfSwitched(user.id)
+        val owner = "$baseUrl\n${user.id}"
+        fun requireCurrentSession() {
+            check(authStore.localOwner == owner && authStore.token == token) { "A conta mudou durante a sincronização." }
+        }
         val isInitialPull = authStore.lastSyncedUserId != user.id || authStore.lastSyncCursor.isNullOrBlank()
+        // Não devolve ao servidor o histórico que acabamos de baixar.
+        val initialTerms = if (isInitialPull) vocabularyStore.syncableRecords().map { it.id }.toSet() else emptySet()
+        val initialTexts = if (isInitialPull) historyStore.syncableItems().map { it.id }.toSet() else emptySet()
         var currentCursor: String? = if (isInitialPull) null else authStore.lastSyncCursor
         var totalPulledVocab = 0
         var totalPulledTrans = 0
@@ -270,20 +306,22 @@ class CloudSyncManager(
                     since = null,
                     limit = pageLimit,
                 )
+                synchronized(CloudAuthStore.localDataLock) {
+                    requireCurrentSession()
+                    if (pull.vocabulary.isNotEmpty()) {
+                        val mergedLocalDirtyIds = vocabularyStore.applyRemoteDelta(pull.vocabulary)
+                        for (dirtyId in mergedLocalDirtyIds) {
+                            authStore.markVocabularyDirty(dirtyId)
+                        }
+                        totalPulledVocab += pull.vocabulary.size
+                    }
+                    if (pull.transcriptions.isNotEmpty()) {
+                        historyStore.applyRemoteItems(pull.transcriptions)
+                        totalPulledTrans += pull.transcriptions.size
+                    }
+                }
                 pagesFetched += 1
                 latestServerTime = pull.serverTime
-
-                if (pull.vocabulary.isNotEmpty()) {
-                    val mergedLocalDirtyIds = vocabularyStore.applyRemoteDelta(pull.vocabulary)
-                    for (dirtyId in mergedLocalDirtyIds) {
-                        authStore.markVocabularyDirty(dirtyId)
-                    }
-                    totalPulledVocab += pull.vocabulary.size
-                }
-                if (pull.transcriptions.isNotEmpty()) {
-                    historyStore.applyRemoteItems(pull.transcriptions)
-                    totalPulledTrans += pull.transcriptions.size
-                }
                 if (pull.preferences != null) {
                     latestPreferences = pull.preferences
                 }
@@ -302,81 +340,72 @@ class CloudSyncManager(
                 currentCursor = next
             }
 
-            if (latestPreferences != null) {
-                applyRemotePreferences(latestPreferences)
+            val request = synchronized(CloudAuthStore.localDataLock) {
+                requireCurrentSession()
+                if (latestPreferences != null) {
+                    applyRemotePreferences(latestPreferences)
+                }
+                val terms = authStore.dirtyVocabularyIds + initialTerms
+                val texts = authStore.dirtyHistoryIds + initialTexts
+                CloudSyncPushRequest(
+                    vocabulary = if (terms.isEmpty()) emptyList() else vocabularyStore.syncableRecords(terms),
+                    transcriptions = if (texts.isEmpty()) emptyList() else historyStore.syncableItems(texts),
+                    preferences = if (authStore.preferencesDirty) buildLocalPreferencesPayload() else null,
+                )
             }
-
-            // 2) Push guiado por dirty-flags locais (ou carga inicial completa no primeiro sync).
-            val dirtyVocabSnapshot = authStore.dirtyVocabularyIds
-            val dirtyHistorySnapshot = authStore.dirtyHistoryIds
-            val prefsDirtySnapshot = authStore.preferencesDirty
-
-            val vocabToPush = if (isInitialPull) {
-                vocabularyStore.syncableRecords(dirtyIds = null)
-            } else if (dirtyVocabSnapshot.isNotEmpty()) {
-                vocabularyStore.syncableRecords(dirtyIds = dirtyVocabSnapshot)
-            } else {
-                emptyList()
-            }
-
-            val historyToPush = if (isInitialPull) {
-                historyStore.syncableItems(dirtyIds = null)
-            } else if (dirtyHistorySnapshot.isNotEmpty()) {
-                historyStore.syncableItems(dirtyIds = dirtyHistorySnapshot)
-            } else {
-                emptyList()
-            }
-
-            val prefsToPush = if (prefsDirtySnapshot) {
-                buildLocalPreferencesPayload()
-            } else {
-                null
-            }
-
             var pushedVocab = 0
             var pushedTrans = 0
             var pushedPrefs = false
-
-            if (vocabToPush.isNotEmpty() || historyToPush.isNotEmpty() || prefsToPush != null) {
-                val pushRes = cloudClient.pushSync(
-                    baseUrl = baseUrl,
-                    token = token,
-                    payload = CloudSyncPushRequest(
-                        vocabulary = vocabToPush,
-                        transcriptions = historyToPush,
-                        preferences = prefsToPush,
-                    ),
-                )
-                if (pushRes.rekeyedVocabularyIds.isNotEmpty()) {
-                    vocabularyStore.applyRemoteDelta(
-                        remoteItems = emptyList(),
-                        rekeyedIds = pushRes.rekeyedVocabularyIds,
-                    )
+            for (batch in request.batches()) {
+                requireCurrentSession()
+                val response = cloudClient.pushSync(baseUrl, token, batch)
+                requireCurrentSession()
+                if (!response.ok || response.skippedCrossTenant > 0) {
+                    throw CloudApiException.ServerError("O servidor não confirmou todos os itens. As alterações continuam salvas.")
                 }
-                if (vocabToPush.isNotEmpty()) {
-                    authStore.clearDirtyVocabularyIds(vocabToPush.map { it.id })
-                    pushedVocab = vocabToPush.size
+                // Se algo mudou durante a requisição, a edição mais recente continua pendente.
+                synchronized(CloudAuthStore.localDataLock) {
+                    requireCurrentSession()
+                    if (batch.vocabulary.isNotEmpty()) {
+                        val sent = batch.vocabulary.associateBy { it.id }
+                        val current = vocabularyStore.syncableRecords(sent.keys)
+                        authStore.clearDirtyVocabularyIds(current.filter { sent[it.id] == it }.map { it.id })
+                        if (response.rekeyedVocabularyIds.isNotEmpty()) {
+                            vocabularyStore.applyRemoteDelta(emptyList(), response.rekeyedVocabularyIds)
+                            for ((old, canonical) in response.rekeyedVocabularyIds) {
+                                if (old in authStore.dirtyVocabularyIds) {
+                                    authStore.markVocabularyDirty(canonical)
+                                    authStore.clearDirtyVocabularyIds(listOf(old))
+                                }
+                            }
+                        }
+                    }
+                    if (batch.transcriptions.isNotEmpty()) {
+                        val sent = batch.transcriptions.associateBy { it.id }
+                        val current = historyStore.syncableItems(sent.keys)
+                        authStore.clearDirtyHistoryIds(current.filter { sent[it.id] == it }.map { it.id })
+                    }
+                    if (batch.preferences != null && authStore.preferencesUpdatedAt == batch.preferences.updatedAt) {
+                        authStore.clearPreferencesDirty()
+                    }
                 }
-                if (historyToPush.isNotEmpty()) {
-                    authStore.clearDirtyHistoryIds(historyToPush.map { it.id })
-                    pushedTrans = historyToPush.size
-                }
-                if (prefsToPush != null) {
-                    authStore.clearPreferencesDirty()
-                    pushedPrefs = true
-                }
-                if (latestServerTime.isNullOrBlank()) {
-                    latestServerTime = pushRes.serverTime
-                }
+                pushedVocab += batch.vocabulary.size
+                pushedTrans += batch.transcriptions.size
+                pushedPrefs = pushedPrefs || batch.preferences != null
+                if (latestServerTime.isNullOrBlank()) latestServerTime = response.serverTime
             }
+            synchronized(CloudAuthStore.localDataLock) {
+                requireCurrentSession()
+                pendingFile(owner).delete()
 
-            // Salva watermark retornado pelo pull (`nextCursor` com fallback `serverTime`),
-            // evitando pular registros de outros aparelhos inseridos entre o pull e o push.
-            authStore.lastSyncedUserId = user.id
-            if (!currentCursor.isNullOrBlank()) {
-                authStore.lastSyncCursor = currentCursor
+                // Salva watermark retornado pelo pull (`nextCursor` com fallback `serverTime`),
+                // evitando pular registros de outros aparelhos inseridos entre o pull e o push.
+                authStore.lastSyncedUserId = user.id
+                if (!currentCursor.isNullOrBlank()) {
+                    authStore.lastSyncCursor = currentCursor
+                }
+                authStore.lastSyncAt = latestServerTime ?: CloudIsoTime.nowIso()
             }
-            authStore.lastSyncAt = latestServerTime ?: CloudIsoTime.nowIso()
 
             return CloudSyncOutcome(
                 ok = true,
@@ -388,8 +417,10 @@ class CloudSyncManager(
                 pagesFetched = pagesFetched,
             )
         } catch (e: CloudApiException.Unauthenticated) {
-            // CRÍTICO: em 401, NÃO apaga histórico, vocabulário nem preferências locais!
-            authStore.markSessionExpired()
+            // Uma resposta atrasada não pode invalidar uma sessão mais recente.
+            synchronized(CloudAuthStore.localDataLock) {
+                if (authStore.localOwner == owner && authStore.token == token) authStore.markSessionExpired()
+            }
             return CloudSyncOutcome(
                 ok = false,
                 sessionExpired = true,

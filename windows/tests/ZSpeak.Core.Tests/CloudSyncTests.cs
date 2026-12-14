@@ -219,7 +219,7 @@ public sealed class CloudSyncTests : IDisposable
     [Fact]
     public async Task Logout_IsolaTextosMasPreservaArquivosWavLocais()
     {
-        var (manager, account, vocab, history, _, _) = await CreateHarnessAsync();
+        var (manager, account, vocab, history, _, client) = await CreateHarnessAsync();
         account.SaveAuthSession("tok-123", new CloudUserProfile { Id = "user-1", Email = "dev@zspeak.local", Name = "Dev" });
         var record = await history.AddRecordAsync(
             text: "registro sincronizado",
@@ -235,6 +235,129 @@ public sealed class CloudSyncTests : IDisposable
         Assert.Empty(history.Records);
         Assert.Empty(vocab.Entries);
         Assert.True(File.Exists(wavPath));
+
+        await manager.LoginAsync("outra@zspeak.local", "senha");
+        Assert.Empty(history.Records);
+        Assert.DoesNotContain(client.PushedPayloads.SelectMany(p => p.Transcriptions), t => t.Id == record.Id.ToString("D"));
+        await manager.LogoutAsync();
+        client.LoginResponse = new CloudAuthResponse
+        {
+            Ok = true, Token = "tok-123", User = new CloudUserProfile { Id = "user-1", Email = "dev@zspeak.local" }
+        };
+        await manager.LoginAsync("dev@zspeak.local", "senha");
+        var restored = Assert.Single(history.Records);
+        Assert.Equal(record.Id, restored.Id);
+        Assert.Equal(wavPath, history.GetAudioPath(restored));
+        Assert.Empty(Directory.GetFiles(_directory, "pending-*.json"));
+    }
+
+    [Fact]
+    public async Task PendenciasComWavSobrevivemAoLimiteNaRestauracaoNoPullENaReabertura()
+    {
+        var (manager, account, _, history, _, client) = await CreateHarnessAsync();
+        using var disposable = manager;
+        var user = new CloudUserProfile { Id = "retencao", Email = "offline@zspeak.local", Name = "Dev" };
+        var earlier = DateTimeOffset.Parse("2026-12-01T10:00:00Z");
+        var first = await history.AddRecordAsync("primeiro", 1, 0.1, new float[320], true, createdAt: earlier);
+        var second = await history.AddRecordAsync("segundo", 1, 0.1, new float[320], true, createdAt: earlier.AddMinutes(1));
+        var firstWav = history.GetAudioPath(first)!;
+        var secondWav = history.GetAudioPath(second)!;
+        account.SaveAuthSession("token", user);
+        await manager.LogoutAsync();
+        var archive = Assert.Single(Directory.GetFiles(_directory, "pending-*.json"));
+
+        history.MaxTextRecords = 1;
+        history.MaxAudioFiles = 1;
+        client.LoginResponse = new CloudAuthResponse { Ok = true, Token = "token", User = user };
+        var remote = new CloudTranscriptionDto
+        {
+            Id = Guid.NewGuid().ToString("D"), Text = "recente",
+            RecordedAt = "2026-12-02T10:00:00Z", UpdatedAt = "2026-12-02T10:00:00Z"
+        };
+        client.PullHandler = (_, _) => Task.FromResult(new CloudSyncPullResponse
+        {
+            Ok = true, ServerTime = "2026-12-03T10:00:00Z", NextCursor = "v1.recente", Transcriptions = [remote]
+        });
+        client.RejectPush = true;
+        await manager.LoginAsync(user.Email, "senha");
+        Assert.True(File.Exists(archive));
+        Assert.Contains(first.Id, history.DirtyIds);
+        Assert.Contains(second.Id, history.DirtyIds);
+        Assert.Equal(3, history.Records.Count);
+        var sent = Assert.Single(client.PushedPayloads);
+        Assert.Contains(sent.Transcriptions, t => t.Id == first.Id.ToString("D"));
+        Assert.Contains(sent.Transcriptions, t => t.Id == second.Id.ToString("D"));
+
+        var reloaded = new HistoryStore(_directory, maxTextRecords: 1, maxAudioFiles: 1);
+        await reloaded.LoadAsync();
+        Assert.Equal(3, reloaded.Records.Count);
+        Assert.Equal(firstWav, reloaded.GetAudioPath(reloaded.Records.Single(r => r.Id == first.Id)));
+        Assert.Equal(secondWav, reloaded.GetAudioPath(reloaded.Records.Single(r => r.Id == second.Id)));
+        Assert.True(File.Exists(firstWav));
+        Assert.True(File.Exists(secondWav));
+
+        client.RejectPush = false;
+        Assert.True(await manager.SyncNowAsync(userInitiated: true));
+        Assert.False(File.Exists(archive));
+        Assert.Empty(history.DirtyIds);
+        await history.ApplyRetentionLimitsAsync();
+        Assert.Equal("recente", Assert.Single(history.Records).Text);
+    }
+
+    [Fact]
+    public async Task CopiaAntigaNaoRecriaTextoExcluido()
+    {
+        var (manager, _, _, history, _, _) = await CreateHarnessAsync();
+        using var disposable = manager;
+        var record = await history.AddRecordAsync("rascunho", 1, 0.1, new float[10], false);
+        var older = Assert.Single(history.GetSyncableRecords(false));
+        await history.DeleteRecordAsync(record.Id);
+        await history.ApplyRemoteRecordsAsync([older]);
+        Assert.Empty(history.Records);
+        Assert.Equal(record.Id, Assert.Single(history.Tombstones).Id);
+        Assert.Contains(record.Id, history.DirtyIds);
+    }
+
+    [Fact]
+    public void LotesRespeitamBytesComUnicodeERejeitamConfirmacaoParcial()
+    {
+        var rows = Enumerable.Range(0, 12).Select(i => new CloudTranscriptionDto
+        {
+            Id = Guid.NewGuid().ToString("D"), Text = string.Concat(Enumerable.Repeat("á𐐀", 24))
+        }).ToArray();
+        var request = new CloudSyncPushRequest { Transcriptions = rows };
+        var batches = request.Batches(1400);
+        Assert.True(batches.Count > 1);
+        Assert.Equal(rows, batches.SelectMany(b => b.Transcriptions).ToArray());
+        var wireOptions = new JsonSerializerOptions(JsonOptions)
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+        };
+        foreach (var batch in batches)
+            Assert.True(JsonSerializer.SerializeToUtf8Bytes(batch, wireOptions).Length <= 1400);
+        Assert.Throws<CloudApiException>(() => request.Batches(50));
+        Assert.False(request.ConfirmedBy(new CloudSyncPushResponse
+        {
+            Ok = true, Applied = new CloudSyncPushApplied { Transcriptions = rows.Length - 1, SkippedCrossTenant = 1 }
+        }));
+    }
+
+    [Fact]
+    public async Task ConfirmacaoParcialMantemAlteracaoECursor()
+    {
+        var (manager, account, _, history, _, client) = await CreateHarnessAsync();
+        using var disposable = manager;
+        account.SaveAuthSession("tok-123", new CloudUserProfile { Id = "user-A" });
+        account.LastSyncedUserId = "user-A";
+        account.LastSyncCursor = "cursor-anterior";
+        client.RejectPush = true;
+        var record = await history.AddRecordAsync("pendente", 1, 0.1, new float[10], false);
+        Assert.False(await manager.SyncNowAsync(userInitiated: true));
+        Assert.Contains(record.Id, history.DirtyIds);
+        Assert.Equal("cursor-anterior", account.LastSyncCursor);
+        client.RejectPush = false;
+        Assert.True(await manager.SyncNowAsync(userInitiated: true));
+        Assert.DoesNotContain(record.Id, history.DirtyIds);
     }
 
     [Fact]
@@ -581,6 +704,31 @@ public sealed class CloudSyncTests : IDisposable
         Assert.True(currentSettings.SoundFeedback);
     }
 
+    [Fact]
+    public async Task PushComConflitoLWWLegitimoLimpaDirtySemDeadlock()
+    {
+        var (manager, account, vocab, history, _, client) = await CreateHarnessAsync();
+        using var disposable = manager;
+        account.SaveAuthSession("tok-lww", new CloudUserProfile { Id = "user-lww", Email = "lww@zspeak.local", Name = "LWW" });
+        account.LastSyncedUserId = "user-lww";
+        account.LastSyncCursor = "v1.before";
+
+        await vocab.AddOrMergeEntryAsync("Parakeet", ["paraquit"]);
+        await history.AddRecordAsync("Texto antigo com skew", 1.2, 0.1, new float[16], false);
+        account.MarkPreferencesDirty();
+
+        // Servidor responde ok=true, skippedCrossTenant=0, porém applied=0/preferences=false (item perdeu LWW).
+        client.SimulateLwwSkip = true;
+
+        var synced = await manager.SyncNowAsync(userInitiated: true);
+
+        Assert.True(synced);
+        Assert.Empty(vocab.DirtyIds);
+        Assert.Empty(history.DirtyIds);
+        Assert.False(account.PreferencesDirty);
+        Assert.Equal("v1.default", account.LastSyncCursor);
+    }
+
     private async Task<(CloudSyncManager Manager, CloudAccountStore Account, VocabularyStore Vocab, HistoryStore History, AppSettings Settings, FakeCloudSyncClient Client)> CreateHarnessAsync()
     {
         var account = new CloudAccountStore(_directory, new InMemoryCloudTokenStorage());
@@ -633,6 +781,8 @@ public sealed class CloudSyncTests : IDisposable
         public List<string?> PulledCursors { get; } = new();
         public List<CloudSyncPushRequest> PushedPayloads { get; } = new();
         public Func<string?, int, Task<CloudSyncPullResponse>>? PullHandler { get; set; }
+        public bool RejectPush { get; set; }
+        public bool SimulateLwwSkip { get; set; }
         public CloudAuthResponse? LoginResponse { get; set; }
 
         public Task<CloudAuthConfigResponse> GetAuthConfigAsync(string baseUrl, CancellationToken cancellationToken = default) =>
@@ -684,9 +834,11 @@ public sealed class CloudSyncTests : IDisposable
                 ServerTime = "2026-12-09T01:00:05.000Z",
                 Applied = new CloudSyncPushApplied
                 {
-                    Vocabulary = payload.Vocabulary.Count,
-                    Transcriptions = payload.Transcriptions.Count,
-                    Preferences = payload.Preferences is not null
+                    Vocabulary = SimulateLwwSkip ? 0 : payload.Vocabulary.Count,
+                    Transcriptions = (RejectPush || SimulateLwwSkip) ? 0 : payload.Transcriptions.Count,
+                    CorrectionPrompts = SimulateLwwSkip ? 0 : payload.CorrectionPrompts.Count,
+                    Preferences = !SimulateLwwSkip && payload.Preferences is not null,
+                    SkippedCrossTenant = RejectPush ? Math.Max(1, payload.Transcriptions.Count) : 0
                 }
             });
         }

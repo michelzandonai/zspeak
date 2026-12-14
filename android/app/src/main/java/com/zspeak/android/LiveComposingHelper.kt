@@ -16,6 +16,13 @@ enum class ShiftState {
 /** Regras puras de formatação para inserção inline via `setComposingText` / `commitText`. */
 object LiveComposingHelper {
 
+    /** Um resultado atrasado nunca deve ir automaticamente para outro campo de texto. */
+    fun canInsertAutomatically(
+        originalEditor: Long?,
+        currentEditor: Long,
+        visible: Boolean,
+    ): Boolean = visible && originalEditor != null && originalEditor == currentEditor
+
     private val OPENING_CHARS_WITHOUT_SPACE = setOf(
         '(', '[', '{', '<', '"', '\'', '“', '‘', '/', '-', '—', '#',
     )

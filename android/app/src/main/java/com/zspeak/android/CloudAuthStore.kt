@@ -42,6 +42,9 @@ class CloudAuthStore internal constructor(
             kv.putString(KEY_BASE_URL, if (cleaned.isEmpty()) DEFAULT_BASE_URL else cleaned)
         }
 
+    val localOwner: String?
+        get() = (currentUser?.id ?: lastSyncedUserId)?.let { "$baseUrl\n$it" }
+
     val token: String?
         get() = tokenSecret.read()
 
@@ -160,6 +163,7 @@ class CloudAuthStore internal constructor(
      * de conta no próximo login e impedir vazamento multi-tenant entre usuários diferentes.
      */
     fun clearSessionPreservingLocalData() {
+        lastSyncedUserId = currentUser?.id ?: lastSyncedUserId
         tokenSecret.clear()
         currentUser = null
         sessionExpired = false
@@ -182,6 +186,8 @@ class CloudAuthStore internal constructor(
     }
 
     companion object {
+        // O teclado e o aplicativo acessam os mesmos arquivos e preferências.
+        internal val localDataLock = Any()
         const val DEFAULT_BASE_URL = "https://zspeak.barberon.zandonais.com:8444"
         private const val PREFS_NAME = "zspeak_cloud_auth_prefs"
         private const val KEY_BASE_URL = "cloud_base_url"

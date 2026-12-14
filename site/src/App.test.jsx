@@ -30,11 +30,20 @@ describe('site zspeak', () => {
     vi.unstubAllGlobals();
   });
 
-  it('apresenta o produto local e diferencia macOS de Windows em desenvolvimento', async () => {
+  it('explica o modo remoto e mostra disponibilidade por sistema antes do cadastro, sem links', async () => {
+    fetch.mockImplementation((url) => url === '/api/releases/status'
+      ? response(200, { platforms: [
+        { id: 'macos', statusLabel: 'Download disponível' },
+        { id: 'windows', statusLabel: 'Publicação em preparação' },
+      ] })
+      : response(401, {}));
     render(<App />);
     expect(screen.getByRole('heading', { name: 'Fale. O texto aparece.' })).toBeInTheDocument();
-    expect(screen.getByText('Só a conta é online')).toBeInTheDocument();
-    expect(screen.getByText('Em desenvolvimento')).toBeInTheDocument();
+    expect(screen.getByText(/a conta sincroniza o histórico de textos/i)).toBeInTheDocument();
+    expect(screen.getByText(/o celular envia áudio ao Mac/i)).toBeInTheDocument();
+    expect(await screen.findByText('Download disponível')).toBeInTheDocument();
+    expect(screen.getByText('Publicação em preparação')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Baixar/ })).not.toBeInTheDocument();
     expect(screen.getByAltText('Janela do zspeak exibindo uma transcrição ao vivo')).toBeInTheDocument();
     await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/auth/me', expect.any(Object)));
   });
@@ -47,6 +56,11 @@ describe('site zspeak', () => {
     expect(screen.getByLabelText('Seu nome')).toBeRequired();
     expect(screen.getByLabelText('E-mail')).toBeRequired();
     expect(screen.getByLabelText('Senha')).toHaveAttribute('minlength', '8');
+    expect(screen.getByText(/Ao entrar no app, seu histórico de textos/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Seu nome')).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Criar conta e começar' })).toHaveFocus();
   });
 
   it('cadastra em modo convite enviando inviteCode e X-Auth-Mode: cookie', async () => {
@@ -86,6 +100,8 @@ describe('site zspeak', () => {
 
     const downloadDialog = await screen.findByRole('dialog', { name: 'Escolha seu sistema.' });
     expect(within(downloadDialog).getByText('Windows 11')).toBeInTheDocument();
+    expect(within(downloadDialog).getByText('Os instaladores ainda estão em preparação.')).toBeInTheDocument();
+    expect(within(downloadDialog).queryByText('Acesso liberado')).not.toBeInTheDocument();
     expect(registerBody).toEqual({
       name: 'Michel Zandonai',
       email: 'michel@example.com',
@@ -94,6 +110,42 @@ describe('site zspeak', () => {
     });
     expect(registerHeaders['X-Auth-Mode']).toBe('cookie');
     expect(fetch).toHaveBeenCalledWith('/api/downloads', expect.objectContaining({ credentials: 'include' }));
+  });
+
+  it.each([401, 403])('trata o código %i sem indicar autorização de download', async (status) => {
+    const user = userEvent.setup();
+    fetch.mockImplementation((url) => url === '/api/auth/me'
+      ? response(200, { user: { name: 'Teste' } })
+      : response(status, {}));
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Download' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(status === 401 ? /sessão expirou/ : /não tem acesso/);
+    expect(screen.queryByText('Acesso liberado')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Baixar/ })).not.toBeInTheDocument();
+    if (status === 401) {
+      await user.click(screen.getByRole('button', { name: 'Entrar novamente' }));
+      expect(screen.getByRole('dialog', { name: 'Que bom ter você de volta.' })).toBeInTheDocument();
+    }
+  });
+
+  it('permite repetir uma consulta que falhou e só então libera o link', async () => {
+    const user = userEvent.setup();
+    let requests = 0;
+    fetch.mockImplementation((url) => {
+      if (url === '/api/auth/me') return response(200, { user: { name: 'Teste' } });
+      if (url !== '/api/downloads') return response(404, {});
+      if (++requests === 1) return response(503, {});
+      return response(200, { platforms: [
+        { id: 'macos', name: 'macOS', statusLabel: 'Download disponível', url: '/api/downloads/zspeak.dmg' },
+      ] });
+    });
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Download' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Não foi possível consultar/);
+    expect(screen.queryByText('Acesso liberado')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Tentar novamente' }));
+    expect(await screen.findByRole('link', { name: 'Baixar macOS' })).toHaveAttribute('href', '/api/downloads/zspeak.dmg');
+    expect(screen.getByText('Acesso liberado')).toBeInTheDocument();
   });
 
   it('mostra aviso de cadastro fechado e permite alternar para login', async () => {

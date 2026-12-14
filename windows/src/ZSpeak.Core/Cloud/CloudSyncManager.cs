@@ -54,6 +54,7 @@ public sealed class CloudSyncManager : IDisposable
         _client = client;
         _vocabularyStore = vocabularyStore;
         _historyStore = historyStore;
+        _historyStore.HasCloudOwner = () => accountStore.CurrentUser is not null || accountStore.LastSyncedUserId is not null;
         _getSettings = getSettings;
         _applyRemoteSettings = applyRemoteSettings;
         _debounceDelay = debounceDelay ?? TimeSpan.FromMilliseconds(1500);
@@ -187,29 +188,30 @@ public sealed class CloudSyncManager : IDisposable
     /// </summary>
     public async Task LogoutAsync(CancellationToken cancellationToken = default)
     {
-        CancelDebounce();
-        StopPeriodicSync();
-        _pendingResync = false;
+        string? token;
+        string server;
+        await _syncLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            token = _accountStore.Token;
+            server = _accountStore.BaseUrl;
+            if ((_accountStore.CurrentUser?.Id ?? _accountStore.LastSyncedUserId) is { } owner)
+                await SavePendingAsync(owner, cancellationToken).ConfigureAwait(false);
+            CancelDebounce();
+            StopPeriodicSync();
+            _pendingResync = false;
+            await ResetLocalStoresAsync().ConfigureAwait(false);
+            _accountStore.ClearSession();
+            _sessions = Array.Empty<CloudSessionInfo>();
+            _errorMessage = null;
+        }
+        finally { _syncLock.Release(); }
 
-        var token = _accountStore.Token;
         if (!string.IsNullOrWhiteSpace(token))
         {
-            try
-            {
-                await _client.LogoutAsync(_accountStore.BaseUrl, token, cancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Falha de rede no logout não impede desconexão local.
-            }
+            try { await _client.LogoutAsync(server, token, cancellationToken).ConfigureAwait(false); }
+            catch { /* A sessão local já foi isolada. */ }
         }
-
-        _accountStore.ClearSession();
-        _sessions = Array.Empty<CloudSessionInfo>();
-        _errorMessage = null;
-
-        await _vocabularyStore.ResetForAccountSwitchAsync(cancellationToken).ConfigureAwait(false);
-        await _historyStore.ResetForAccountSwitchAsync(preserveAudioFiles: true, cancellationToken).ConfigureAwait(false);
 
         DataChanged?.Invoke();
         NotifyStateChanged();
@@ -424,8 +426,9 @@ public sealed class CloudSyncManager : IDisposable
             if (!string.IsNullOrWhiteSpace(previousUserId)
                 && !string.Equals(previousUserId, activeUser.Id, StringComparison.Ordinal))
             {
-                await _vocabularyStore.ResetForAccountSwitchAsync(cancellationToken).ConfigureAwait(false);
-                await _historyStore.ResetForAccountSwitchAsync(preserveAudioFiles: true, cancellationToken).ConfigureAwait(false);
+                await SavePendingAsync(previousUserId, cancellationToken).ConfigureAwait(false);
+                await ResetLocalStoresAsync().ConfigureAwait(false);
+                _accountStore.LastSyncedUserId = null;
                 _accountStore.LastSyncCursor = null;
                 _accountStore.LastSyncAt = null;
             }
@@ -518,60 +521,67 @@ public sealed class CloudSyncManager : IDisposable
 
             if (localVocab.Count > 0 || localTranscriptions.Count > 0 || localPrefs is not null)
             {
-                var vocabWatermarks = new Dictionary<Guid, DateTimeOffset>(rawVocabWatermarks);
-                var pushRes = await _client.PushSyncAsync(
-                    _accountStore.BaseUrl,
-                    token,
-                    new CloudSyncPushRequest
-                    {
-                        Vocabulary = localVocab,
-                        Transcriptions = localTranscriptions,
-                        Preferences = localPrefs
-                    },
-                    cancellationToken).ConfigureAwait(false);
-
-                if (pushRes.RekeyedVocabularyIds is { Count: > 0 })
+                var request = new CloudSyncPushRequest
                 {
-                    foreach (var (oldIdStr, canonicalIdStr) in pushRes.RekeyedVocabularyIds)
+                    Vocabulary = localVocab, Transcriptions = localTranscriptions, Preferences = localPrefs
+                };
+                foreach (var batch in request.Batches())
+                {
+                    var pushRes = await _client.PushSyncAsync(
+                        _accountStore.BaseUrl, token, batch, cancellationToken).ConfigureAwait(false);
+                    if (!batch.ConfirmedBy(pushRes))
+                        throw new CloudApiException(CloudApiErrorKind.ServerError,
+                            "Parte do envio ficou pendente. Sincronize novamente.");
+
+                    var vocabWatermarks = batch.Vocabulary.Select(item => Guid.Parse(item.Id))
+                        .ToDictionary(id => id, id => rawVocabWatermarks[id]);
+                    var batchHistory = batch.Transcriptions.Select(item => Guid.Parse(item.Id))
+                        .ToDictionary(id => id, id => historyWatermarks[id]);
+                    if (pushRes.RekeyedVocabularyIds is { Count: > 0 })
                     {
-                        if (Guid.TryParse(oldIdStr, out var oldId)
-                            && Guid.TryParse(canonicalIdStr, out var canonicalId)
-                            && vocabWatermarks.TryGetValue(oldId, out var ts))
+                        foreach (var (oldIdStr, canonicalIdStr) in pushRes.RekeyedVocabularyIds)
                         {
-                            vocabWatermarks[canonicalId] = ts;
+                            if (Guid.TryParse(oldIdStr, out var oldId)
+                                && Guid.TryParse(canonicalIdStr, out var canonicalId)
+                                && vocabWatermarks.TryGetValue(oldId, out var ts))
+                            {
+                                vocabWatermarks[canonicalId] = ts;
+                            }
+                        }
+
+                        var rekeyed = await _vocabularyStore.ApplyRemoteDeltaAsync(
+                            Array.Empty<CloudVocabularyDto>(),
+                            rekeyedIds: pushRes.RekeyedVocabularyIds,
+                            isInitialAccountPull: false,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                        if (rekeyed)
+                        {
+                            anyDataChanged = true;
                         }
                     }
 
-                    var rekeyed = await _vocabularyStore.ApplyRemoteDeltaAsync(
-                        Array.Empty<CloudVocabularyDto>(),
-                        rekeyedIds: pushRes.RekeyedVocabularyIds,
-                        isInitialAccountPull: false,
-                        cancellationToken: cancellationToken).ConfigureAwait(false);
-                    if (rekeyed)
+                    // Limpa dirty-flag apenas dos itens que não sofreram nova edição durante o push.
+                    await _vocabularyStore.MarkSyncedAsync(
+                        FilterUnmodifiedSincePush(_vocabularyStore.Entries, _vocabularyStore.Tombstones, vocabWatermarks),
+                        cancellationToken).ConfigureAwait(false);
+                    await _historyStore.MarkSyncedAsync(
+                        FilterUnmodifiedSincePush(_historyStore.Records, _historyStore.Tombstones, batchHistory),
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (batch.Preferences is not null && pushPrefsTimestamp is { } pushedPrefTs)
                     {
-                        anyDataChanged = true;
+                        _accountStore.ClearPreferencesDirty(pushedPrefTs);
                     }
-                }
 
-                // Limpa dirty-flag apenas dos itens que não sofreram nova edição durante o push.
-                await _vocabularyStore.MarkSyncedAsync(
-                    FilterUnmodifiedSincePush(_vocabularyStore.Entries, _vocabularyStore.Tombstones, vocabWatermarks),
-                    cancellationToken).ConfigureAwait(false);
-                await _historyStore.MarkSyncedAsync(
-                    FilterUnmodifiedSincePush(_historyStore.Records, _historyStore.Tombstones, historyWatermarks),
-                    cancellationToken).ConfigureAwait(false);
-
-                if (pushPrefsTimestamp is { } pushedPrefTs)
-                {
-                    _accountStore.ClearPreferencesDirty(pushedPrefTs);
-                }
-
-                if (!string.IsNullOrWhiteSpace(pushRes.ServerTime))
-                {
-                    latestServerTime = pushRes.ServerTime;
+                    if (!string.IsNullOrWhiteSpace(pushRes.ServerTime))
+                    {
+                        latestServerTime = pushRes.ServerTime;
+                    }
                 }
             }
 
+            // Conserva o arquivo de recuperação até que todos os lotes tenham sido confirmados.
+            File.Delete(PendingPath(activeUser.Id));
             _accountStore.LastSyncedUserId = activeUser.Id;
             if (!string.IsNullOrWhiteSpace(latestPullCursor))
             {
@@ -622,30 +632,89 @@ public sealed class CloudSyncManager : IDisposable
         NotifyStateChanged();
     }
 
-    private async Task ApplyAuthenticatedSessionAsync(
-        string token,
-        CloudUserProfile newUser,
-        bool isNewRegistration,
-        CancellationToken cancellationToken)
+    private sealed record PendingChanges(string Owner, IReadOnlyList<CloudVocabularyDto> Vocabulary,
+        IReadOnlyList<CloudTranscriptionDto> Transcriptions, HashSet<Guid> AudioIds, CloudPreferencesDto? Preferences);
+
+    private string PendingPath(string owner)
     {
-        var previousUserId = _accountStore.LastSyncedUserId;
-        if (!string.IsNullOrWhiteSpace(previousUserId)
-            && !string.Equals(previousUserId, newUser.Id, StringComparison.Ordinal))
-        {
-            // Troca para outra conta: isola registros sincronizados preservando WAVs locais.
-            await _vocabularyStore.ResetForAccountSwitchAsync(cancellationToken).ConfigureAwait(false);
-            await _historyStore.ResetForAccountSwitchAsync(preserveAudioFiles: true, cancellationToken).ConfigureAwait(false);
-            _accountStore.LastSyncCursor = null;
-            _accountStore.LastSyncAt = null;
-        }
+        var bytes = System.Text.Encoding.UTF8.GetBytes(_accountStore.BaseUrl + "\n" + owner);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        return Path.Combine(_accountStore.RootDirectory, $"pending-{hash}.json");
+    }
 
-        _accountStore.SaveAuthSession(token, newUser);
-        if (isNewRegistration)
-        {
-            _accountStore.MarkPreferencesDirty();
-        }
+    private async Task ResetLocalStoresAsync()
+    {
+        await _vocabularyStore.ResetForAccountSwitchAsync().ConfigureAwait(false);
+        await _historyStore.ResetForAccountSwitchAsync(preserveAudioFiles: true).ConfigureAwait(false);
+    }
 
-        _errorMessage = null;
+    private async Task SavePendingAsync(string owner, CancellationToken cancellationToken)
+    {
+        var path = PendingPath(owner);
+        var texts = _historyStore.GetSyncableRecords(includeAll: false);
+        var words = _vocabularyStore.GetSyncableItems(includeAll: false);
+        var prefs = _accountStore.PreferencesDirty
+            ? BuildPreferencesDto(_getSettings(), _accountStore.PreferencesUpdatedAt ?? DateTimeOffset.UtcNow)
+            : null;
+        if (texts.Count == 0 && words.Count == 0 && prefs is null)
+        {
+            File.Delete(path);
+            return;
+        }
+        var audio = _historyStore.Records
+            .Where(r => r.AudioFileName is not null && _historyStore.DirtyIds.Contains(r.Id))
+            .Select(r => r.Id).ToHashSet();
+        var pending = new PendingChanges(owner, words, texts, audio, prefs);
+        var buffer = JsonSerializer.SerializeToUtf8Bytes(pending);
+        Directory.CreateDirectory(_accountStore.RootDirectory);
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllBytesAsync(temp, buffer, cancellationToken).ConfigureAwait(false);
+            File.Move(temp, path, overwrite: true);
+        }
+        finally { File.Delete(temp); }
+    }
+
+    private async Task ApplyAuthenticatedSessionAsync(
+        string token, CloudUserProfile newUser, bool isNewRegistration, CancellationToken cancellationToken)
+    {
+        await _syncLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var path = PendingPath(newUser.Id);
+            PendingChanges? pending = null;
+            if (File.Exists(path))
+            {
+                var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+                pending = JsonSerializer.Deserialize<PendingChanges>(bytes);
+                if (pending is null || pending.Owner != newUser.Id)
+                    throw new InvalidDataException("Não foi possível recuperar as alterações desta conta.");
+            }
+            var previous = _accountStore.CurrentUser?.Id ?? _accountStore.LastSyncedUserId;
+            if (!string.IsNullOrWhiteSpace(previous) && previous != newUser.Id)
+            {
+                await SavePendingAsync(previous, cancellationToken).ConfigureAwait(false);
+                await ResetLocalStoresAsync().ConfigureAwait(false);
+                _accountStore.ClearSession();
+            }
+            _accountStore.SaveAuthSession(token, newUser);
+            if (pending is not null)
+            {
+                await _vocabularyStore.RestorePendingAsync(pending.Vocabulary, cancellationToken).ConfigureAwait(false);
+                await _historyStore.RestorePendingAsync(pending.Transcriptions, pending.AudioIds, cancellationToken)
+                    .ConfigureAwait(false);
+                if (pending.Preferences is { } prefs)
+                {
+                    await _applyRemoteSettings(MergeRemotePreferences(_getSettings(), prefs.Values)).ConfigureAwait(false);
+                    _accountStore.MarkPreferencesDirty(CloudTimestamp.ParseOrNull(prefs.UpdatedAt));
+                }
+                DataChanged?.Invoke();
+            }
+            if (isNewRegistration) _accountStore.MarkPreferencesDirty();
+            _errorMessage = null;
+        }
+        finally { _syncLock.Release(); }
         NotifyStateChanged();
     }
 

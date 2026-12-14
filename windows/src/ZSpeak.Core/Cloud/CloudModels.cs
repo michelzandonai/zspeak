@@ -135,6 +135,47 @@ public sealed record CloudSyncPushRequest
     public IReadOnlyList<CloudTranscriptionDto> Transcriptions { get; init; } = Array.Empty<CloudTranscriptionDto>();
     public IReadOnlyList<CloudPromptDto> CorrectionPrompts { get; init; } = Array.Empty<CloudPromptDto>();
     public CloudPreferencesDto? Preferences { get; init; }
+
+    public bool ConfirmedBy(CloudSyncPushResponse response) =>
+        response.Ok && response.Applied is { } applied && (applied.SkippedCrossTenant ?? 0) == 0;
+
+    public IReadOnlyList<CloudSyncPushRequest> Batches(int limit = 3 * 1024 * 1024)
+    {
+        var options = CloudSyncClient.JsonOptions;
+        var minSize = JsonSerializer.SerializeToUtf8Bytes(new CloudSyncPushRequest(), options).Length;
+        var used = minSize;
+        var result = new List<CloudSyncPushRequest>();
+        var words = new List<CloudVocabularyDto>();
+        var texts = new List<CloudTranscriptionDto>();
+        var prompts = new List<CloudPromptDto>();
+        void Flush(CloudPreferencesDto? prefs = null)
+        {
+            if (words.Count + texts.Count + prompts.Count == 0 && prefs is null) return;
+            result.Add(new CloudSyncPushRequest
+            {
+                Vocabulary = words, Transcriptions = texts, CorrectionPrompts = prompts, Preferences = prefs
+            });
+            words = new();
+            texts = new();
+            prompts = new();
+            used = minSize;
+        }
+        void Reserve<T>(T item, int overhead = 1)
+        {
+            var size = JsonSerializer.SerializeToUtf8Bytes(item, options).Length + overhead;
+            if (size + minSize > limit)
+                throw new CloudApiException(CloudApiErrorKind.ValidationError,
+                    "Um registro excede o limite de envio. O conteúdo permanece neste computador.");
+            if (used + size > limit) Flush();
+            used += size;
+        }
+        foreach (var word in Vocabulary) { Reserve(word); words.Add(word); }
+        foreach (var text in Transcriptions.OrderBy(t => t.SourceRecordId is not null)) { Reserve(text); texts.Add(text); }
+        foreach (var prompt in CorrectionPrompts) { Reserve(prompt); prompts.Add(prompt); }
+        if (Preferences is not null) Reserve(Preferences, 15);
+        Flush(Preferences);
+        return result;
+    }
 }
 
 public sealed record CloudSyncPushApplied

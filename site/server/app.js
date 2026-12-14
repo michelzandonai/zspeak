@@ -604,6 +604,14 @@ export async function createApp(options = {}) {
         return sendJson(response, 200, { entitlements: auth.user.entitlements });
       }
 
+      // O visitante consulta a disponibilidade antes de criar conta. Links e
+      // arquivos continuam sujeitos à sessão e à autorização de download.
+      if (method === 'GET' && url.pathname === '/api/releases/status') {
+        return sendJson(response, 200, {
+          platforms: platforms.map(({ id, statusLabel }) => ({ id, statusLabel })),
+        });
+      }
+
       if (method === 'GET' && url.pathname === '/api/downloads') {
         const auth = await authenticatedUser(request);
         if (!auth?.user) return sendJson(response, 401, { error: 'Autenticação necessária' });

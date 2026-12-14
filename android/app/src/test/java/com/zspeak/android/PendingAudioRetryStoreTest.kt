@@ -11,6 +11,32 @@ import java.nio.file.Files
 
 class PendingAudioRetryStoreTest {
 
+    @get:org.junit.Rule
+    val temporaryFolder = org.junit.rules.TemporaryFolder()
+
+    @Test
+    fun newRecordingsAndLateResultsNeverEraseAnotherRequestOrAccount() {
+        val dir = temporaryFolder.newFolder("queue")
+        var owner = "A"
+        val store = PendingAudioRetryStore(dir) { owner }
+        java.io.File(dir, "pending_retry.pcm").writeBytes(byteArrayOf(1, 2))
+        java.io.File(dir, "pending_retry.meta").writeText("first\n1\nOffline")
+        store.migrateLegacyAudio()
+        store.save(byteArrayOf(3, 4), "second")
+        assertEquals(2, store.pendingCount())
+        owner = "B"
+        assertFalse(store.hasPendingAudio())
+        store.save(byteArrayOf(5, 6), "third")
+        store.clear("second")
+        owner = "A"
+        assertArrayEquals(byteArrayOf(3, 4), store.load("second"))
+        store.clear("second")
+        assertEquals("first", store.metadata()?.requestId)
+        assertArrayEquals(byteArrayOf(1, 2), store.load("first"))
+        owner = "B"
+        assertArrayEquals(byteArrayOf(5, 6), store.load())
+    }
+
     @Test
     fun savesUpdatesErrorLoadsAndClearsAtomically() {
         val tempDir = Files.createTempDirectory("zspeak-retry-test").toFile()

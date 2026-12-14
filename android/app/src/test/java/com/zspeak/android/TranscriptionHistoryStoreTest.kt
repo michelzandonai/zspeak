@@ -15,6 +15,38 @@ class TranscriptionHistoryStoreTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun pendingEntrySurvivesHistoryLimitUntilAcknowledged() {
+        val id = java.util.UUID.randomUUID().toString()
+        var pending = setOf(id)
+        val store = TranscriptionHistoryStore(tempFolder.newFolder("pending"), maxItems = 1) { pending }
+        store.append(id = id, text = "Pendente", timestampEpochSeconds = 1.0)
+        store.append(text = "Segundo", timestampEpochSeconds = 2.0)
+        assertEquals(listOf("Segundo", "Pendente"), store.page(0, 10).items.map { it.text })
+        pending = emptySet()
+        store.append(text = "Terceiro", timestampEpochSeconds = 3.0)
+        assertEquals(listOf("Terceiro"), store.page(0, 10).items.map { it.text })
+    }
+
+    @Test
+    fun `500 entries merge by identity and preserve newer deletions in either order`() {
+        val existing = (1..500).map {
+            TranscriptionHistoryItem(id = "id-$it", text = "Ditado $it", timestampEpochSeconds = it.toDouble())
+        }
+        val latest = existing.last()
+        val deleted = latest.copy(deletedAtEpochSeconds = 512.0, updatedAtEpochSeconds = 512.0)
+        val stale = latest.copy(processingMs = 15, updatedAtEpochSeconds = 511.0)
+        val repeated = latest.copy(id = "id-501", timestampEpochSeconds = 501.0)
+        val merged = TranscriptionHistoryStore.mergeUniqueNewestFirst(existing, listOf(deleted, stale, repeated))
+        assertEquals(501, merged.size)
+        assertEquals(repeated, merged.first())
+        assertEquals(deleted, merged[1])
+        val reversed = TranscriptionHistoryStore.mergeUniqueNewestFirst(listOf(stale), listOf(deleted))
+        assertEquals(listOf(deleted), reversed)
+        val tie = stale.copy(updatedAtEpochSeconds = 512.0)
+        assertEquals(listOf(deleted), TranscriptionHistoryStore.mergeUniqueNewestFirst(listOf(deleted), listOf(tie)))
+    }
+
+    @Test
     fun `persists newest first, deduplicates, and paginates`() {
         val dir = tempFolder.newFolder("history")
         val store = TranscriptionHistoryStore(directory = dir, maxItems = 100)

@@ -278,6 +278,61 @@ data class CloudSyncPushRequest(
             put("preferences", preferences.toJson())
         }
     }
+
+    /** O limite inclui o envelope, os separadores e os caracteres escapados em UTF-8. */
+    fun batches(maxBytes: Int = 3 * 1024 * 1024): List<CloudSyncPushRequest> {
+        val batches = mutableListOf<CloudSyncPushRequest>()
+        val terms = mutableListOf<CloudVocabularyItem>()
+        val texts = mutableListOf<CloudTranscriptionItem>()
+        var prefs = preferences
+        fun envelope() = CloudSyncPushRequest(preferences = prefs).toJson().toString().toByteArray().size
+        var bytes = envelope()
+        fun flush() {
+            if (terms.isEmpty() && texts.isEmpty() && prefs == null) return
+            batches.add(CloudSyncPushRequest(terms.toList(), texts.toList(), prefs))
+            terms.clear()
+            texts.clear()
+            prefs = null
+            bytes = envelope()
+        }
+        fun checkSize(size: Int) {
+            if (size > maxBytes) throw CloudApiException.ServerError(
+                "Um item excede o limite de sincronização e continua salvo neste aparelho.",
+            )
+        }
+        checkSize(bytes)
+        fun reserve(json: JSONObject, items: List<*>) {
+            val size = json.toString().toByteArray().size
+            if (bytes + size + (if (items.isEmpty()) 0 else 1) > maxBytes) flush()
+            bytes += size + (if (items.isEmpty()) 0 else 1)
+            checkSize(bytes)
+        }
+        for (term in vocabulary) {
+            reserve(term.toJson(), terms)
+            terms.add(term)
+        }
+        for (text in transcriptions) {
+            reserve(text.toJson(), texts)
+            texts.add(text)
+        }
+        flush()
+        return batches
+    }
+
+    companion object {
+        fun fromArchive(json: JSONObject): CloudSyncPushRequest {
+            val terms = json.getJSONArray("vocabulary")
+            val texts = json.getJSONArray("transcriptions")
+            return CloudSyncPushRequest(
+                vocabulary = List(terms.length()) { requireNotNull(CloudVocabularyItem.fromJson(terms.getJSONObject(it))) },
+                transcriptions = List(texts.length()) { requireNotNull(CloudTranscriptionItem.fromJson(texts.getJSONObject(it))) },
+                preferences = if (json.has("preferences")) {
+                    requireNotNull(CloudPreferencesPayload.fromJson(json.getJSONObject("preferences")))
+                } else null,
+            )
+        }
+    }
+
 }
 
 data class CloudSyncPushResponse(
@@ -287,6 +342,7 @@ data class CloudSyncPushResponse(
     val appliedTranscriptions: Int = 0,
     val appliedPreferences: Boolean = false,
     val rekeyedVocabularyIds: Map<String, String> = emptyMap(),
+    val skippedCrossTenant: Int = 0,
 )
 
 sealed class CloudApiException(message: String) : Exception(message) {

@@ -59,7 +59,7 @@ public interface ICloudSyncClient
 /// </summary>
 public sealed class CloudSyncClient : ICloudSyncClient, IDisposable
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
@@ -99,7 +99,7 @@ public sealed class CloudSyncClient : ICloudSyncClient, IDisposable
         }
 
         _deviceName = string.IsNullOrWhiteSpace(deviceName) ? Environment.MachineName : deviceName;
-        _appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.0.103" : appVersion;
+        _appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.0.108" : appVersion;
     }
 
     public Task<CloudAuthConfigResponse> GetAuthConfigAsync(string baseUrl, CancellationToken cancellationToken = default)

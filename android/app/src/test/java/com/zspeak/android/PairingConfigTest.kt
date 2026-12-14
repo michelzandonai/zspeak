@@ -8,6 +8,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PairingConfigTest {
+    @Test
+    fun audioDestinationHidesCredentialsPathAndParameters() {
+        val config = PairingConfig("https://user:secret@host.example:8443/path?token=private#key", "token")
+        assertEquals("host.example:8443", config.audioDestination)
+        assertEquals("https://host.example:8443", config.displayOrigin)
+        assertEquals("host.example", PairingConfig("https://host.example", "secret").audioDestination)
+    }
+
 
     @Test
     fun parseAndRoundTripValidUri() {

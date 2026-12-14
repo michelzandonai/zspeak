@@ -676,6 +676,19 @@ public sealed class VocabularyStore
         return changed;
     }
 
+    internal async Task RestorePendingAsync(IReadOnlyList<CloudVocabularyDto> items, CancellationToken cancellationToken)
+    {
+        await ApplyRemoteDeltaAsync(items, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            foreach (var item in items)
+                if (Guid.TryParse(item.Id, out var id)) _dirtyIds.Add(id);
+            await SaveUnlockedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
     public async Task ResetForAccountSwitchAsync(CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);

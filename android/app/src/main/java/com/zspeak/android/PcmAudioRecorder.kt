@@ -8,6 +8,30 @@ import android.os.Process
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Guarda a gravação uma vez e copia só o intervalo solicitado pela prévia. */
+internal class PcmCaptureBuffer(
+    private val maxBytes: Int = 16_000 * 2 * 60 * 10,
+) : ByteArrayOutputStream(minOf(32_000 * 15, maxBytes)) {
+    init { require(maxBytes > 0 && maxBytes % PcmAudioMath.BYTES_PER_SAMPLE == 0) }
+
+    /** Sinaliza a passagem pelo limite uma única vez, mesmo no meio de um bloco do microfone. */
+    fun appendChunk(bytes: ByteArray, length: Int): Boolean {
+        if (count == maxBytes) return false
+        write(bytes, 0, minOf(length, maxBytes - count))
+        return count == maxBytes
+    }
+
+    fun preview(maxBytes: Int): PcmAudioRecorder.PreviewSnapshot {
+        val total = count - count % PcmAudioMath.BYTES_PER_SAMPLE
+        val length = minOf(total, maxBytes.coerceAtLeast(0))
+        return PcmAudioRecorder.PreviewSnapshot(
+            bytes = buf.copyOfRange(total - length, total),
+            totalBytes = total,
+            truncated = length < total,
+        )
+    }
+}
+
 /** Captura áudio direto do microfone em PCM16LE 16 kHz mono na RAM (zero I/O em disco). */
 class PcmAudioRecorder {
     data class PreviewSnapshot(
@@ -20,10 +44,10 @@ class PcmAudioRecorder {
     private var audioRecord: AudioRecord? = null
     private var readerThread: Thread? = null
     private val outputLock = Any()
-    private var outputStream = ByteArrayOutputStream(32_000 * 10)
+    private var outputStream = PcmCaptureBuffer()
 
     @SuppressLint("MissingPermission")
-    fun start(onRms: (Float) -> Unit) {
+    fun start(onLimitReached: () -> Unit, onRms: (Float) -> Unit) {
         if (isRecording.get()) return
 
         val minBuf = AudioRecord.getMinBufferSize(
@@ -37,7 +61,7 @@ class PcmAudioRecorder {
             ?: throw IllegalStateException("Não foi possível inicializar o microfone em 16 kHz.")
 
         synchronized(outputLock) {
-            outputStream = ByteArrayOutputStream(32_000 * 15)
+            outputStream = PcmCaptureBuffer()
         }
 
         audioRecord = recorder
@@ -50,10 +74,10 @@ class PcmAudioRecorder {
             while (isRecording.get()) {
                 val read = recorder.read(chunk, 0, chunk.size)
                 if (read > 0) {
-                    synchronized(outputLock) {
-                        if (outputStream.size() < MAX_AUDIO_BYTES) {
-                            outputStream.write(chunk, 0, read)
-                        }
+                    val full = synchronized(outputLock) { outputStream.appendChunk(chunk, read) }
+                    if (full) {
+                        onLimitReached()
+                        break
                     }
                     onRms(PcmAudioMath.normalizedRms(chunk, read))
                 } else if (read < 0) {
@@ -81,7 +105,7 @@ class PcmAudioRecorder {
 
         return synchronized(outputLock) {
             val bytes = outputStream.toByteArray()
-            outputStream.reset()
+            outputStream = PcmCaptureBuffer()
             bytes
         }
     }
@@ -101,33 +125,14 @@ class PcmAudioRecorder {
         }
 
         synchronized(outputLock) {
-            outputStream.reset()
+            outputStream = PcmCaptureBuffer()
         }
     }
 
     /** Copia de forma thread-safe a janela mais recente do áudio para prévia ao vivo. */
     fun snapshotForPreview(maxDurationSeconds: Int = 12): PreviewSnapshot {
         val maxBytes = maxDurationSeconds * PcmAudioMath.SAMPLE_RATE * PcmAudioMath.BYTES_PER_SAMPLE
-        val full = synchronized(outputLock) {
-            outputStream.toByteArray()
-        }
-        val alignedTotal = full.size - (full.size % PcmAudioMath.BYTES_PER_SAMPLE)
-        if (alignedTotal <= 0) {
-            return PreviewSnapshot(byteArrayOf(), totalBytes = 0, truncated = false)
-        }
-        if (alignedTotal <= maxBytes) {
-            return PreviewSnapshot(
-                bytes = if (alignedTotal == full.size) full else full.copyOf(alignedTotal),
-                totalBytes = alignedTotal,
-                truncated = false,
-            )
-        }
-        val start = alignedTotal - maxBytes
-        return PreviewSnapshot(
-            bytes = full.copyOfRange(start, alignedTotal),
-            totalBytes = alignedTotal,
-            truncated = true,
-        )
+        return synchronized(outputLock) { outputStream.preview(maxBytes) }
     }
 
     @SuppressLint("MissingPermission")
@@ -153,10 +158,5 @@ class PcmAudioRecorder {
             candidate.release()
         }
         return null
-    }
-
-    companion object {
-        // Limite de 10 minutos a 16 kHz PCM16 mono (~19.2 MB).
-        private const val MAX_AUDIO_BYTES = 16_000 * 2 * 60 * 10
     }
 }

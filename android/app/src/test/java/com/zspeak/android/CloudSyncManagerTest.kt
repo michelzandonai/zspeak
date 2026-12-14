@@ -153,6 +153,62 @@ class CloudSyncManagerTest {
     }
 
     @Test
+    fun batchesRespectUtf8EscapingAndNeverSplitAnItem() {
+        val now = CloudIsoTime.nowIso()
+        val items = (1..5).map {
+            CloudTranscriptionItem(
+                id = UUID.randomUUID().toString(),
+                text = "Olá 🔉 \"teste\"\n".repeat(40),
+                recordedAt = now,
+                updatedAt = now,
+            )
+        }
+        val request = CloudSyncPushRequest(
+            transcriptions = items,
+            preferences = CloudPreferencesPayload(mapOf("android.hapticEnabled" to false), now),
+        )
+        val max = request.copy(transcriptions = items.take(1)).toJson().toString().toByteArray().size
+        val batches = request.batches(max)
+        assertTrue(batches.size > 1)
+        assertEquals(items, batches.flatMap { it.transcriptions })
+        assertEquals(1, batches.count { it.preferences != null })
+        assertTrue(batches.all { it.toJson().toString().toByteArray().size <= max })
+        assertTrue(runCatching { request.batches(180) }.exceptionOrNull() is CloudApiException.ServerError)
+        assertTrue(CloudSyncPushRequest().batches().isEmpty())
+    }
+
+    @Test
+    fun rejectedPushAndChangesDuringUploadRemainPending() {
+        val fx = newFixture()
+        try {
+            val id = UUID.randomUUID().toString()
+            var pushes = 0
+            server = CloudLocalStubServer { req ->
+                if (req.path.startsWith("/api/sync?")) {
+                    CloudStubResp(200, """{"ok":true,"serverTime":"2026-12-09T05:00:00.000Z","nextCursor":"cursor"}""")
+                } else {
+                    pushes++
+                    if (pushes == 2) fx.manager.recordLocalTranscription(id, "Editado durante envio")
+                    val skipped = if (pushes == 1) 1 else 0
+                    CloudStubResp(200, """{"ok":true,"applied":{"skippedCrossTenant":$skipped}}""")
+                }
+            }.also { it.start() }
+            fx.authStore.baseUrl = server!!.baseUrl
+            fx.authStore.saveAuthSession("token", CloudUserProfile("u-a", "a@zspeak.app", "Conta A"))
+            fx.manager.recordLocalTranscription(id, "Antes do envio")
+            assertFalse(fx.manager.syncNow().ok)
+            assertTrue(id in fx.authStore.dirtyHistoryIds)
+            assertTrue(fx.manager.syncNow().ok)
+            assertTrue(id in fx.authStore.dirtyHistoryIds)
+            assertTrue(fx.manager.syncNow().ok)
+            assertFalse(id in fx.authStore.dirtyHistoryIds)
+            assertEquals(3, pushes)
+        } finally {
+            fx.cleanup()
+        }
+    }
+
+    @Test
     fun registerSendsOptionalInviteCodeAndHandlesClosedRegistration403() {
         val receivedBodies = mutableListOf<JSONObject>()
         server = CloudLocalStubServer { req ->
@@ -641,6 +697,12 @@ class CloudSyncManagerTest {
             assertEquals(1, fx.historyStore.activeCount())
             assertTrue(fx.vocabStore.activeEntries().any { it.term == "SegredoA" })
 
+            val offlineId = UUID.randomUUID().toString()
+            fx.manager.recordLocalTranscription(offlineId, "Texto ainda sem confirmação")
+            fx.manager.addOrMergeVocabulary("TermoPendente")
+            val audio = PendingAudioRetryStore(fx.dir) { fx.authStore.localOwner }
+            audio.save(byteArrayOf(1, 2), "pendente-a")
+
             // 4) Logout seguido de login na Conta B isola completamente os stores e ZERO vazamento no push!
             fx.manager.logout()
             assertTrue(fx.manager.login(server!!.baseUrl, "conta-b@zspeak.app", "Password123").ok)
@@ -655,6 +717,18 @@ class CloudSyncManagerTest {
             assertEquals(listOf("Texto exclusivo da Conta B"), fx.historyStore.page(0, 10).items.map { it.text })
             assertEquals(listOf("Terraform"), fx.vocabStore.activeEntries().map { it.term })
             assertEquals("user-b", fx.authStore.lastSyncedUserId)
+            assertTrue("O primeiro pull não deve devolver ao servidor os dados baixados", pushesForB.isEmpty())
+            assertFalse(audio.hasPendingAudio())
+
+            fx.manager.logout()
+            assertTrue(fx.manager.login(server!!.baseUrl, "conta-a@zspeak.app", "Password123").ok)
+            assertEquals(listOf("Texto ainda sem confirmação"), fx.historyStore.page(0, 10).items.map { it.text })
+            assertEquals(listOf("TermoPendente"), fx.vocabStore.activeEntries().map { it.term })
+            assertTrue(pushedByToken.getValue("Bearer tok-conta-a").last().toString().contains(offlineId))
+            assertTrue(fx.authStore.dirtyHistoryIds.isEmpty())
+            assertTrue(fx.authStore.dirtyVocabularyIds.isEmpty())
+            assertEquals("pendente-a", audio.metadata()?.requestId)
+            assertTrue(fx.dir.listFiles().orEmpty().none { it.name.startsWith("pending-sync-") })
         } finally {
             fx.cleanup()
         }

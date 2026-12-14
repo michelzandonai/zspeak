@@ -537,6 +537,15 @@ test('catálogo expõe URL somente quando configurada explicitamente', async () 
   const configuredBaseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
+    const status = await fetch(`${configuredBaseUrl}/api/releases/status`);
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), {
+      platforms: [
+        { id: 'macos', statusLabel: 'Download disponível' },
+        { id: 'windows', statusLabel: 'Publicação em preparação' },
+      ],
+    });
+    assert.equal((await fetch(`${configuredBaseUrl}/api/downloads`)).status, 401);
     const registration = await fetch(`${configuredBaseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { Origin: configuredBaseUrl, 'Content-Type': 'application/json' },

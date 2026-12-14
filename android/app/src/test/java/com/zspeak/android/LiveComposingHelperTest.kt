@@ -4,6 +4,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class LiveComposingHelperTest {
+    @Test
+    fun onlyTheOriginalVisibleEditorCanReceiveAResultAutomatically() {
+        assertEquals(true, LiveComposingHelper.canInsertAutomatically(8, 8, visible = true))
+        assertEquals(false, LiveComposingHelper.canInsertAutomatically(7, 8, visible = true))
+        assertEquals(false, LiveComposingHelper.canInsertAutomatically(8, 8, visible = false))
+        assertEquals(false, LiveComposingHelper.canInsertAutomatically(null, 8, visible = true))
+    }
+
 
     @Test
     fun formatForInlineInsertHandlesSpacingAndPunctuation() {

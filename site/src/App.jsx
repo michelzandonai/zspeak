@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { version as siteVersion } from '../package.json';
 import {
   ArrowRight,
@@ -37,7 +37,35 @@ const productShots = [
   },
 ];
 
-const localItems = ['Áudio', 'Texto', 'Histórico', 'Vocabulário', 'Modelos de IA'];
+const localItems = ['Áudio gravado no computador', 'Modelos de transcrição', 'Processamento da fala'];
+
+function useDialogFocus() {
+  const dialog = useRef(null);
+  useEffect(() => {
+    const previous = document.activeElement;
+    const element = dialog.current;
+    (element.querySelector('input') ?? element.querySelector('.close-button'))?.focus();
+    function trapFocus(event) {
+      if (event.key !== 'Tab') return;
+      const controls = element.querySelectorAll('button:enabled, input:enabled, a[href]');
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    }
+    element.addEventListener('keydown', trapFocus);
+    return () => {
+      element.removeEventListener('keydown', trapFocus);
+      previous?.focus();
+    };
+  }, []);
+  return dialog;
+}
 
 async function api(path, options = {}) {
   const response = await fetch(`${API_URL}${path}`, {
@@ -74,6 +102,7 @@ function AuthDialog({ initialMode, onClose, onAuthenticated }) {
   const [registrationMode, setRegistrationMode] = useState('open');
   const [showInviteField, setShowInviteField] = useState(false);
   const titleId = useId();
+  const dialog = useDialogFocus();
 
   useEffect(() => {
     let active = true;
@@ -122,14 +151,14 @@ function AuthDialog({ initialMode, onClose, onAuthenticated }) {
 
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section className="auth-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <section ref={dialog} className="auth-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} onKeyDown={(event) => { if (event.key === 'Escape') onClose(); }}>
         <button className="icon-button close-button" type="button" onClick={onClose} aria-label="Fechar">
           <X size={20} />
         </button>
         <div className="auth-mark"><LockKey size={24} weight="fill" /></div>
         <p className="kicker">Sua entrada no zspeak</p>
         <h2 id={titleId}>{mode === 'register' ? 'Crie sua conta.' : 'Que bom ter você de volta.'}</h2>
-        <p className="auth-intro">A conta libera o acesso. Áudio, transcrições, histórico e vocabulário continuam apenas no seu computador.</p>
+        <p className="auth-intro">Use a conta para acessar os downloads. Ao entrar no app, seu histórico de textos, vocabulário, prompts e algumas preferências são sincronizados com a nuvem.</p>
         {isRegistrationClosed ? (
           <div className="auth-closed-box" role="status">
             <p className="form-notice">Novos cadastros estão temporariamente fechados. Se você já tem uma conta, entre abaixo.</p>
@@ -196,24 +225,56 @@ function AuthDialog({ initialMode, onClose, onAuthenticated }) {
   );
 }
 
-function DownloadDialog({ onClose }) {
+function DownloadDialog({ onClose, onLogin, onExpired }) {
+  const dialog = useDialogFocus();
   const [releases, setReleases] = useState(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    api('/downloads').then(setReleases).catch((requestError) => setError(requestError.message));
-  }, []);
+    const controller = new AbortController();
+    api('/downloads', { signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(data.platforms)) throw new Error('Resposta de downloads inválida.');
+        setReleases(data);
+      })
+      .catch((requestError) => {
+        if (controller.signal.aborted) return;
+        if (requestError.status === 401) onExpired(null);
+        setError(requestError);
+      });
+    return () => controller.abort();
+  }, [attempt, onExpired]);
+
+  const available = releases?.platforms.some((platform) => Boolean(platform.url));
+  const expired = error?.status === 401;
+  const denied = error?.status === 403;
 
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section className="download-dialog" role="dialog" aria-modal="true" aria-labelledby="download-title">
+      <section ref={dialog} className="download-dialog" role="dialog" aria-modal="true" aria-labelledby="download-title" onKeyDown={(event) => { if (event.key === 'Escape') onClose(); }}>
         <button className="icon-button close-button" type="button" onClick={onClose} aria-label="Fechar"><X size={20} /></button>
-        <p className="kicker">Acesso liberado</p>
+        <p className="kicker">{available ? 'Acesso liberado' : 'Downloads'}</p>
         <h2 id="download-title">Escolha seu sistema.</h2>
-        <p>Baixe o instalador do seu sistema quando ele estiver disponível.</p>
-        {error && <p className="form-error" role="alert">{error}</p>}
-        {!releases && !error && <p className="loading-copy">Carregando opções…</p>}
-        {releases && (
+        {error && (
+          <div className="download-error">
+            <p className="form-error" role="alert">
+              {expired ? 'Sua sessão expirou. Entre novamente para acessar os downloads.'
+                : denied ? 'Sua conta não tem acesso aos instaladores para computador.'
+                  : 'Não foi possível consultar os downloads. Verifique sua conexão e tente novamente.'}
+            </p>
+            {expired && <button className="button primary" type="button" onClick={onLogin}>Entrar novamente</button>}
+            {!expired && !denied && (
+              <button className="button primary" type="button" onClick={() => { setError(null); setAttempt((value) => value + 1); }}>
+                Tentar novamente
+              </button>
+            )}
+          </div>
+        )}
+        {!releases && !error && <p className="loading-copy" role="status">Consultando downloads…</p>}
+        {releases && <p role="status">{available ? 'Baixe o instalador para o seu computador.' : 'Os instaladores ainda estão em preparação.'}</p>}
+        {releases?.platforms.length > 0 && (
           <div className="download-options">
             {releases.platforms.map((platform) => (
               <article key={platform.id}>
@@ -237,9 +298,21 @@ export function App() {
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [user, setUser] = useState(null);
   const [activeShot, setActiveShot] = useState(0);
+  const [releaseStatus, setReleaseStatus] = useState({});
 
   useEffect(() => {
-    api('/auth/me').then((data) => setUser(data.user)).catch(() => setUser(null));
+    const controller = new AbortController();
+    api('/auth/me', { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) setUser(data.user); })
+      .catch(() => {});
+    api('/releases/status', { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setReleaseStatus(Object.fromEntries(data.platforms.map(({ id, statusLabel }) => [id, statusLabel])));
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
   }, []);
 
   function requestAccess(mode = 'register') {
@@ -298,7 +371,7 @@ export function App() {
             <ul className="trust-list" aria-label="Diferenciais">
               <li><Check size={16} weight="bold" /> Processamento local</li>
               <li><Check size={16} weight="bold" /> Funciona offline</li>
-              <li><Check size={16} weight="bold" /> Só a conta é online</li>
+              <li><Check size={16} weight="bold" /> Sincronização opcional</li>
             </ul>
           </div>
           <div className="hero-product" aria-label="zspeak transcrevendo ao vivo no macOS">
@@ -316,7 +389,7 @@ export function App() {
 
         <section className="flow-strip" aria-label="Fluxo local">
           <div className="shell flow-row">
-            <span><Microphone size={18} /> Sua voz</span><ArrowRight size={16} /><span><Waveform size={18} /> Parakeet V3</span><ArrowRight size={16} /><span><Sparkle size={18} /> Texto pronto</span><ArrowRight size={16} /><span><Monitor size={18} /> Seu app</span>
+            <span><Microphone size={18} /> Sua voz</span><ArrowRight size={16} /><span><Waveform size={18} /> Parakeet</span><ArrowRight size={16} /><span><Sparkle size={18} /> Texto pronto</span><ArrowRight size={16} /><span><Monitor size={18} /> Seu app</span>
           </div>
         </section>
 
@@ -348,13 +421,13 @@ export function App() {
             </div>
             <div className="platform-grid">
               <article className="platform-card">
-                <div className="platform-card-top"><span className="os-badge">macOS</span><span className="status ready"><i /> Em validação</span></div>
+                <div className="platform-card-top"><span className="os-badge">macOS</span><span className="status"><i /> {releaseStatus.macos || 'Consulte a disponibilidade'}</span></div>
                 <h3>Feito para Apple Silicon.</h3>
                 <p>SwiftUI, CoreML e Apple Neural Engine para transcrição rápida, silenciosa e local.</p>
                 <ul><li><Check size={16} /> Overlay e menu bar</li><li><Check size={16} /> Atalho configurável</li><li><Check size={16} /> Arquivos e reuniões</li><li><Check size={16} /> LLM local opcional</li></ul>
               </article>
               <article className="platform-card dark-card">
-                <div className="platform-card-top"><span className="os-badge">Windows 11</span><span className="status building"><i /> Em desenvolvimento</span></div>
+                <div className="platform-card-top"><span className="os-badge">Windows 11</span><span className="status"><i /> {releaseStatus.windows || 'Consulte a disponibilidade'}</span></div>
                 <h3>Nativo, sem atalhos.</h3>
                 <p>C#/.NET 8, WPF, WASAPI e ONNX Runtime em uma implementação independente.</p>
                 <ul><li><Check size={16} /> Tray e overlay</li><li><Check size={16} /> Hotkey global</li><li><Check size={16} /> Inserção no app ativo</li><li><Check size={16} /> Instalador por usuário</li></ul>
@@ -365,21 +438,22 @@ export function App() {
 
         <section className="section privacy shell" id="privacidade">
           <div className="privacy-copy">
-            <p className="eyebrow"><span /> Local por arquitetura</p>
-            <h2>O login sabe quem você é.<br />Não sabe o que você disse.</h2>
-            <p>A conta é a única etapa online obrigatória. Depois disso, o conteúdo de uso permanece no seu dispositivo.</p>
-            <button className="text-button" type="button" onClick={() => requestAccess('register')}>Criar minha conta <ArrowRight size={17} weight="bold" /></button>
+            <p className="eyebrow"><span /> Privacidade</p>
+            <h2>Onde ficam<br />seus dados?</h2>
+            <p>O computador transcreve sua voz. Ao entrar no app, a conta sincroniza o histórico de textos, o vocabulário, os prompts e algumas preferências. O áudio fica fora dessa sincronização.</p>
+            <p>No ditado remoto, o celular envia áudio ao Mac pela conexão que você configurou. O Mac devolve o texto ao celular.</p>
+            <button className="text-button" type="button" onClick={() => requestAccess('register')}>{user ? 'Acessar downloads' : 'Criar minha conta'} <ArrowRight size={17} weight="bold" /></button>
           </div>
           <div className="privacy-panel">
             <span className="privacy-panel-label">Fica no computador</span>
             {localItems.map((item, index) => <div key={item}><span>{String(index + 1).padStart(2, '0')}</span><strong>{item}</strong><LockKey size={19} /></div>)}
-            <small>Sem upload de áudio. Sem sincronização de transcrições. Sem telemetria de conteúdo.</small>
+            <small>Para transcrever offline, baixe o modelo antes de desconectar o computador.</small>
           </div>
         </section>
 
         <section className="cta shell">
           <img src="/assets/zspeak-icon.png" alt="" />
-          <div><p className="eyebrow"><span /> Sua voz, no seu fluxo</p><h2>Comece com uma conta.<br />Continue localmente.</h2></div>
+          <div><p className="eyebrow"><span /> Sua voz, no seu fluxo</p><h2>Acesse os instaladores<br />com sua conta.</h2></div>
           <button className="button light" type="button" onClick={() => requestAccess('register')}>{user ? 'Acessar downloads' : 'Criar conta'} <ArrowRight size={19} weight="bold" /></button>
         </section>
       </main>
@@ -394,7 +468,7 @@ export function App() {
       </footer>
 
       {authMode && <AuthDialog initialMode={authMode} onClose={() => setAuthMode(null)} onAuthenticated={(authenticatedUser) => { setUser(authenticatedUser); setAuthMode(null); setDownloadOpen(true); }} />}
-      {downloadOpen && <DownloadDialog onClose={() => setDownloadOpen(false)} />}
+      {downloadOpen && <DownloadDialog onClose={() => setDownloadOpen(false)} onExpired={setUser} onLogin={() => { setDownloadOpen(false); setAuthMode('login'); }} />}
     </>
   );
 }
