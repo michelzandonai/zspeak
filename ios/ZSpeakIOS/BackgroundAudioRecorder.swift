@@ -26,6 +26,8 @@ final class SampleAccumulator: @unchecked Sendable {
     private let capturingFlag = OSAllocatedUnfairLock(initialState: false)
     private var samples: [Float] = []
     private var capturing = false
+    private var sampleLimit: Int?
+    private var onLimitReached: (@Sendable () -> Void)?
     private var rms: Float = 0
     private var receivedBufferCount: Int = 0
 
@@ -60,8 +62,10 @@ final class SampleAccumulator: @unchecked Sendable {
         lock.unlock()
     }
 
-    func beginCapture() {
+    func beginCapture(sampleLimit: Int? = nil, onLimitReached: (@Sendable () -> Void)? = nil) {
         lock.lock()
+        self.sampleLimit = sampleLimit
+        self.onLimitReached = onLimitReached
         samples.removeAll(keepingCapacity: true)
         samples.reserveCapacity(16_000 * 15)
         rms = 0
@@ -78,6 +82,7 @@ final class SampleAccumulator: @unchecked Sendable {
         capturing = false
         rms = 0
         chunkHandler = nil
+        onLimitReached = nil
         let captured = samples
         samples.removeAll(keepingCapacity: false)
         lock.unlock()
@@ -91,6 +96,7 @@ final class SampleAccumulator: @unchecked Sendable {
         capturing = false
         rms = 0
         chunkHandler = nil
+        onLimitReached = nil
         samples.removeAll(keepingCapacity: false)
         lock.unlock()
         levelChannel.reset()
@@ -164,8 +170,18 @@ final class SampleAccumulator: @unchecked Sendable {
 
         var shouldPublish = false
         var activeChunkHandler: (@Sendable ([Float]) -> Void)?
+        var reachedLimit: (@Sendable () -> Void)?
         lock.lock()
         if capturing {
+            if let sampleLimit {
+                let remaining = max(0, sampleLimit - samples.count)
+                if mono16k.count >= remaining {
+                    mono16k = Array(mono16k.prefix(remaining))
+                    reachedLimit = onLimitReached
+                    onLimitReached = nil
+                    capturingFlag.withLock { $0 = false }
+                }
+            }
             samples.append(contentsOf: mono16k)
             rms = level
             receivedBufferCount += 1
@@ -176,6 +192,7 @@ final class SampleAccumulator: @unchecked Sendable {
         if shouldPublish {
             levelChannel.publish(level: level)
             activeChunkHandler?(mono16k)
+            reachedLimit?()
         }
     }
 
@@ -289,6 +306,8 @@ final class BackgroundAudioRecorder {
     var onEngineRecovered: (@MainActor () -> Void)?
     var onSessionDeactivatedBySystem: (@MainActor () -> Void)?
     var onCapturedSamples: (@Sendable ([Float]) -> Void)?
+    var onRemoteLimitReached: (@Sendable () -> Void)?
+    nonisolated static let remoteSampleLimit = 16_000 * 60 * 10
     private(set) var isEngineRunning = false
     private(set) var isCapturing = false
     private(set) var isInputTapInstalled = false
@@ -296,7 +315,7 @@ final class BackgroundAudioRecorder {
     nonisolated static let standbyIOBufferDurationSeconds: TimeInterval = 0.15
     nonisolated static let recordingIOBufferDurationSeconds: TimeInterval = 0.04
     nonisolated static var preferredIOBufferDurationSeconds: TimeInterval { standbyIOBufferDurationSeconds }
-    nonisolated static let recoveryBackoffDelaysMs: [UInt64] = [150, 500, 1200, 2500]
+    nonisolated static let recoveryBackoffDelaysMs: [UInt64] = [150, 500, 1200, 2500, 5000]
     var isLiveAudioRunning: Bool {
         isEngineRunning && engine?.isRunning == true
     }
@@ -343,9 +362,15 @@ final class BackgroundAudioRecorder {
         ) { [weak self] note in
             let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let interruptionType = rawType.flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
+            let rawReason = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
+            let interruptionReason = rawReason.flatMap { AVAudioSession.InterruptionReason(rawValue: $0) }
             Task { @MainActor [weak self] in
                 guard let self, !self.isTransitioningAudioMode else { return }
                 if interruptionType == .began {
+                    // Em standby sem tap de entrada, ignorar mute do microfone evita pausar o keep-alive à toa.
+                    if interruptionReason == .builtInMicMuted && !self.isCapturing {
+                        return
+                    }
                     self.needsReconfigure = true
                     self.engine?.pause()
                 } else if interruptionType == .ended, self.shouldKeepRunning {
@@ -432,6 +457,7 @@ final class BackgroundAudioRecorder {
                     self.onEngineRecovered?()
                     return
                 }
+                self.isTransitioningAudioMode = true
                 let session = AVAudioSession.sharedInstance()
                 try? session.setCategory(
                     .playAndRecord,
@@ -441,6 +467,7 @@ final class BackgroundAudioRecorder {
                 try? session.setPreferredIOBufferDuration(Self.standbyIOBufferDurationSeconds)
                 try? session.setActive(true)
                 try? self.engine?.start()
+                self.isTransitioningAudioMode = false
                 if self.engine?.isRunning != true {
                     try? await self.warmUp(keepSessionActive: true)
                 }
@@ -637,12 +664,13 @@ final class BackgroundAudioRecorder {
 
         levelChannel.prepare()
         accumulator.setChunkHandler(onCapturedSamples)
-        accumulator.beginCapture()
+        let limit = onRemoteLimitReached == nil ? nil : Self.remoteSampleLimit
+        accumulator.beginCapture(sampleLimit: limit, onLimitReached: onRemoteLimitReached)
         do {
             try installInputTapIfNeeded()
         } catch {
             try buildAndStartEngine()
-            accumulator.beginCapture()
+            accumulator.beginCapture(sampleLimit: limit, onLimitReached: onRemoteLimitReached)
             try installInputTapIfNeeded()
         }
         isCapturing = true

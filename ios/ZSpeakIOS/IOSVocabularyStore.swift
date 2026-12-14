@@ -220,7 +220,7 @@ public final class IOSVocabularyStore {
     public var onLocalRecordMutated: (@MainActor (UUID) -> Void)?
 
     private var storedRecords: [IOSVocabularyEntry] = []
-    private let baseDirectory: URL
+    let baseDirectory: URL
     private let vocabularyFile: URL
     private let seedMarkerFile: URL
     @ObservationIgnored
@@ -514,6 +514,8 @@ public final class IOSVocabularyStore {
             )
 
             if let idx = storedRecords.firstIndex(where: { $0.id == remoteID }) {
+                if storedRecords[idx].deletedAt != nil, remoteDeletedAt == nil,
+                   remoteUpdatedAt <= storedRecords[idx].updatedAt { continue }
                 if remoteUpdatedAt >= storedRecords[idx].updatedAt || addedPreservedAliases {
                     let combinedAliases = Self.mergeAliases(remoteEntry.aliases, storedRecords[idx].aliases)
                     let finalEntry = IOSVocabularyEntry(

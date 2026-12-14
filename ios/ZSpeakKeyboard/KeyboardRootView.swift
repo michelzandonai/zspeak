@@ -74,11 +74,15 @@ struct KeyboardTopBarView: View {
         isRecording || isBusy || isReadyToInsert || isErrorWithRetry
     }
 
+    private var isClipboardCardExpanded: Bool {
+        !isVoiceCardExpanded && controller.isClipboardPreviewExpanded && controller.clipboardItem != nil
+    }
+
     private var heightMode: KeyboardHeightMode {
         if controller.isHistoryPresented {
             return .history
         }
-        return isVoiceCardExpanded ? .composer : .compact
+        return (isVoiceCardExpanded || isClipboardCardExpanded) ? .composer : .compact
     }
 
     private var statusDotColor: Color {
@@ -107,7 +111,7 @@ struct KeyboardTopBarView: View {
             if controller.needsModelDownload {
                 return "Baixar modelo"
             }
-            return controller.isSleepingForBattery ? "Ligar" : "Falar"
+            return "Falar"
         case .starting, .transcribing:
             return "•••"
         case .recording:
@@ -117,7 +121,7 @@ struct KeyboardTopBarView: View {
         case .waitingReturn:
             return "Voltando..."
         case .error:
-            return controller.needsCompanionWakeInApp ? "Ligar" : "Tentar"
+            return controller.needsCompanionWakeInApp ? "Falar" : "Tentar"
         }
     }
 
@@ -145,6 +149,8 @@ struct KeyboardTopBarView: View {
                 VStack(spacing: 3) {
                     if isVoiceCardExpanded {
                         claudeVoiceCard
+                    } else if isClipboardCardExpanded, let item = controller.clipboardItem {
+                        clipboardPreviewCard(for: item)
                     } else {
                         topVoiceBar
                     }
@@ -371,7 +377,8 @@ struct KeyboardTopBarView: View {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 6, height: 6)
-                Text(RecordingTimerFormatter.format(elapsedSeconds: elapsed))
+                Text(RecordingTimerFormatter.format(elapsedSeconds: elapsed) +
+                     (controller.engineMode == .remote ? " / 10:00" : ""))
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.95))
             }
@@ -383,7 +390,7 @@ struct KeyboardTopBarView: View {
                     .strokeBorder(Color.red.opacity(0.45), lineWidth: 0.7)
             )
         }
-        .accessibilityLabel("Tempo de gravação")
+        .accessibilityLabel(controller.engineMode == .remote ? "Tempo de gravação, limite de dez minutos" : "Tempo de gravação")
     }
 
     // MARK: - Barra única superior (40pt)
@@ -473,6 +480,12 @@ struct KeyboardTopBarView: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let feedback = controller.clipboardFeedbackMessage {
+                    clipboardFeedbackPill(message: feedback)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if controller.state == .idle, let item = controller.clipboardItem {
+                    clipboardCompactPill(for: item)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if controller.isSleepingForBattery && controller.state == .idle {
                     Text("Mic em economia")
@@ -613,6 +626,351 @@ struct KeyboardTopBarView: View {
             .frame(width: 26, height: 26)
             .background(bg, in: Circle())
             .accessibilityLabel(label)
+    }
+
+    // MARK: - Prévia e Colagem da Área de Transferência
+
+    private func clipboardAccentColor(for kind: KeyboardClipboardKind) -> Color {
+        switch kind {
+        case .image: return Color(red: 0xBF / 255.0, green: 0x5A / 255.0, blue: 0xF2 / 255.0)
+        case .document: return .orange
+        case .url: return .cyan
+        case .text: return KeyboardPalette.insertAccent
+        }
+    }
+
+    private func clipboardIconName(for item: KeyboardClipboardItem) -> String {
+        if item.permissionRestricted {
+            return "lock.doc.fill"
+        }
+        switch item.kind {
+        case .image: return "photo.fill"
+        case .document: return "doc.text.fill"
+        case .url: return "link"
+        case .text: return "doc.on.clipboard.fill"
+        }
+    }
+
+    private func clipboardFeedbackPill(message: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: message.contains("✓") ? "checkmark.circle.fill" : "info.circle.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(message.contains("✓") ? Color.green : Color.cyan)
+            Text(message)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            (message.contains("✓") ? Color.green : Color.cyan).opacity(0.16),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder((message.contains("✓") ? Color.green : Color.cyan).opacity(0.35), lineWidth: 0.7)
+        )
+        .accessibilityLabel(message)
+    }
+
+    private func clipboardCompactPill(for item: KeyboardClipboardItem) -> some View {
+        let accent = clipboardAccentColor(for: item.kind)
+        return HStack(spacing: 5) {
+            if let thumbData = item.thumbnailData {
+                ClipboardThumbnailView(
+                    data: thumbData,
+                    cacheKey: item.changeCount,
+                    contentMode: .fill
+                )
+                .frame(width: 20, height: 20)
+                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6)
+                )
+            } else {
+                Image(systemName: clipboardIconName(for: item))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
+
+            Text(item.title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(.white.opacity(0.45))
+        }
+        .padding(.leading, item.thumbnailData != nil ? 4 : 8)
+        .padding(.trailing, 7)
+        .padding(.vertical, item.thumbnailData != nil ? 3 : 5)
+        .background(Color.white.opacity(0.10), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(accent.opacity(0.38), lineWidth: 0.75)
+        )
+        .contentShape(Capsule())
+        .onTapGesture {
+            haptics.keyTap()
+            controller.toggleClipboardPreview()
+        }
+        .highPriorityGesture(
+            LongPressGesture(minimumDuration: 0.32, maximumDistance: 24)
+                .onEnded { _ in
+                    haptics.actionTap()
+                    if item.insertableText != nil {
+                        _ = controller.insertClipboardText()
+                    } else {
+                        controller.toggleClipboardPreview()
+                    }
+                }
+        )
+        .accessibilityLabel("Prévia copiada: \(item.title). Toque para abrir ou segure para colar")
+    }
+
+    private func clipboardPreviewCard(for item: KeyboardClipboardItem) -> some View {
+        let accent = clipboardAccentColor(for: item.kind)
+        return HStack(spacing: 10) {
+            if let thumbData = item.thumbnailData {
+                ZStack(alignment: .bottomLeading) {
+                    ClipboardThumbnailView(
+                        data: thumbData,
+                        cacheKey: item.changeCount,
+                        contentMode: .fit
+                    )
+                    .frame(width: 62, height: 76)
+                    .background(Color.black.opacity(0.32))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                    )
+
+                    Text(item.typeBadge)
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(accent.opacity(0.88), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .padding(3)
+                }
+                .frame(width: 62, height: 76)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    if item.thumbnailData == nil {
+                        HStack(spacing: 3) {
+                            Image(systemName: clipboardIconName(for: item))
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(item.typeBadge)
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(accent.opacity(0.18), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Text(item.thumbnailData != nil ? item.title : item.subtitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        haptics.keyTap()
+                        controller.closeClipboardPreview()
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 22, height: 22)
+                            .background(KeyboardPalette.controlCircle, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Recolher prévia")
+
+                    Button {
+                        haptics.keyTap()
+                        controller.dismissClipboardPreview()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.82))
+                            .frame(width: 22, height: 22)
+                            .background(KeyboardPalette.controlCircle, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dispensar item copiado")
+                }
+                .frame(height: 22)
+
+                if controller.isExtractingClipboardOCR {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.cyan)
+                        Text("Extraindo texto (OCR local)...")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.cyan.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 34, alignment: .leading)
+                } else if item.thumbnailData != nil {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.subtitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                        Text(item.previewText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 34, alignment: .leading)
+                } else {
+                    Text(item.previewText)
+                        .font(item.kind == .url ? .system(size: 11, design: .monospaced) : .system(size: 11))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .frame(minHeight: 32, maxHeight: 34, alignment: .leading)
+                        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                let actionCount = (item.canRunOCR ? 1 : 0)
+                    + (item.insertableText != nil ? 1 : 0)
+                    + (item.requiresFieldPasteForAttachment ? 1 : 0)
+
+                HStack(spacing: 6) {
+                    if let feedback = controller.clipboardFeedbackMessage {
+                        Text(feedback)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.cyan)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else if item.thumbnailData == nil && !item.permissionRestricted && actionCount <= 1 {
+                        Text(item.insertableText != nil ? "Prévia exata do que será colado" : "Pronto para colar no campo")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if item.permissionRestricted {
+                        Button {
+                            haptics.actionTap()
+                            controller.refreshClipboardIfNeeded(force: true)
+                        } label: {
+                            Label("Ler prévia", systemImage: "doc.on.clipboard")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(KeyboardPalette.insertAccent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        if item.canRunOCR {
+                            Button {
+                                haptics.actionTap()
+                                controller.extractAndInsertClipboardImageText()
+                            } label: {
+                                Label(
+                                    item.kind == .document ? "OCR pág. 1" : "Extrair texto",
+                                    systemImage: "text.viewfinder"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(KeyboardPalette.controlCircle, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .disabled(controller.isExtractingClipboardOCR)
+                        }
+
+                        if item.insertableText != nil {
+                            Button {
+                                haptics.actionTap()
+                                _ = controller.insertClipboardText()
+                            } label: {
+                                Label(
+                                    item.kind == .document ? "Colar texto" : "Colar",
+                                    systemImage: "doc.on.clipboard.fill"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(KeyboardPalette.insertAccent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if item.requiresFieldPasteForAttachment {
+                            let isPrimaryAttachment = (item.insertableText == nil)
+                            Button {
+                                haptics.actionTap()
+                                controller.confirmAttachmentReadyForHostPaste()
+                            } label: {
+                                Label(
+                                    item.kind == .image
+                                        ? "Colar foto"
+                                        : (isPrimaryAttachment ? "Colar arquivo" : "Anexo"),
+                                    systemImage: item.kind == .image ? "photo.on.rectangle" : "paperclip"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, isPrimaryAttachment ? 10 : 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    isPrimaryAttachment ? KeyboardPalette.insertAccent : KeyboardPalette.controlCircle,
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                }
+                .frame(height: 22)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(height: 96)
+        .background(
+            KeyboardPalette.composerCard,
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(accent.opacity(0.26), lineWidth: 0.85)
+        )
     }
 
     // MARK: - Ações da Barra Superior
@@ -1132,5 +1490,37 @@ final class LoadingHairlineUIView: UIView {
         anim.repeatCount = .infinity
         anim.isRemovedOnCompletion = false
         shimmerLayer.add(anim, forKey: "shimmer")
+    }
+}
+
+/// Decodifica a miniatura compacta (<= 160px) da área de transferência uma única vez por `changeCount`.
+private struct ClipboardThumbnailView: View {
+    let data: Data
+    let cacheKey: Int
+    let contentMode: ContentMode
+
+    @State private var decodedImage: UIImage?
+
+    var body: some View {
+        Group {
+            if let image = decodedImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                Color.white.opacity(0.06)
+            }
+        }
+        .onAppear {
+            if decodedImage == nil {
+                decodedImage = UIImage(data: data)
+            }
+        }
+        .onChange(of: cacheKey) { _, _ in
+            decodedImage = UIImage(data: data)
+        }
+        .onChange(of: data) { _, newData in
+            decodedImage = UIImage(data: newData)
+        }
     }
 }

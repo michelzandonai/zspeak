@@ -13,17 +13,34 @@ final class KeyboardViewController: UIInputViewController {
     private var topBarBottomConstraint: NSLayoutConstraint?
     private var qwertyConstraints: [NSLayoutConstraint] = []
     private var currentHeightMode: KeyboardHeightMode = .compact
-    private var isViewVisible = false
-    private var pendingTextToInsert: [String] = []
+    private var insertionBuffer: KeyboardTextInsertionBuffer!
 
     override func viewDidLoad() {
         super.viewDidLoad()
         PairingConfigStore.sharedUserDefaults().set(UIDevice.current.name, forKey: "zspeak.remote.deviceName")
         view.backgroundColor = UIColor(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x1E / 255.0, alpha: 1)
 
+        insertionBuffer = KeyboardTextInsertionBuffer(
+            deliverText: { [weak self] text in
+                guard let self else { return }
+                self.textDocumentProxy.insertText(text)
+                self.qwertyView?.syncAutoCapitalization(contextBeforeCursor: self.textDocumentProxy.documentContextBeforeInput)
+            },
+            contextBeforeCursor: { [weak self] in
+                self?.textDocumentProxy.documentContextBeforeInput
+            },
+            hasWindow: { [weak self] in
+                self?.view.window != nil
+            }
+        )
+
         controller = KeyboardSessionController(
+            clipboardReader: SystemKeyboardClipboardReader(),
             onInsertText: { [weak self] text in
-                self?.insertTextSafely(text)
+                self?.insertionBuffer.enqueueOrInsert(text)
+            },
+            onInsertTextDeferred: { [weak self] text, onDelivered in
+                self?.insertionBuffer.enqueueOrInsert(text, onDelivered: onDelivered)
             },
             onSubmitInput: {},
             onOpenURL: { [weak self] url in
@@ -34,6 +51,10 @@ final class KeyboardViewController: UIInputViewController {
             },
             contextBeforeCursor: { [weak self] in
                 self?.textDocumentProxy.documentContextBeforeInput
+            },
+            documentIdentifier: { [weak self] in self?.textDocumentProxy.documentIdentifier },
+            isKeyboardVisible: { [weak self] in
+                self?.insertionBuffer.isKeyboardVisible == true
             }
         )
         controller.setOpenAccess(hasFullAccess)
@@ -118,6 +139,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        insertionBuffer.markViewWillAppear()
         controller.setOpenAccess(hasFullAccess)
         controller.onAppear()
         haptics.isEnabled = controller.hapticEnabled
@@ -128,44 +150,30 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        isViewVisible = true
-        flushPendingTextInsertions()
+        insertionBuffer.markViewDidAppear(flushDelaySeconds: 0.04)
+    }
+
+    override func textDidChange(_ textInput: (any UITextInput)?) {
+        super.textDidChange(textInput)
+        insertionBuffer.markTextDidChange(flushDelaySeconds: 0.01)
+        qwertyView?.syncAutoCapitalization(contextBeforeCursor: textDocumentProxy.documentContextBeforeInput)
+        if controller.state == .idle {
+            controller.refreshClipboardIfNeeded()
+        }
+    }
+
+    override func selectionDidChange(_ textInput: (any UITextInput)?) {
+        super.selectionDidChange(textInput)
+        if controller.state == .idle {
+            controller.refreshClipboardIfNeeded()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        isViewVisible = false
+        insertionBuffer.markViewWillDisappear()
         qwertyView?.dismissEmojiPicker()
         controller.handleKeyboardDisappear()
-    }
-
-    private func insertTextSafely(_ text: String) {
-        guard !text.isEmpty else { return }
-        if isViewVisible {
-            textDocumentProxy.insertText(text)
-        } else {
-            pendingTextToInsert.append(text)
-            // Fallback seguro caso o app hospedeiro não entregue viewDidAppear após viewWillAppear.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self, !self.pendingTextToInsert.isEmpty, self.view.window != nil else { return }
-                self.isViewVisible = true
-                self.flushPendingTextInsertions()
-            }
-        }
-    }
-
-    private func flushPendingTextInsertions() {
-        guard isViewVisible, !pendingTextToInsert.isEmpty else { return }
-        let queued = pendingTextToInsert
-        pendingTextToInsert.removeAll()
-        // Aguarda um ciclo de runloop após viewDidAppear para garantir que o proxy UITextInput
-        // do app hospedeiro esteja totalmente conectado antes de inserir o texto recuperado.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self, self.isViewVisible else { return }
-            for text in queued {
-                self.textDocumentProxy.insertText(text)
-            }
-        }
     }
 
     private func updateHeightMode(_ mode: KeyboardHeightMode) {
@@ -175,31 +183,35 @@ final class KeyboardViewController: UIInputViewController {
         // para evitar layout reentrante em _UIHostingView dentro do UIInputViewController.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.currentHeightMode == mode else { return }
-            switch mode {
-            case .compact:
-                self.topBarBottomConstraint?.isActive = false
-                self.topBarHeightConstraint?.constant = 46
-                self.topBarHeightConstraint?.isActive = true
-                NSLayoutConstraint.activate(self.qwertyConstraints)
-                self.qwertyView?.isHidden = false
-                self.containerHeightConstraint?.constant = 279
-            case .composer:
-                self.topBarBottomConstraint?.isActive = false
-                self.topBarHeightConstraint?.constant = 104
-                self.topBarHeightConstraint?.isActive = true
-                NSLayoutConstraint.activate(self.qwertyConstraints)
-                self.qwertyView?.isHidden = false
-                self.containerHeightConstraint?.constant = 337
-            case .history:
-                let screenHeight = self.view.window?.windowScene?.screen.bounds.height ?? 852
-                let targetHeight = min(620, max(440, floor(screenHeight * 0.72)))
-                self.qwertyView?.isHidden = true
-                NSLayoutConstraint.deactivate(self.qwertyConstraints)
-                self.topBarHeightConstraint?.isActive = false
-                self.topBarBottomConstraint?.isActive = true
-                self.containerHeightConstraint?.constant = targetHeight
+            UIView.performWithoutAnimation {
+                switch mode {
+                case .compact:
+                    self.topBarBottomConstraint?.isActive = false
+                    self.topBarHeightConstraint?.constant = 46
+                    self.topBarHeightConstraint?.isActive = true
+                    NSLayoutConstraint.activate(self.qwertyConstraints)
+                    self.qwertyView?.isHidden = false
+                    self.containerHeightConstraint?.constant = 279
+                case .composer:
+                    self.topBarBottomConstraint?.isActive = false
+                    self.topBarHeightConstraint?.constant = 104
+                    self.topBarHeightConstraint?.isActive = true
+                    NSLayoutConstraint.activate(self.qwertyConstraints)
+                    self.qwertyView?.isHidden = false
+                    self.containerHeightConstraint?.constant = 337
+                case .history:
+                    let screenHeight = self.view.window?.windowScene?.screen.bounds.height ?? 852
+                    let targetHeight = min(620, max(440, floor(screenHeight * 0.72)))
+                    self.qwertyView?.isHidden = true
+                    NSLayoutConstraint.deactivate(self.qwertyConstraints)
+                    self.topBarHeightConstraint?.isActive = false
+                    self.topBarBottomConstraint?.isActive = true
+                    self.containerHeightConstraint?.constant = targetHeight
+                }
+                self.view.setNeedsLayout()
+                self.view.layoutIfNeeded()
+                self.inputView?.invalidateIntrinsicContentSize()
             }
-            self.view.setNeedsLayout()
         }
     }
 
@@ -208,7 +220,11 @@ final class KeyboardViewController: UIInputViewController {
         var responder: UIResponder? = self
         while let current = responder {
             if let application = current as? UIApplication {
-                application.open(url, options: [:], completionHandler: nil)
+                application.open(url, options: [:]) { [weak self] opened in
+                    if !opened {
+                        self?.extensionContext?.open(url, completionHandler: nil)
+                    }
+                }
                 return
             }
             responder = current.next

@@ -498,6 +498,7 @@ private final class KeyCapView: UIView {
     private let titleLabel = UILabel()
     private let iconView = UIImageView()
     private let latencyLabel = UILabel()
+    private var titleVerticalOffset: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -549,7 +550,7 @@ private final class KeyCapView: UIView {
         highlightLayer.frame = bounds
         CATransaction.commit()
 
-        titleLabel.frame = bounds
+        titleLabel.frame = bounds.offsetBy(dx: 0, dy: titleVerticalOffset)
         iconView.frame = CGRect(x: (bounds.width - 20) / 2, y: (bounds.height - 20) / 2, width: 20, height: 20)
         latencyLabel.frame = CGRect(x: 8, y: max(0, bounds.height - 14), width: max(0, bounds.width - 14), height: 11)
     }
@@ -585,16 +586,17 @@ private final class KeyCapView: UIView {
             iconView.isHidden = true
             titleLabel.isHidden = false
             titleLabel.text = spec.label
-            if spec.action == .toggleSymbols || spec.action == .toggleSecondarySymbols {
-                titleLabel.font = .systemFont(ofSize: 16, weight: .regular)
-                titleLabel.textColor = .white
-            } else if shiftState.isUppercased {
-                titleLabel.font = .systemFont(ofSize: 23, weight: .regular)
-                titleLabel.textColor = .white
-            } else {
-                titleLabel.font = .systemFont(ofSize: 24, weight: .regular)
-                titleLabel.textColor = .white
-            }
+            let metrics = QWERTYKeyTypographyLayout.styleMetrics(for: spec, shiftState: shiftState)
+            let font = UIFont.systemFont(ofSize: metrics.fontSize, weight: .regular)
+            titleLabel.font = font
+            titleLabel.textColor = .white
+            titleVerticalOffset = QWERTYKeyTypographyLayout.verticalOffset(
+                isLowercaseLetter: metrics.isLowercaseLetter,
+                capHeight: font.capHeight,
+                xHeight: font.xHeight
+            )
+            // Atualiza o frame imediatamente: `updateLabelsOnly()` alterna Shift sem chamar `layoutSubviews()`.
+            titleLabel.frame = bounds.offsetBy(dx: 0, dy: titleVerticalOffset)
         }
     }
 
@@ -615,6 +617,7 @@ private final class KeyCapView: UIView {
 
 private final class KeyPreviewPopupView: UIView {
     private let label = UILabel()
+    private var labelVerticalOffset: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -642,17 +645,25 @@ private final class KeyPreviewPopupView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        label.frame = bounds
+        label.frame = bounds.offsetBy(dx: 0, dy: labelVerticalOffset)
     }
 
     func show(text: String, above keyFrame: CGRect, in containerBounds: CGRect) {
         label.text = text
+        let isLower = text.count == 1 && (text.first.map { $0.isLetter && $0.isLowercase } ?? false)
+        let font = label.font ?? UIFont.systemFont(ofSize: 28, weight: .regular)
+        labelVerticalOffset = QWERTYKeyTypographyLayout.verticalOffset(
+            isLowercaseLetter: isLower,
+            capHeight: font.capHeight,
+            xHeight: font.xHeight
+        )
         let popupWidth = max(keyFrame.width + 14, 46)
         let popupHeight: CGFloat = 52
         let rawX = keyFrame.midX - popupWidth / 2
         let clampedX = min(max(0, rawX), max(0, containerBounds.width - popupWidth))
         let y = keyFrame.minY - popupHeight - 4
         frame = CGRect(x: clampedX, y: y, width: popupWidth, height: popupHeight)
+        label.frame = bounds.offsetBy(dx: 0, dy: labelVerticalOffset)
         isHidden = false
     }
 }
@@ -707,7 +718,15 @@ private final class AccentPickerPopupView: UIView {
         let y = keyFrame.minY - totalHeight - 6
         frame = CGRect(x: clampedX, y: y, width: totalWidth, height: totalHeight)
 
+        let accentFont = UIFont.systemFont(ofSize: 22, weight: .regular)
         for (idx, char) in variants.enumerated() {
+            let isLower = char.count == 1 && (char.first.map { $0.isLetter && $0.isLowercase } ?? false)
+            let yOffset = QWERTYKeyTypographyLayout.verticalOffset(
+                isLowercaseLetter: isLower,
+                capHeight: accentFont.capHeight,
+                xHeight: accentFont.xHeight
+            )
+            // Mantém o fundo da seleção centralizado na caixa (y: 4) e eleva apenas o glifo minúsculo via baselineOffset.
             let lbl = UILabel(
                 frame: CGRect(
                     x: horizontalPadding + CGFloat(idx) * itemWidth,
@@ -716,9 +735,19 @@ private final class AccentPickerPopupView: UIView {
                     height: itemHeight
                 )
             )
-            lbl.text = char
             lbl.textAlignment = .center
-            lbl.font = .systemFont(ofSize: 22, weight: .regular)
+            lbl.font = accentFont
+            if yOffset != 0 {
+                lbl.attributedText = NSAttributedString(
+                    string: char,
+                    attributes: [
+                        .font: accentFont,
+                        .baselineOffset: -yOffset,
+                    ]
+                )
+            } else {
+                lbl.text = char
+            }
             lbl.layer.cornerRadius = 7
             lbl.layer.cornerCurve = .continuous
             lbl.layer.masksToBounds = true

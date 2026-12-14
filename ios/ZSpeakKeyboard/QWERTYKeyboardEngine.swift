@@ -102,6 +102,59 @@ public enum QWERTYAccentCatalog {
     }
 }
 
+/// Métricas tipográficas puras das teclas do QWERTY nativo.
+///
+/// Centraliza opticamente letras minúsculas pela altura-x (`xHeight`) em vez de
+/// deixar o `UILabel` centralizar a caixa inteira de `ascender + descender`
+/// (o que fazia minúsculas afundarem ~2.6pt para baixo e descendentes como
+/// `q, y, p, g, j` encostarem na borda inferior).
+public enum QWERTYKeyTypographyLayout {
+    public struct StyleMetrics: Equatable, Sendable {
+        public let fontSize: CGFloat
+        public let isLowercaseLetter: Bool
+
+        public init(fontSize: CGFloat, isLowercaseLetter: Bool) {
+            self.fontSize = fontSize
+            self.isLowercaseLetter = isLowercaseLetter
+        }
+    }
+
+    /// Determina se a tecla exibe uma única letra minúscula da camada alfabética.
+    public static func isLowercaseLetter(spec: QWERTYKeySpec, shiftState: QWERTYShiftState) -> Bool {
+        guard spec.style == .letter, !shiftState.isUppercased else { return false }
+        guard spec.label.count == 1, let first = spec.label.first else { return false }
+        return first.isLetter && first.isLowercase
+    }
+
+    /// Tamanho de fonte consistente entre maiúsculas, minúsculas, números/símbolos e modificadores.
+    public static func styleMetrics(for spec: QWERTYKeySpec, shiftState: QWERTYShiftState) -> StyleMetrics {
+        if spec.action == .toggleSymbols || spec.action == .toggleSecondarySymbols {
+            return StyleMetrics(fontSize: 16, isLowercaseLetter: false)
+        }
+        if isLowercaseLetter(spec: spec, shiftState: shiftState) {
+            return StyleMetrics(fontSize: 24, isLowercaseLetter: true)
+        }
+        if spec.style == .letter, spec.label.count == 1, let first = spec.label.first, first.isLetter {
+            return StyleMetrics(fontSize: 23, isLowercaseLetter: false)
+        }
+        return StyleMetrics(fontSize: 22.5, isLowercaseLetter: false)
+    }
+
+    /// Deslocamento vertical óptico para o `UILabel` da tecla.
+    ///
+    /// Mantém TODAS as letras minúsculas da fileira na mesma linha de base
+    /// tipográfica enquanto eleva a banda de `xHeight` ao centro geométrico da
+    /// tecla (igual ao teclado nativo do iOS).
+    public static func verticalOffset(
+        isLowercaseLetter: Bool,
+        capHeight: CGFloat,
+        xHeight: CGFloat
+    ) -> CGFloat {
+        guard isLowercaseLetter, capHeight > xHeight, xHeight > 0 else { return 0 }
+        return -((capHeight - xHeight) * 0.5) - 0.5
+    }
+}
+
 /// Gerador puro do layout nativo iOS 26 Dark (10-9-7 com linha 2 centralizada e linha 4 idêntica)
 /// e hit-test sem zonas mortas nos intervalos entre teclas.
 public enum QWERTYLayoutEngine {

@@ -57,4 +57,8 @@ final class FluidAudioEngineAdapter: LocalASREngineProtocol, @unchecked Sendable
     func makeLivePreviewTranscriber() async throws -> (@Sendable ([Float]) async throws -> String) {
         try await engine.makePreviewTranscriber()
     }
+
+    func warmUpIfLoaded() async {
+        await engine.warmUpIfLoaded()
+    }
 }

@@ -21,7 +21,7 @@ struct ContentView: View {
     @State private var accountModalTab: CloudAccountModalInitialTab?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.103"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.108"
     }
 
     private var isRecording: Bool {
@@ -50,6 +50,9 @@ struct ContentView: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 16) {
                     headerBar
+                    if manager.isActivatedReturnPromptVisible && manager.isBackgroundSessionActive {
+                        micReadyReturnBanner
+                    }
                     if let installedVersion = manager.recentlyInstalledVersion {
                         otaCompletedBanner(version: installedVersion)
                     }
@@ -540,7 +543,7 @@ struct ContentView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                Text("Transcreve via seu MacBook/VPS usando o pareamento configurado abaixo.")
+                Text("Enquanto você fala, o zspeak envia trechos de áudio para \(manager.pairingConfig?.audioDestination ?? "o servidor pareado"). Ao terminar, envia a gravação completa. Cancelar interrompe novos envios.")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.65))
                     .fixedSize(horizontal: false, vertical: true)
@@ -573,7 +576,7 @@ struct ContentView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                     if manager.engineMode == .remote, let config = manager.pairingConfig {
-                        Text(config.baseURL)
+                        Text(config.audioDestination)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.white.opacity(0.45))
                             .lineLimit(1)
@@ -811,6 +814,38 @@ struct ContentView: View {
     }
 
     // MARK: - Gravação Pendente, Prévia ao Vivo & Última Transcrição
+
+    private var micReadyReturnBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.green)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Microfone ativo — volte ao app anterior")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text("Toque na seta no canto superior esquerdo para voltar ao campo e ditar direto do teclado.")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.78))
+            }
+
+            Spacer()
+
+            Button {
+                manager.dismissActivatedReturnPrompt()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.70))
+                    .frame(width: 26, height: 26)
+                    .background(Color.white.opacity(0.10), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Fechar aviso de retorno")
+        }
+        .zspeakCard(background: Color.green.opacity(0.18))
+    }
 
     private func otaCompletedBanner(version: String) -> some View {
         HStack(spacing: 10) {
@@ -1191,9 +1226,20 @@ struct ContentView: View {
             }
 
             if manager.engineMode == .local {
-                Text("Opcional no modo local — mantém avisos de atualização OTA e permite alternar para Remoto quando quiser.")
+                Text("No modo local, o áudio fica no iPhone. O pareamento é opcional para receber avisos de atualização.")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.60))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("No modo remoto, o servidor recebe trechos de áudio durante o ditado e a gravação completa ao terminar. Confira o destino antes de falar.")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
+            if let config = manager.pairingConfig {
+                Label(config.audioDestination, systemImage: "network")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.cyan)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -1273,7 +1319,7 @@ struct ContentView: View {
                     .foregroundStyle(.cyan)
                 Text(manager.engineMode == .local
                      ? "Modo local: 100% no iPhone • zero envio de áudio à rede"
-                     : "Somente áudio → texto • Bearer 192 bits • Zero terminal")
+                     : "Cancelar interrompe novos envios. Os trechos anteriores já foram enviados.")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.white.opacity(0.68))
                 Spacer()
@@ -1442,7 +1488,7 @@ private struct ActiveRecordingOverlayView: View {
                             .frame(maxWidth: .infinity)
                             .background(AppPalette.cardElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     } else {
-                        Text("Fale normalmente — toque em Parar quando concluir.")
+                        Text("Fale agora — toque em Parar ao concluir. Nas próximas vezes, o ditado fica direto no teclado.")
                             .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.60))
                             .multilineTextAlignment(.center)

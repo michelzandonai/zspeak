@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Darwin
 
@@ -205,7 +206,7 @@ public final class SharedAudioLevelChannel: @unchecked Sendable {
 }
 
 /// Metadados da gravação pendente preservada para reenvio após falha.
-public struct PendingRetryMetadata: Equatable, Sendable {
+public struct PendingRetryMetadata: Codable, Equatable, Sendable {
     public let requestId: String
     public let durationSeconds: Double
     public let errorMessage: String?
@@ -217,97 +218,132 @@ public struct PendingRetryMetadata: Equatable, Sendable {
     }
 }
 
-/// Armazena em container compartilhado o último áudio PCM16 não transcrito para evitar perda em falhas.
+/// A confirmação de uma transcrição só remove o áudio correspondente na conta ativa.
 public final class PendingAudioRetryStore: @unchecked Sendable {
-    private let fileURL: URL?
-    private let configStore: PairingConfigStore
-    private let lock = NSLock()
+    private let root: URL?
+    private let account: CloudAccountStore
+    private static let lock = NSLock()
 
-    public init(directory: URL? = nil, configStore: PairingConfigStore = PairingConfigStore()) {
-        self.configStore = configStore
-        if let directory {
-            self.fileURL = directory.appendingPathComponent("pending-retry.pcm")
-        } else if let container = FileManager.default.containerURL(
+    public init(
+        directory: URL? = nil,
+        configStore: PairingConfigStore = PairingConfigStore(),
+        cloudAccountStore: CloudAccountStore = CloudAccountStore()
+    ) {
+        account = cloudAccountStore
+        let container = directory ?? FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: PairingConfigStore.appGroupID
-        ) {
-            self.fileURL = container.appendingPathComponent("pending-retry.pcm")
-        } else if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            self.fileURL = caches.appendingPathComponent("zspeak-pending-retry.pcm")
-        } else {
-            self.fileURL = nil
+        )
+        root = container ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        // O formato anterior tinha apenas um arquivo com metadados no App Group.
+        guard let legacy = root?.appendingPathComponent(container == nil ? "zspeak-pending-retry.pcm" : "pending-retry.pcm"),
+              FileManager.default.fileExists(atPath: legacy.path) else { return }
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let id = configStore.pendingRetryRequestID ?? UUID().uuidString
+        guard let url = location(id), !FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            let size = try legacy.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            let duration = configStore.pendingRetryDurationSeconds
+            let metadata = PendingRetryMetadata(
+                requestId: id,
+                durationSeconds: duration > 0 ? duration : Double(size) / 2 / PCM16AudioEncoder.targetSampleRate,
+                errorMessage: configStore.pendingRetryError
+            )
+            try writeMetadata(metadata, to: url)
+            try FileManager.default.moveItem(at: legacy, to: url)
+            configStore.clearPendingRetryMetadata()
+        } catch {
+            // Mantém o arquivo original para uma próxima tentativa de migração.
         }
     }
 
-    public var hasPendingAudio: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let url = fileURL,
-              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber
-        else {
-            return false
-        }
-        return size.intValue > 0
+    private func digest(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
+
+    private var folder: URL? {
+        let owner = account.currentUser.map { account.baseURL + "\n" + $0.id } ?? "local"
+        return root?.appendingPathComponent("pending-audio-" + digest(owner), isDirectory: true)
+    }
+
+    private func location(_ requestID: String) -> URL? {
+        folder?.appendingPathComponent(digest(requestID) + ".pcm")
+    }
+
+    private func latest() -> URL? {
+        guard let folder, let files = try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
+        ) else { return nil }
+        var latest: (url: URL, date: Date)?
+        for url in files where url.pathExtension == "pcm" {
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  (values.fileSize ?? 0) > 0 else { continue }
+            let date = values.contentModificationDate ?? .distantPast
+            if latest == nil || date > (latest?.date ?? .distantPast) { latest = (url, date) }
+        }
+        return latest?.url
+    }
+
+    private func writeMetadata(_ data: PendingRetryMetadata, to audio: URL) throws {
+        try FileManager.default.createDirectory(at: audio.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(data).write(
+            to: audio.appendingPathExtension("json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+    }
+
+    private func readMetadata(_ url: URL) -> PendingRetryMetadata? {
+        guard let data = try? Data(contentsOf: url.appendingPathExtension("json")) else { return nil }
+        return try? JSONDecoder().decode(PendingRetryMetadata.self, from: data)
+    }
+
+    public var hasPendingAudio: Bool { metadata != nil }
 
     public var metadata: PendingRetryMetadata? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let url = fileURL,
-              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber,
-              size.intValue > 0
-        else {
-            return nil
-        }
-        let reqID = configStore.pendingRetryRequestID ?? ""
-        let storedDuration = configStore.pendingRetryDurationSeconds
-        let fallbackDuration = Double(size.intValue) / 2.0 / PCM16AudioEncoder.targetSampleRate
-        return PendingRetryMetadata(
-            requestId: reqID,
-            durationSeconds: storedDuration > 0 ? storedDuration : fallbackDuration,
-            errorMessage: configStore.pendingRetryError
-        )
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return latest().flatMap(readMetadata)
     }
 
     public func save(pcmData: Data, requestId: String, durationSeconds: Double, errorMessage: String? = nil) {
         guard !pcmData.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        guard let url = fileURL else { return }
-        let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard let url = location(requestId) else { return }
         do {
-            try pcmData.write(to: url, options: .atomic)
-            configStore.pendingRetryRequestID = requestId
-            configStore.pendingRetryDurationSeconds = durationSeconds
-            configStore.pendingRetryError = errorMessage
+            let meta = PendingRetryMetadata(requestId: requestId, durationSeconds: durationSeconds, errorMessage: errorMessage)
+            try writeMetadata(meta, to: url)
+            try pcmData.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         } catch {
-            // Falha ao gravar arquivo não interrompe tentativa imediata de envio.
+            // A tentativa imediata continua mesmo se o aparelho estiver sem espaço.
         }
     }
 
-    public func updateError(_ message: String?) {
-        lock.lock()
-        defer { lock.unlock() }
-        configStore.pendingRetryError = message
+    public func updateError(_ message: String?, ifMatching requestID: String? = nil) {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard let url = requestID.map({ location($0) }) ?? latest(), let meta = readMetadata(url) else { return }
+        let updated = PendingRetryMetadata(requestId: meta.requestId, durationSeconds: meta.durationSeconds, errorMessage: message)
+        try? writeMetadata(updated, to: url)
     }
 
-    public func load() -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let url = fileURL else { return nil }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+    public func load(ifMatching requestID: String? = nil) -> Data? {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard let url = requestID.map({ location($0) }) ?? latest(),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else { return nil }
         return data
     }
 
-    public func clear() {
-        lock.lock()
-        defer { lock.unlock() }
-        if let url = fileURL {
-            try? FileManager.default.removeItem(at: url)
+    public func clear(ifMatching requestID: String? = nil) {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard let url = requestID.map({ location($0) }) ?? latest() else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: url.appendingPathExtension("json"))
+        } catch {
+            // Não descarta metadados se a remoção do áudio falhar.
         }
-        configStore.clearPendingRetryMetadata()
     }
 }
 
@@ -504,7 +540,8 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
         modelName: String? = nil,
         origin: String? = "mobile",
         deviceName: String? = nil,
-        devicePlatform: String? = "ios"
+        devicePlatform: String? = "ios",
+        preservingIDs: Set<String> = []
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -530,8 +567,7 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
         defer { lock.unlock() }
         let existing = loadLocked()
         let merged = Self.mergeUniqueNewestFirst(existing: existing, incoming: [incoming])
-        let capped = merged.count > maxItems ? Array(merged.prefix(maxItems)) : merged
-        saveLocked(capped)
+        saveLocked(retainingPending(merged, ids: preservingIDs))
     }
 
     public func syncableItems(sinceEpochSeconds: Double? = nil) -> [CloudTranscriptionDTO] {
@@ -573,7 +609,12 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
         }
     }
 
-    public func applyRemoteItems(_ remoteItems: [CloudTranscriptionDTO]) {
+    private func retainingPending(_ items: [TranscriptionHistoryItem], ids: Set<String>) -> [TranscriptionHistoryItem] {
+        guard items.count > maxItems else { return items }
+        return Array(items.prefix(maxItems)) + items.dropFirst(maxItems).filter { ids.contains($0.id.lowercased()) }
+    }
+
+    public func applyRemoteItems(_ remoteItems: [CloudTranscriptionDTO], preservingIDs: Set<String> = []) {
         guard !remoteItems.isEmpty else { return }
         let mapped: [TranscriptionHistoryItem] = remoteItems.compactMap { remote in
             guard let recorded = Self.parseISO(remote.recordedAt) else { return nil }
@@ -599,8 +640,7 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
         defer { lock.unlock() }
         let existing = loadLocked()
         let merged = Self.mergeUniqueNewestFirst(existing: existing, incoming: mapped)
-        let capped = merged.count > maxItems ? Array(merged.prefix(maxItems)) : merged
-        saveLocked(capped)
+        saveLocked(retainingPending(merged, ids: preservingIDs))
     }
 
     public func clearAll() {
@@ -681,12 +721,14 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
 
             let candidateIDKey = candidate.id.lowercased()
             var dupIndex = idToIndex[candidateIDKey]
-            if !candidateNorm.isEmpty, let indices = normToIndices[candidateNorm] {
+            if dupIndex == nil, candidate.deletedAtEpochSeconds == nil,
+               !candidateNorm.isEmpty, let indices = normToIndices[candidateNorm] {
                 for idx in indices {
                     if let currentDup = dupIndex, idx >= currentDup {
                         break
                     }
-                    if abs(result[idx].timestampEpochSeconds - candidate.timestampEpochSeconds) <= 15.0 {
+                    if result[idx].deletedAtEpochSeconds == nil,
+                       abs(result[idx].timestampEpochSeconds - candidate.timestampEpochSeconds) <= 15.0 {
                         dupIndex = idx
                         break
                     }
@@ -767,11 +809,10 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
     ) -> TranscriptionHistoryItem {
         let updatedA = a.updatedAtEpochSeconds ?? a.timestampEpochSeconds
         let updatedB = b.updatedAtEpochSeconds ?? b.timestampEpochSeconds
-        if (a.deletedAtEpochSeconds != nil || b.deletedAtEpochSeconds != nil), updatedB >= updatedA {
-            return b
-        }
-        if a.deletedAtEpochSeconds != nil && b.deletedAtEpochSeconds == nil && updatedA > updatedB {
-            return a
+        if a.id.caseInsensitiveCompare(b.id) == .orderedSame {
+            if updatedA != updatedB { return updatedA > updatedB ? a : b }
+            if a.deletedAtEpochSeconds != nil { return a }
+            if b.deletedAtEpochSeconds != nil { return b }
         }
         let scoreA = (a.processingMs != nil ? 2 : 0) + (a.durationSeconds != nil ? 1 : 0) + (a.sourceApp != nil ? 1 : 0)
         let scoreB = (b.processingMs != nil ? 2 : 0) + (b.durationSeconds != nil ? 1 : 0) + (b.sourceApp != nil ? 1 : 0)

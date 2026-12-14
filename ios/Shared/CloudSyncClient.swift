@@ -70,6 +70,52 @@ public struct CloudSyncPushRequest: Codable, Sendable, Equatable {
     }
 }
 
+extension CloudSyncPushRequest {
+    /// O tamanho é medido como JSON em UTF-8, incluindo as chaves e os caracteres escapados.
+    func batches(maxBytes: Int = 3 * 1_024 * 1_024) throws -> [Self] {
+        let encoder = JSONEncoder()
+        var result: [Self] = []
+        var terms: [CloudVocabularyDTO] = []
+        var texts: [CloudTranscriptionDTO] = []
+        var prompts: [CloudPromptDTO] = []
+        var prefs = preferences
+        let emptySize = try encoder.encode(Self()).count
+        var size = try encoder.encode(Self(preferences: prefs)).count
+        func flush() {
+            result.append(Self(vocabulary: terms, transcriptions: texts, correctionPrompts: prompts, preferences: prefs))
+            terms = []
+            texts = []
+            prompts = []
+            prefs = nil
+            size = emptySize
+        }
+        func reserve(_ bytes: Int, comma: Bool) throws {
+            if size + bytes + (comma ? 1 : 0) > maxBytes {
+                if size > emptySize { flush() }
+                guard size + bytes <= maxBytes else {
+                    throw CloudAPIError.serverError("Um item excede o limite de sincronização e foi mantido no aparelho.")
+                }
+            } else if comma { size += 1 }
+            size += bytes
+        }
+        guard size <= maxBytes else { throw CloudAPIError.serverError("Preferências acima do limite de envio.") }
+        for term in vocabulary {
+            try reserve(encoder.encode(term).count, comma: !terms.isEmpty)
+            terms.append(term)
+        }
+        for text in transcriptions {
+            try reserve(encoder.encode(text).count, comma: !texts.isEmpty)
+            texts.append(text)
+        }
+        for prompt in correctionPrompts {
+            try reserve(encoder.encode(prompt).count, comma: !prompts.isEmpty)
+            prompts.append(prompt)
+        }
+        if size > emptySize { flush() }
+        return result
+    }
+}
+
 public struct CloudSyncPushApplied: Codable, Sendable, Equatable {
     public let vocabulary: Int
     public let transcriptions: Int

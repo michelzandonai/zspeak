@@ -105,12 +105,16 @@ struct AccountView: View {
                         isSubmitting = true
                         await manager.cloudLogout()
                         isSubmitting = false
-                        dismiss()
+                        if manager.cloudUser == nil {
+                            dismiss()
+                        } else {
+                            errorMessage = manager.cloudErrorMessage
+                        }
                     }
                 }
                 Button("Cancelar", role: .cancel) {}
             } message: {
-                Text("Seu vocabulário e histórico sincronizados serão removidos deste aparelho para proteger sua privacidade (o modelo Parakeet Ultra permanece salvo).")
+                Text("O histórico e o vocabulário saem deste aparelho. Alterações ainda não enviadas ficam reservadas para a próxima entrada na mesma conta. O modelo permanece salvo.")
             }
         }
         .preferredColorScheme(.dark)

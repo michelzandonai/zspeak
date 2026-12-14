@@ -60,4 +60,9 @@ public protocol LocalASREngineProtocol: Sendable {
     func deleteModelFromDisk() async throws
     func transcribeFinal(_ samples: [Float]) async throws -> String
     func makeLivePreviewTranscriber() async throws -> (@Sendable ([Float]) async throws -> String)
+    func warmUpIfLoaded() async
+}
+
+public extension LocalASREngineProtocol {
+    func warmUpIfLoaded() async {}
 }

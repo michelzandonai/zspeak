@@ -15,6 +15,7 @@ xcuserdata/
 .build/
 .swiftpm/
 Packages/
+!ios/Packages/
 # Package.resolved: commitado para lock de versões no CI (app executável)
 
 # macOS

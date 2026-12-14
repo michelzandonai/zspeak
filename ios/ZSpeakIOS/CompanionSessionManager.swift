@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Observation
@@ -131,6 +132,7 @@ final class CompanionSessionManager {
     var pendingRetryError: String?
     var isExternalCapturePresented = false
     var externalCaptureCompletedText: String?
+    var isActivatedReturnPromptVisible = false
     var liveAudioLevel: Float = 0
     var recordingStartedAt: Date?
     var availableUpdate: RemoteOTAReleaseInfo?
@@ -151,6 +153,7 @@ final class CompanionSessionManager {
     private let sessionID = UUID().uuidString
     private let enableRemotePollFallback: Bool
     private let otaHandoffDelayMs: UInt64
+    private let modelIdleUnloadDelaySeconds: TimeInterval
     private let shouldScheduleOTANotification: Bool
     private let onTerminateForOTAInstall: @MainActor () -> Void
     private var pollTask: Task<Void, Never>?
@@ -162,6 +165,7 @@ final class CompanionSessionManager {
     private var otaProgressTask: Task<Void, Never>?
     private var modelDownloadTask: Task<Void, Never>?
     private var modelWarmLoadTask: Task<Bool, Error>?
+    private var modelWarmUpTask: Task<Void, Never>?
     private var cloudSyncDebounceTask: Task<Void, Never>?
     private var pendingCloudResync = false
     private var localLiveSession: LocalLiveTranscriptionSession?
@@ -172,11 +176,17 @@ final class CompanionSessionManager {
     private var darwinObserver: SharedDarwinObserver?
     nonisolated(unsafe) private var appLifecycleObservers: [NSObjectProtocol] = []
     private var activeRequestID: String?
+    private var startingRequestID: String?
+    private var pendingStopRequestID: String?
+    private var pendingCancelRequestID: String?
+    private var startTask: Task<Void, Never>?
+    private var transcriptionTask: Task<Void, Never>?
+    private var cancelledRequestIDs: Set<String> = []
+    private var backgroundActivationTask: Task<Void, Never>?
     private var lastActivityAt = Date()
     private var screenLockedAt: Date?
     private var lastUpdateCheckAt: Date?
     private var isRecoveringEngine = false
-    private var isActivatingBackgroundSession = false
     private var sawSystemInstallPrompt = false
     private var pendingInstallTarget: (version: String, build: Int)?
     private let currentAppVersion: String
@@ -193,6 +203,7 @@ final class CompanionSessionManager {
         vocabularyStore: IOSVocabularyStore? = nil,
         enableRemotePollFallback: Bool = !PairingConfigStore.isSharedAppGroupAvailable,
         otaHandoffDelayMs: UInt64 = OTAInstallProgressEstimator.handoffDelayMs,
+        modelIdleUnloadDelaySeconds: TimeInterval = BatterySleepPolicy.modelIdleUnloadSeconds,
         shouldScheduleOTANotification: Bool = true,
         currentAppVersion: String? = nil,
         currentAppBuild: Int? = nil,
@@ -206,7 +217,7 @@ final class CompanionSessionManager {
         if store.micActivationMode == .onClick {
             store.micActivationMode = .alwaysReady
         }
-        self.retryStore = retryStore ?? PendingAudioRetryStore(configStore: store)
+        self.retryStore = retryStore ?? PendingAudioRetryStore(configStore: store, cloudAccountStore: cloudAccountStore)
         self.historyStore = historyStore
         self.client = client
         self.cloudAccountStore = cloudAccountStore
@@ -218,6 +229,7 @@ final class CompanionSessionManager {
         self.lastCloudSyncAt = cloudAccountStore.lastSyncAt
         self.enableRemotePollFallback = enableRemotePollFallback
         self.otaHandoffDelayMs = otaHandoffDelayMs
+        self.modelIdleUnloadDelaySeconds = modelIdleUnloadDelaySeconds
         self.shouldScheduleOTANotification = shouldScheduleOTANotification
         self.onTerminateForOTAInstall = onTerminateForOTAInstall
         self.pairingConfig = store.load()
@@ -446,6 +458,7 @@ final class CompanionSessionManager {
         do {
             let loaded = try await ensureLocalModelLoaded()
             if loaded {
+                await localEngine?.warmUpIfLoaded()
                 statusMessage = "Parakeet Ultra carregado no Neural Engine."
             }
         } catch {
@@ -464,6 +477,8 @@ final class CompanionSessionManager {
     func deleteLocalModel() async {
         modelDownloadTask?.cancel()
         modelDownloadTask = nil
+        modelWarmUpTask?.cancel()
+        modelWarmUpTask = nil
         modelWarmLoadTask?.cancel()
         modelWarmLoadTask = nil
         if engineMode == .local, isBackgroundSessionActive {
@@ -505,7 +520,11 @@ final class CompanionSessionManager {
             try await localEngine.loadFromDiskIfInstalled()
         }
         modelWarmLoadTask = task
-        defer { modelWarmLoadTask = nil }
+        defer {
+            if modelWarmLoadTask == task {
+                modelWarmLoadTask = nil
+            }
+        }
 
         let loaded = try await task.value
         let bytes = loaded ? await localEngine.modelDiskSizeBytes() : 0
@@ -517,15 +536,33 @@ final class CompanionSessionManager {
         return loaded
     }
 
-    private func warmLoadLocalModelInBackground() {
+    private func warmLoadLocalModelInBackground(includeWarmup: Bool = true) {
         guard engineMode == .local, localEngine != nil else { return }
-        Task { @MainActor [weak self] in
+        modelWarmUpTask?.cancel()
+        modelWarmUpTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = try? await self.ensureLocalModelLoaded()
+            let loaded = (try? await self.ensureLocalModelLoaded()) ?? false
+            guard !Task.isCancelled, loaded, self.engineMode == .local else { return }
+            if includeWarmup {
+                if case .transcribing = self.phase {
+                    return
+                }
+                await self.localEngine?.warmUpIfLoaded()
+            }
+            guard !Task.isCancelled, self.isBackgroundSessionActive else { return }
+            switch self.phase {
+            case .recording, .transcribing:
+                break
+            default:
+                // Agenda descarga da RAM após inatividade para impedir que o Jetsam do iOS mate o app em background.
+                self.scheduleModelIdleUnload()
+            }
         }
     }
 
     private func unloadLocalModelIfLoaded() async {
+        modelWarmUpTask?.cancel()
+        modelWarmUpTask = nil
         modelWarmLoadTask?.cancel()
         modelWarmLoadTask = nil
         guard let localEngine else { return }
@@ -677,8 +714,12 @@ final class CompanionSessionManager {
             store.companionSleepReason = nil
             isExternalCapturePresented = false
             externalCaptureCompletedText = nil
+            isActivatedReturnPromptVisible = false
             Task {
                 await activateBackgroundSession()
+                if self.isBackgroundSessionActive, UIApplication.shared.applicationState != .background {
+                    self.isActivatedReturnPromptVisible = true
+                }
             }
             return
         }
@@ -697,9 +738,21 @@ final class CompanionSessionManager {
         if host == "record" {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let reqID = components?.queryItems?.first(where: { $0.name == "req" })?.value ?? UUID().uuidString
+            store.micSessionExplicitlyDisabled = false
+            store.companionSleepReason = nil
+            isActivatedReturnPromptVisible = false
             isExternalCapturePresented = true
             externalCaptureCompletedText = nil
-            Task {
+            startTask?.cancel()
+            transcriptionTask?.cancel()
+            transcriptionTask = nil
+            if recorder.isCapturing {
+                recorder.cancelCapture()
+            }
+            cancelledRequestIDs.remove(reqID)
+            pendingStopRequestID = nil
+            pendingCancelRequestID = nil
+            startTask = Task {
                 await handleColdStartRecord(requestId: reqID)
             }
         }
@@ -727,9 +780,26 @@ final class CompanionSessionManager {
     }
 
     func notifyEnteredBackground() {
+        isActivatedReturnPromptVisible = false
+        switch phase {
+        case .recording, .transcribing:
+            break
+        default:
+            if isExternalCapturePresented && externalCaptureCompletedText != nil {
+                isExternalCapturePresented = false
+                externalCaptureCompletedText = nil
+            }
+            if engineMode == .local && store.localModelLoaded {
+                scheduleModelIdleUnload()
+            }
+        }
         guard isBackgroundSessionActive, recorder.isLiveAudioRunning else { return }
         publishHeartbeat()
         SharedDarwinBridge.post(.companionStateChanged)
+    }
+
+    func dismissActivatedReturnPrompt() {
+        isActivatedReturnPromptVisible = false
     }
 
     func toggleBackgroundSession() {
@@ -746,10 +816,34 @@ final class CompanionSessionManager {
     }
 
     func activateBackgroundSession() async {
-        guard !isActivatingBackgroundSession else { return }
-        isActivatingBackgroundSession = true
-        defer { isActivatingBackgroundSession = false }
+        if let existing = backgroundActivationTask {
+            await existing.value
+            return
+        }
+        var createdTask: Task<Void, Never>?
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if let createdTask, self.backgroundActivationTask == createdTask {
+                    self.backgroundActivationTask = nil
+                }
+            }
+            await self.performActivateBackgroundSession()
+        }
+        createdTask = task
+        backgroundActivationTask = task
+        await task.value
+    }
 
+    private func performActivateBackgroundSession() async {
+        if isBackgroundSessionActive && recorder.isLiveAudioRunning {
+            switch phase {
+            case .recording, .transcribing:
+                return
+            default:
+                break
+            }
+        }
         if engineMode == .local {
             guard await ensureLocalModelInstalledOrReportError() else { return }
         } else if pairingConfig == nil {
@@ -779,11 +873,9 @@ final class CompanionSessionManager {
         SharedDarwinBridge.post(.companionStateChanged)
 
         if engineMode == .local {
-            // Pré-carrega o Parakeet Ultra enquanto o app ainda está em primeiro plano para evitar
-            // pico súbito de RAM em background (Jetsam) quando o usuário começar a falar no teclado.
-            if UIApplication.shared.applicationState == .active || autoRecordOnOpen {
-                warmLoadLocalModelInBackground()
-            }
+            // Pré-carrega o Parakeet Ultra ao ativar; aquece o grafo completo em foreground fora da captura imediata.
+            let shouldWarmUp = !isExternalCapturePresented && UIApplication.shared.applicationState != .background
+            warmLoadLocalModelInBackground(includeWarmup: shouldWarmUp)
         } else if let config = pairingConfig {
             if enableRemotePollFallback {
                 startPollLoop(config: config)
@@ -793,6 +885,15 @@ final class CompanionSessionManager {
     }
 
     func deactivateBackgroundSession(reason: CompanionSleepReason = .manual) {
+        startTask?.cancel()
+        startTask = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        modelWarmUpTask?.cancel()
+        modelWarmUpTask = nil
+        startingRequestID = nil
+        pendingStopRequestID = nil
+        pendingCancelRequestID = nil
         previewTask?.cancel()
         previewTask = nil
         watchdogTask?.cancel()
@@ -811,6 +912,7 @@ final class CompanionSessionManager {
         recordingStartedAt = nil
         warmSessionExpiresAt = nil
         screenLockedAt = nil
+        store.companionStartingRequestID = nil
         store.companionAckRequestID = nil
         store.clearActiveRecording()
         store.publishAudioLevel(0)
@@ -907,16 +1009,13 @@ final class CompanionSessionManager {
     private func scheduleModelIdleUnload() {
         modelIdleUnloadTask?.cancel()
         modelIdleUnloadTask = nil
-        // Só descarrega o modelo por inatividade curta quando o próprio timeout do microfone é de 1 min;
-        // em sessões longas (ex.: 20 min / Nunca), mantém aquecido para evitar recarga pesada em background.
-        // O modelo segue sendo liberado imediatamente ao desligar o microfone ou em MemoryWarning.
+        // Libera o modelo Core ML (~603 MB) da RAM após inatividade mesmo em sessões longas (20 min / Nunca),
+        // mantendo o áudio keep-alive (~25 MB) ativo para o Jetsam do iOS não encerrar o app em segundo plano.
         guard engineMode == .local,
-              isBackgroundSessionActive,
-              localEngine != nil,
-              micSleepTimeout == .minutes1 else {
+              localEngine != nil else {
             return
         }
-        let delay = BatterySleepPolicy.modelIdleUnloadSeconds
+        let delay = max(0.01, modelIdleUnloadDelaySeconds)
         modelIdleUnloadTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled else { return }
@@ -945,9 +1044,11 @@ final class CompanionSessionManager {
     }
 
     private func handleColdStartRecord(requestId: String) async {
+        guard !Task.isCancelled, !cancelledRequestIDs.contains(requestId) else { return }
         if micActivationMode == .alwaysReady {
             await activateBackgroundSession()
-            if case .standby = phase {
+            guard !Task.isCancelled, !cancelledRequestIDs.contains(requestId) else { return }
+            if isBackgroundSessionActive {
                 await beginRecording(requestId: requestId)
             } else if engineMode == .remote, let config = pairingConfig, case .error(let msg) = phase {
                 try? await client.sendStatus(config: config, requestId: requestId, state: "error", detail: msg)
@@ -959,16 +1060,17 @@ final class CompanionSessionManager {
     }
 
     func retryPendingTranscription() {
-        guard let pcmData = retryStore.load(), !pcmData.isEmpty else {
-            retryStore.clear()
+        guard let reqID = retryStore.metadata?.requestId.nilIfEmpty,
+              let pcmData = retryStore.load(ifMatching: reqID) else {
             refreshPendingRetryState()
             return
         }
-        let reqID = retryStore.metadata?.requestId.nilIfEmpty ?? UUID().uuidString
 
         if engineMode == .local {
             let samples = PCM16AudioEncoder.decodePCM16LE(pcmData)
-            Task {
+            cancelledRequestIDs.remove(reqID)
+            transcriptionTask?.cancel()
+            transcriptionTask = Task {
                 await processLocalTranscription(samples: samples, requestId: reqID)
             }
             return
@@ -978,7 +1080,9 @@ final class CompanionSessionManager {
             phase = .error("Pareie com o Mac antes de reenviar.")
             return
         }
-        Task {
+        cancelledRequestIDs.remove(reqID)
+        transcriptionTask?.cancel()
+        transcriptionTask = Task {
             await sendFinalTranscription(config: config, pcmData: pcmData, requestId: reqID)
         }
     }
@@ -992,7 +1096,37 @@ final class CompanionSessionManager {
         }
     }
 
-    func cancelActiveRecording() {
+    private func markRequestCancelled(_ requestId: String?) {
+        guard let requestId, !requestId.isEmpty else { return }
+        if cancelledRequestIDs.count > 64 {
+            cancelledRequestIDs.removeAll(keepingCapacity: true)
+        }
+        cancelledRequestIDs.insert(requestId)
+        if store.completedResultRequestID == requestId {
+            store.clearCompletedResult()
+        }
+    }
+
+    func cancelActiveRecording(requestId explicitRequestID: String? = nil) {
+        let transcribingReq: String?
+        if case .transcribing(let reqID) = phase {
+            transcribingReq = reqID
+        } else {
+            transcribingReq = nil
+        }
+        let canceledReq = explicitRequestID ?? activeRequestID ?? startingRequestID ?? transcribingReq
+        markRequestCancelled(explicitRequestID)
+        markRequestCancelled(activeRequestID)
+        markRequestCancelled(startingRequestID)
+        markRequestCancelled(transcribingReq)
+
+        startTask?.cancel()
+        startTask = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        startingRequestID = nil
+        pendingStopRequestID = nil
+        pendingCancelRequestID = nil
         previewTask?.cancel()
         previewTask = nil
         watchdogTask?.cancel()
@@ -1002,12 +1136,15 @@ final class CompanionSessionManager {
         livePreviewText = ""
         store.clearLivePreview()
         store.clearLocalControl()
+        store.companionStartingRequestID = nil
         store.companionAckRequestID = nil
+        if let canceledReq, store.pendingRequestID == canceledReq {
+            store.pendingRequestID = nil
+        }
         recorder.cancelCapture()
         if micActivationMode == .onClick && !isBackgroundSessionActive {
             recorder.stopEngine()
         }
-        let canceledReq = activeRequestID
         activeRequestID = nil
         recordingStartedAt = nil
         store.clearActiveRecording()
@@ -1111,8 +1248,8 @@ final class CompanionSessionManager {
                 SharedDarwinBridge.post(.companionStateChanged)
                 return
             }
-            if engineMode == .local && autoRecordOnOpen {
-                warmLoadLocalModelInBackground()
+            if engineMode == .local && !store.localModelLoaded && UIApplication.shared.applicationState == .active {
+                warmLoadLocalModelInBackground(includeWarmup: true)
             }
             if recorder.isLiveAudioRunning {
                 publishHeartbeat()
@@ -1137,33 +1274,99 @@ final class CompanionSessionManager {
             deactivateBackgroundSession(reason: .manual)
         case "start":
             store.clearLocalControl()
-            guard isBackgroundSessionActive || (micActivationMode == .alwaysReady && recorder.hasMicrophonePermission()) else {
+            let canStartInline: Bool
+            if isBackgroundSessionActive {
+                canStartInline = true
+            } else if micActivationMode == .alwaysReady,
+                      recorder.hasMicrophonePermission(),
+                      UIApplication.shared.applicationState != .background {
+                canStartInline = true
+            } else {
+                canStartInline = false
+            }
+            guard canStartInline else {
+                // Em background sem sessão ativa, o iOS impede reativar AVAudioSession.
+                // Sinaliza "offline" na hora para o teclado abrir zspeak://record no mesmo 1º toque.
+                store.companionStartingRequestID = nil
+                store.companionAckRequestID = nil
+                publishHeartbeat(stateOverride: "offline")
+                SharedDarwinBridge.post(.companionStateChanged)
                 return
             }
+            startTask?.cancel()
+            transcriptionTask?.cancel()
+            transcriptionTask = nil
             if recorder.isCapturing {
                 recorder.cancelCapture()
             }
-            Task {
+            cancelledRequestIDs.remove(reqID)
+            startingRequestID = reqID
+            pendingStopRequestID = nil
+            pendingCancelRequestID = nil
+            // ACK imediato via Darwin (< 20 ms) provando que o app está vivo e abrindo o microfone,
+            // evitando falso "iOS encerrou o mic" quando Bluetooth HFP ou AVAudioSession demoram > 500 ms.
+            store.companionStartingRequestID = reqID
+            store.companionAckRequestID = nil
+            publishHeartbeat(stateOverride: "starting")
+            SharedDarwinBridge.post(.companionStateChanged)
+            startTask = Task {
                 self.store.micSessionExplicitlyDisabled = false
                 self.store.companionSleepReason = nil
                 if !self.isBackgroundSessionActive {
                     await self.activateBackgroundSession()
                 }
+                guard !Task.isCancelled, self.startingRequestID == reqID else {
+                    if self.startingRequestID == reqID {
+                        self.startingRequestID = nil
+                    }
+                    if self.store.companionStartingRequestID == reqID {
+                        self.store.companionStartingRequestID = nil
+                    }
+                    return
+                }
+                guard self.isBackgroundSessionActive else {
+                    if self.startingRequestID == reqID {
+                        self.startingRequestID = nil
+                    }
+                    if self.store.companionStartingRequestID == reqID {
+                        self.store.companionStartingRequestID = nil
+                    }
+                    self.publishHeartbeat(stateOverride: "offline")
+                    SharedDarwinBridge.post(.companionStateChanged)
+                    return
+                }
                 await self.beginRecording(requestId: reqID)
             }
         case "stop":
-            guard activeRequestID == reqID else { return }
-            store.clearLocalControl()
-            Task {
-                await self.finishAndTranscribe(requestId: reqID)
+            if activeRequestID == reqID && recorder.isCapturing {
+                store.clearLocalControl()
+                transcriptionTask?.cancel()
+                transcriptionTask = Task {
+                    await self.finishAndTranscribe(requestId: reqID)
+                }
+            } else if startingRequestID == reqID || activeRequestID == reqID {
+                // `beginRecording` ainda está subindo o `AVAudioEngine`: enfileira o stop para executar assim que o tap abrir.
+                store.clearLocalControl()
+                pendingStopRequestID = reqID
             }
         case "retry":
             store.clearLocalControl()
             retryPendingTranscription()
         case "cancel":
-            if activeRequestID == reqID || activeRequestID == nil {
+            let isTranscribingSameReq: Bool
+            if case .transcribing(let currentReq) = phase, currentReq == reqID {
+                isTranscribingSameReq = true
+            } else {
+                isTranscribingSameReq = false
+            }
+            if startingRequestID == reqID {
                 store.clearLocalControl()
-                cancelActiveRecording()
+                pendingCancelRequestID = reqID
+                markRequestCancelled(reqID)
+                startTask?.cancel()
+            } else if activeRequestID == reqID || isTranscribingSameReq || activeRequestID == nil {
+                store.clearLocalControl()
+                cancelActiveRecording(requestId: reqID)
             }
         default:
             break
@@ -1480,6 +1683,7 @@ final class CompanionSessionManager {
         recordingStartedAt = nil
         warmSessionExpiresAt = nil
         screenLockedAt = nil
+        store.companionStartingRequestID = nil
         store.companionAckRequestID = nil
         store.clearActiveRecording()
         store.publishAudioLevel(0)
@@ -1658,12 +1862,27 @@ final class CompanionSessionManager {
     }
 
     private func beginRecording(requestId: String) async {
+        startingRequestID = requestId
+        defer {
+            if startingRequestID == requestId {
+                startingRequestID = nil
+            }
+            if store.companionStartingRequestID == requestId {
+                store.companionStartingRequestID = nil
+            }
+        }
+        guard !Task.isCancelled, !cancelledRequestIDs.contains(requestId) else { return }
         if engineMode == .local {
             guard await ensureLocalModelInstalledOrReportError() else { return }
         } else if pairingConfig == nil {
             let msg = "Pareie com o Mac antes de gravar no modo remoto."
             phase = .error(msg)
             statusMessage = msg
+            publishHeartbeat(stateOverride: "error", error: msg)
+            SharedDarwinBridge.post(.companionStateChanged)
+            return
+        }
+        guard !Task.isCancelled, startingRequestID == requestId, !cancelledRequestIDs.contains(requestId) else {
             return
         }
 
@@ -1672,6 +1891,14 @@ final class CompanionSessionManager {
         watchdogTask?.cancel()
         watchdogTask = nil
         await cancelLocalLivePreview()
+
+        guard !Task.isCancelled, startingRequestID == requestId else { return }
+        if pendingCancelRequestID == requestId || cancelledRequestIDs.contains(requestId) {
+            pendingCancelRequestID = nil
+            pendingStopRequestID = nil
+            cancelActiveRecording(requestId: requestId)
+            return
+        }
 
         touchActivity()
         screenLockedAt = nil
@@ -1688,24 +1915,41 @@ final class CompanionSessionManager {
         store.publishAudioLevel(0)
         externalCaptureCompletedText = nil
 
-        if engineMode == .local && localLivePreviewEnabled {
-            let isBackgroundColdStart = UIApplication.shared.applicationState == .background && !store.localModelLoaded
-            if isBackgroundColdStart {
-                // Evita pico de RAM (carga Core ML + prévia contínua) em background com teclado aberto;
-                // a transcrição final carrega o modelo uma única vez ao concluir a fala.
-                recorder.onCapturedSamples = nil
-            } else {
+        if engineMode == .local {
+            if localLivePreviewEnabled && store.localModelLoaded {
                 prepareLocalLivePreview(requestId: requestId)
+            } else {
+                // Sobrepõe o carregamento Core ML ao tempo em que o usuário está falando (sem competir com prévia),
+                // eliminando a espera longa na primeira transcrição mesmo em segundo plano.
+                recorder.onCapturedSamples = nil
+                if !store.localModelLoaded {
+                    warmLoadLocalModelInBackground(includeWarmup: false)
+                }
             }
         } else {
             recorder.onCapturedSamples = nil
-            if engineMode == .local && UIApplication.shared.applicationState == .active {
-                warmLoadLocalModelInBackground()
-            }
         }
 
+        recorder.onRemoteLimitReached = nil
+        if engineMode == .remote {
+            recorder.onRemoteLimitReached = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeRequestID == requestId else { return }
+                    await self.finishAndTranscribe(requestId: requestId)
+                }
+            }
+        }
         do {
             try await recorder.startCapture()
+            if Task.isCancelled || startingRequestID != requestId || pendingCancelRequestID == requestId || cancelledRequestIDs.contains(requestId) {
+                recorder.cancelCapture()
+                if startingRequestID == requestId {
+                    pendingCancelRequestID = nil
+                    pendingStopRequestID = nil
+                    cancelActiveRecording(requestId: requestId)
+                }
+                return
+            }
             guard recorder.isLiveAudioRunning else {
                 throw BackgroundAudioRecorderError.invalidInputFormat
             }
@@ -1714,6 +1958,7 @@ final class CompanionSessionManager {
             store.markActiveRecording(requestId: requestId, startedAt: started.timeIntervalSince1970)
             phase = .recording(requestId: requestId)
             statusMessage = "Ouvindo você pelo iPhone..."
+            store.companionStartingRequestID = nil
             store.companionAckRequestID = requestId
             publishHeartbeat(stateOverride: "recording")
             SharedDarwinBridge.post(.companionStateChanged)
@@ -1728,6 +1973,15 @@ final class CompanionSessionManager {
                 }
                 startPreviewLoop(config: config, requestId: requestId)
             }
+
+            if pendingStopRequestID == requestId {
+                pendingStopRequestID = nil
+                transcriptionTask?.cancel()
+                transcriptionTask = Task {
+                    await self.finishAndTranscribe(requestId: requestId)
+                }
+                return
+            }
         } catch {
             stopLevelMeter()
             recorder.onCapturedSamples = nil
@@ -1735,7 +1989,25 @@ final class CompanionSessionManager {
             activeRequestID = nil
             recordingStartedAt = nil
             store.clearActiveRecording()
+            store.companionStartingRequestID = nil
             store.companionAckRequestID = nil
+            let isPermissionError: Bool
+            if case BackgroundAudioRecorderError.microphonePermissionDenied = error {
+                isPermissionError = true
+            } else {
+                isPermissionError = false
+            }
+            if !isPermissionError && UIApplication.shared.applicationState == .background {
+                // Em background, se o iOS recusar a captura após interrupção externa, publica "offline"
+                // para o teclado abrir zspeak://record automaticamente no mesmo 1º toque.
+                isBackgroundSessionActive = false
+                warmSessionExpiresAt = nil
+                phase = .idle
+                statusMessage = "Sessão de áudio encerrada pelo iOS. Reativando pelo app..."
+                publishHeartbeat(stateOverride: "offline")
+                SharedDarwinBridge.post(.companionStateChanged)
+                return
+            }
             let msg = error.localizedDescription
             phase = .error(msg)
             statusMessage = msg
@@ -1831,8 +2103,8 @@ final class CompanionSessionManager {
                     }
                 )
 
-                // `.utility` impede a prévia de disputar CPU/ANE de igual para igual com a UI e o batch final.
-                let pumpTask = Task(priority: .utility) { [pipe, liveSession] in
+                // Prioridade `.userInitiated` evita throttling severo do iOS em background durante o dreno da prévia.
+                let pumpTask = Task(priority: .userInitiated) { [pipe, liveSession] in
                     for await chunk in pipe.stream {
                         await liveSession.append(chunk)
                     }
@@ -1864,12 +2136,15 @@ final class CompanionSessionManager {
             return
         }
 
+        // Cancela inicialização pendente da prévia para não atrasar a transcrição final criando sessão descartável.
+        localLiveStartTask?.cancel()
         await localLiveStartTask?.value
         localLiveStartTask = nil
 
         if let session = localLiveSession {
             _ = await session.finish()
         }
+        localLivePumpTask?.cancel()
         await localLivePumpTask?.value
         localLiveSession = nil
         localLivePumpTask = nil
@@ -1967,6 +2242,7 @@ final class CompanionSessionManager {
         livePreviewText = ""
         store.clearLivePreview()
         store.clearLocalControl()
+        store.companionStartingRequestID = nil
         store.companionAckRequestID = nil
         lastActivityAt = Date()
         warmSessionExpiresAt = nil
@@ -1986,19 +2262,24 @@ final class CompanionSessionManager {
 
             // Drena qualquer inferência de prévia em andamento antes de usar o ANE para a transcrição final.
             await finishLocalLivePreview()
+            guard !Task.isCancelled, !cancelledRequestIDs.contains(requestId) else {
+                return
+            }
 
             guard !rawSamples.isEmpty else {
                 store.clearActiveRecording()
+                store.completeWithoutSpeech(requestId: requestId)
                 phase = hadBackgroundSession ? .standby : .idle
+                statusMessage = "Nenhuma fala detectada."
                 publishHeartbeat(stateOverride: hadBackgroundSession ? "ready" : "offline")
-                SharedDarwinBridge.post(.companionStateChanged)
+                SharedDarwinBridge.post(.resultReady)
                 return
             }
 
             let guardDecision = AccidentalCaptureGuard.evaluate(samples: rawSamples)
             guard guardDecision.isValid else {
                 store.clearActiveRecording()
-                store.clearCompletedResult()
+                store.completeWithoutSpeech(requestId: requestId)
                 externalCaptureCompletedText = nil
                 phase = hadBackgroundSession ? .standby : .idle
                 statusMessage = "Captura muito curta ou sem fala detectada."
@@ -2029,9 +2310,11 @@ final class CompanionSessionManager {
 
         guard !rawSamples.isEmpty else {
             store.clearActiveRecording()
+            store.completeWithoutSpeech(requestId: requestId)
             phase = hadBackgroundSession ? .standby : .idle
+            statusMessage = "Nenhuma fala detectada."
             publishHeartbeat(stateOverride: hadBackgroundSession ? "ready" : "offline")
-            SharedDarwinBridge.post(.companionStateChanged)
+            SharedDarwinBridge.post(.resultReady)
             if enableRemotePollFallback {
                 try? await client.sendStatus(
                     config: config,
@@ -2046,7 +2329,7 @@ final class CompanionSessionManager {
         let remoteGuard = AccidentalCaptureGuard.evaluate(samples: rawSamples)
         guard remoteGuard.isValid else {
             store.clearActiveRecording()
-            store.clearCompletedResult()
+            store.completeWithoutSpeech(requestId: requestId)
             externalCaptureCompletedText = nil
             phase = hadBackgroundSession ? .standby : .idle
             statusMessage = "Captura muito curta ou sem fala detectada."
@@ -2059,9 +2342,11 @@ final class CompanionSessionManager {
         let pcmData = PCM16AudioEncoder.encodePCM16LE(normalizedRemote)
         guard !pcmData.isEmpty else {
             store.clearActiveRecording()
+            store.completeWithoutSpeech(requestId: requestId)
             phase = hadBackgroundSession ? .standby : .idle
+            statusMessage = "Nenhuma fala detectada."
             publishHeartbeat(stateOverride: hadBackgroundSession ? "ready" : "offline")
-            SharedDarwinBridge.post(.companionStateChanged)
+            SharedDarwinBridge.post(.resultReady)
             return
         }
 
@@ -2146,15 +2431,25 @@ final class CompanionSessionManager {
                 Int(elapsed.components.seconds) * 1000
                     + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
             )
+
+            // Se o usuário cancelou ou iniciou outro ditado durante a transcrição, descarta sem gravar nem colar.
+            guard !Task.isCancelled,
+                  !cancelledRequestIDs.contains(requestId),
+                  case .transcribing(let currentReq) = phase,
+                  currentReq == requestId else {
+                retryStore.clear(ifMatching: requestId)
+                refreshPendingRetryState()
+                return
+            }
+
             let nextSeq = store.lastSequence + 1
 
-            lastTranscriptionText = finalText
-            lastProcessingMs = processingMs
-            store.lastText = finalText
-            store.lastLatencyMs = processingMs
-            store.lastSequence = nextSeq
-
             if !finalText.isEmpty {
+                lastTranscriptionText = finalText
+                lastProcessingMs = processingMs
+                store.lastText = finalText
+                store.lastLatencyMs = processingMs
+                store.lastSequence = nextSeq
                 // Grava o histórico antes de sinalizar o resultado pronto (em O(N) sem regex), evitando
                 // corrida no arquivo compartilhado e dispensando I/O pesado na extensão de teclado.
                 historyStore.append(
@@ -2166,23 +2461,26 @@ final class CompanionSessionManager {
                     modelName: activeModelDisplayName,
                     origin: "mobile",
                     deviceName: UIDevice.current.name,
-                    devicePlatform: "ios"
+                    devicePlatform: "ios",
+                    preservingIDs: cloudAccountStore.dirtyHistoryIDs
                 )
                 cloudAccountStore.markHistoryDirty(requestId)
-                store.completedResultLatencyMs = processingMs
-                store.completedResultRequestID = requestId
-                store.completedResultText = finalText
+                store.publishCompletedResult(
+                    requestId: requestId,
+                    text: finalText,
+                    latencyMs: processingMs
+                )
                 scheduleCloudSync()
                 UIPasteboard.general.string = finalText
                 if isExternalCapturePresented {
                     externalCaptureCompletedText = finalText
                 }
             } else {
-                store.clearCompletedResult()
+                store.completeWithoutSpeech(requestId: requestId)
                 externalCaptureCompletedText = nil
             }
 
-            retryStore.clear()
+            retryStore.clear(ifMatching: requestId)
             refreshPendingRetryState()
             store.clearActiveRecording()
             let hadBackgroundSession = isBackgroundSessionActive
@@ -2206,8 +2504,13 @@ final class CompanionSessionManager {
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, !cancelledRequestIDs.contains(requestId) else {
+                retryStore.clear(ifMatching: requestId)
+                refreshPendingRetryState()
+                return
+            }
             let msg = error.localizedDescription
-            retryStore.updateError(msg)
+            retryStore.updateError(msg, ifMatching: requestId)
             refreshPendingRetryState()
             store.clearActiveRecording()
             phase = .error(msg)
@@ -2284,14 +2587,22 @@ final class CompanionSessionManager {
                     sourceApp: "iPhone",
                     mode: "final"
                 )
+                guard !Task.isCancelled,
+                      !cancelledRequestIDs.contains(requestId),
+                      case .transcribing(let currentReq) = phase,
+                      currentReq == requestId else {
+                    retryStore.clear(ifMatching: requestId)
+                    refreshPendingRetryState()
+                    return
+                }
                 isMacReachable = true
                 store.markMacReachable()
-                lastTranscriptionText = result.text
-                lastProcessingMs = result.processingMs
-                store.lastText = result.text
-                store.lastLatencyMs = result.processingMs
-                store.lastSequence = result.sequence
                 if !result.text.isEmpty {
+                    lastTranscriptionText = result.text
+                    lastProcessingMs = result.processingMs
+                    store.lastText = result.text
+                    store.lastLatencyMs = result.processingMs
+                    store.lastSequence = result.sequence
                     historyStore.append(
                         id: requestId,
                         text: result.text,
@@ -2301,22 +2612,25 @@ final class CompanionSessionManager {
                         modelName: macModelName,
                         origin: "mobile",
                         deviceName: UIDevice.current.name,
-                        devicePlatform: "ios"
+                        devicePlatform: "ios",
+                        preservingIDs: cloudAccountStore.dirtyHistoryIDs
                     )
                     cloudAccountStore.markHistoryDirty(requestId)
-                    store.completedResultLatencyMs = result.processingMs
-                    store.completedResultRequestID = requestId
-                    store.completedResultText = result.text
+                    store.publishCompletedResult(
+                        requestId: requestId,
+                        text: result.text,
+                        latencyMs: result.processingMs
+                    )
                     scheduleCloudSync()
                     UIPasteboard.general.string = result.text
                     if isExternalCapturePresented {
                         externalCaptureCompletedText = result.text
                     }
                 } else {
-                    store.clearCompletedResult()
+                    store.completeWithoutSpeech(requestId: requestId)
                     externalCaptureCompletedText = nil
                 }
-                retryStore.clear()
+                retryStore.clear(ifMatching: requestId)
                 refreshPendingRetryState()
                 store.clearActiveRecording()
                 let hadBackgroundSession = isBackgroundSessionActive
@@ -2361,10 +2675,15 @@ final class CompanionSessionManager {
                 }
 
                 let msg = error.localizedDescription
+                guard !Task.isCancelled, !cancelledRequestIDs.contains(requestId) else {
+                    retryStore.clear(ifMatching: requestId)
+                    refreshPendingRetryState()
+                    return
+                }
                 if shouldRetry {
                     isMacReachable = false
                 }
-                retryStore.updateError(msg)
+                retryStore.updateError(msg, ifMatching: requestId)
                 refreshPendingRetryState()
                 store.clearActiveRecording()
                 phase = .error(msg)
@@ -2391,7 +2710,7 @@ final class CompanionSessionManager {
     // MARK: - Autenticação & Sincronização Multi-Tenant
 
     func cloudRegister(name: String, email: String, password: String, inviteCode: String? = nil) async throws {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.103"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.108"
         let res = try await cloudSyncClient.register(
             baseURL: cloudAccountStore.baseURL,
             name: name,
@@ -2401,12 +2720,12 @@ final class CompanionSessionManager {
             deviceName: UIDevice.current.name,
             appVersion: appVersion
         )
-        applyAuthenticatedSession(token: res.token, user: res.user)
+        try applyAuthenticatedSession(token: res.token, user: res.user)
         await syncCloudNow(userInitiated: true)
     }
 
     func cloudLogin(email: String, password: String) async throws {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.103"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.108"
         let res = try await cloudSyncClient.login(
             baseURL: cloudAccountStore.baseURL,
             email: email,
@@ -2414,7 +2733,7 @@ final class CompanionSessionManager {
             deviceName: UIDevice.current.name,
             appVersion: appVersion
         )
-        applyAuthenticatedSession(token: res.token, user: res.user)
+        try applyAuthenticatedSession(token: res.token, user: res.user)
         await syncCloudNow(userInitiated: true)
     }
 
@@ -2422,10 +2741,18 @@ final class CompanionSessionManager {
         cloudSyncDebounceTask?.cancel()
         cloudSyncDebounceTask = nil
         pendingCloudResync = false
-        if let token = cloudAccountStore.token {
-            try? await cloudSyncClient.logout(baseURL: cloudAccountStore.baseURL, token: token)
+        do {
+            try preservePendingChanges()
+        } catch {
+            cloudErrorMessage = "Não foi possível guardar as alterações pendentes. Libere espaço e tente sair novamente."
+            return
         }
+        let token = cloudAccountStore.token
+        let baseURL = cloudAccountStore.baseURL
         clearLocalAccountData(reseedDefaults: false)
+        if let token {
+            try? await cloudSyncClient.logout(baseURL: baseURL, token: token)
+        }
     }
 
     func cloudChangePassword(current: String, new: String, revokeOthers: Bool) async throws {
@@ -2507,7 +2834,10 @@ final class CompanionSessionManager {
         if userInitiated {
             cloudErrorMessage = nil
         }
-        defer { isCloudSyncing = false }
+        defer {
+            isCloudSyncing = false
+            if isCloudAuthenticated && cloudAccountStore.token != token { scheduleCloudSync() }
+        }
 
         repeat {
             pendingCloudResync = false
@@ -2533,6 +2863,9 @@ final class CompanionSessionManager {
                 cloudAccountStore.dirtyHistoryIDs = []
             }
 
+            // Identifica antes do pull o que foi criado neste aparelho para não devolver o lote baixado.
+            let initialVocabIDs = isInitialPull ? Set(vocabularyStore.syncableRecords().map(\.id)) : []
+            let initialHistoryIDs = isInitialPull ? Set(historyStore.syncableItems().map(\.id)) : []
             // 1) Pull paginado consumindo `nextCursor` (`server_synced_at`) enquanto `hasMore == true`.
             var currentCursor: String? = isInitialPull ? nil : existingCursor
             var latestServerTime: String?
@@ -2547,6 +2880,7 @@ final class CompanionSessionManager {
                     cursor: currentCursor,
                     limit: 200
                 )
+                guard cloudUser?.id == user.id, cloudAccountStore.token == token else { return false }
                 pageCount += 1
                 latestServerTime = pullRes.serverTime
 
@@ -2557,7 +2891,7 @@ final class CompanionSessionManager {
                     )
                 }
                 if !pullRes.transcriptions.isEmpty {
-                    historyStore.applyRemoteItems(pullRes.transcriptions)
+                    historyStore.applyRemoteItems(pullRes.transcriptions, preservingIDs: cloudAccountStore.dirtyHistoryIDs.union(initialHistoryIDs))
                 }
 
                 let next = pullRes.nextCursor?.nilIfEmpty
@@ -2574,51 +2908,48 @@ final class CompanionSessionManager {
                 currentCursor = next
             }
 
-            // 2) Push guiado exclusivamente por dirty-flags locais (nunca compara relógio local com serverTime).
-            let dirtyVocabSnapshot = cloudAccountStore.dirtyVocabularyIDs
-            let dirtyHistorySnapshot = cloudAccountStore.dirtyHistoryIDs
-
-            let localVocab: [CloudVocabularyDTO]
-            if isInitialPull {
-                localVocab = vocabularyStore.syncableRecords(ids: nil)
-            } else if !dirtyVocabSnapshot.isEmpty {
-                localVocab = vocabularyStore.syncableRecords(ids: dirtyVocabSnapshot)
-            } else {
-                localVocab = []
-            }
-
-            let localHistory: [CloudTranscriptionDTO]
-            if isInitialPull {
-                localHistory = historyStore.syncableItems(ids: nil)
-            } else if !dirtyHistorySnapshot.isEmpty {
-                localHistory = historyStore.syncableItems(ids: dirtyHistorySnapshot)
-            } else {
-                localHistory = []
-            }
-
-            if !localVocab.isEmpty || !localHistory.isEmpty {
+            let vocabIDs = cloudAccountStore.dirtyVocabularyIDs.union(initialVocabIDs)
+            let historyIDs = cloudAccountStore.dirtyHistoryIDs.union(initialHistoryIDs)
+            let payload = CloudSyncPushRequest(
+                vocabulary: vocabIDs.isEmpty ? [] : vocabularyStore.syncableRecords(ids: vocabIDs),
+                transcriptions: historyIDs.isEmpty ? [] : historyStore.syncableItems(ids: historyIDs)
+            )
+            let batches = try await Task.detached(priority: .utility) { try payload.batches() }.value
+            for batch in batches {
+                guard cloudUser?.id == user.id, cloudAccountStore.token == token else { return false }
                 let pushRes = try await cloudSyncClient.pushSync(
                     baseURL: cloudAccountStore.baseURL,
                     token: token,
-                    payload: CloudSyncPushRequest(
-                        vocabulary: localVocab,
-                        transcriptions: localHistory
-                    )
+                    payload: batch
                 )
+                guard cloudUser?.id == user.id, cloudAccountStore.token == token else { return false }
+                guard pushRes.ok, (pushRes.applied.skippedCrossTenant ?? 0) == 0 else {
+                    throw CloudAPIError.serverError("Há alterações que não foram aceitas pela nuvem.")
+                }
+                // Uma edição feita durante a requisição precisa continuar pendente, mesmo com o mesmo ID.
+                let sentTerms = Set(batch.vocabulary.map(\.id))
+                let sentTexts = Set(batch.transcriptions.map(\.id))
+                let currentTerms = vocabularyStore.syncableRecords(ids: sentTerms)
+                let currentTexts = sentTexts.isEmpty ? [] : historyStore.syncableItems(ids: sentTexts)
+                let termsByID = Dictionary(currentTerms.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                let textsByID = Dictionary(currentTexts.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                cloudAccountStore.clearDirtyVocabularyIDs(batch.vocabulary.filter { termsByID[$0.id] == $0 }.map(\.id))
+                cloudAccountStore.clearDirtyHistoryIDs(batch.transcriptions.filter { textsByID[$0.id] == $0 }.map(\.id))
                 if let rekeyed = pushRes.rekeyedVocabularyIds, !rekeyed.isEmpty {
                     vocabularyStore.applyRemoteDelta([], rekeyedIds: rekeyed, isInitialAccountPull: false)
+                    for (oldID, newID) in rekeyed where cloudAccountStore.dirtyVocabularyIDs.contains(oldID) {
+                        cloudAccountStore.markVocabularyDirty(newID)
+                        cloudAccountStore.clearDirtyVocabularyIDs([oldID])
+                    }
                 }
-                if !localVocab.isEmpty {
-                    cloudAccountStore.clearDirtyVocabularyIDs(localVocab.map(\.id))
-                }
-                if !localHistory.isEmpty {
-                    cloudAccountStore.clearDirtyHistoryIDs(localHistory.map(\.id))
-                }
-                if latestServerTime == nil {
-                    latestServerTime = pushRes.serverTime
-                }
+                if latestServerTime == nil { latestServerTime = pushRes.serverTime }
             }
 
+            guard cloudUser?.id == user.id, cloudAccountStore.token == token else { return false }
+            let archive = pendingChangesURL(userID: user.id)
+            if FileManager.default.fileExists(atPath: archive.path) {
+                try FileManager.default.removeItem(at: archive)
+            }
             // Salva o watermark do pull (`nextCursor` com fallback `serverTime`) para não pular registros concorrentes.
             cloudAccountStore.lastSyncedUserId = user.id
             if let currentCursor, !currentCursor.isEmpty {
@@ -2631,6 +2962,7 @@ final class CompanionSessionManager {
             cloudErrorMessage = nil
             return true
         } catch CloudAPIError.unauthenticated {
+            guard cloudUser?.id == user.id, cloudAccountStore.token == token else { return false }
             // CRÍTICO: em 401, preserva 100% dos dados locais e dirty-flags e pede re-login sem wipe!
             markCloudSessionExpiredWithoutWipe()
             return false
@@ -2642,8 +2974,31 @@ final class CompanionSessionManager {
         }
     }
 
-    private func applyAuthenticatedSession(token: String, user: CloudUserProfile) {
-        if let previousUserId = cloudAccountStore.lastSyncedUserId, previousUserId != user.id {
+    /// As pendências ficam separadas por servidor e conta, sem credenciais, até a confirmação do envio.
+    private func pendingChangesURL(userID: String) -> URL {
+        let key = Data((cloudAccountStore.baseURL + "\n" + userID).utf8)
+        let digest = SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
+        return vocabularyStore.baseDirectory.appendingPathComponent("pending-sync-\(digest).json")
+    }
+
+    private func preservePendingChanges() throws {
+        guard let userID = cloudUser?.id ?? cloudAccountStore.lastSyncedUserId else { return }
+        let pending = CloudSyncPushRequest(
+            vocabulary: vocabularyStore.syncableRecords(ids: cloudAccountStore.dirtyVocabularyIDs),
+            transcriptions: historyStore.syncableItems(ids: cloudAccountStore.dirtyHistoryIDs)
+        )
+        guard !pending.vocabulary.isEmpty || !pending.transcriptions.isEmpty else { return }
+        let data = try JSONEncoder().encode(pending)
+        try data.write(to: pendingChangesURL(userID: userID), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    private func applyAuthenticatedSession(token: String, user: CloudUserProfile) throws {
+        let archive = pendingChangesURL(userID: user.id)
+        let pending = FileManager.default.fileExists(atPath: archive.path)
+            ? try JSONDecoder().decode(CloudSyncPushRequest.self, from: Data(contentsOf: archive)) : nil
+        if let previousUserId = cloudUser?.id ?? cloudAccountStore.lastSyncedUserId, previousUserId != user.id {
+            try preservePendingChanges()
+            cloudAccountStore.lastSyncedUserId = nil
             vocabularyStore.resetForAccountSwitch(seedDefaults: false)
             historyStore.clearAll()
             cloudAccountStore.lastSyncAt = nil
@@ -2653,8 +3008,15 @@ final class CompanionSessionManager {
             lastTranscriptionText = ""
             store.lastText = nil
         }
+        if let pending {
+            vocabularyStore.applyRemoteDelta(pending.vocabulary)
+            historyStore.applyRemoteItems(pending.transcriptions, preservingIDs: Set(pending.transcriptions.map(\.id)))
+            cloudAccountStore.dirtyVocabularyIDs.formUnion(pending.vocabulary.map(\.id))
+            cloudAccountStore.dirtyHistoryIDs.formUnion(pending.transcriptions.map(\.id))
+        }
         cloudAccountStore.saveAuthSession(token: token, user: user)
         cloudUser = user
+        refreshPendingRetryState()
         isCloudSessionExpired = false
         cloudErrorMessage = nil
     }
@@ -2672,6 +3034,7 @@ final class CompanionSessionManager {
     private func clearLocalAccountData(reseedDefaults: Bool) {
         cloudAccountStore.clearSession()
         cloudUser = nil
+        refreshPendingRetryState()
         isCloudSessionExpired = false
         cloudSessions = []
         lastCloudSyncAt = nil

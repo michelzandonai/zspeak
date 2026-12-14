@@ -1,5 +1,8 @@
 import AVFoundation
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 import XCTest
 
 // MARK: - Mock URLProtocol para testes de ZSpeakAPIClient
@@ -200,6 +203,12 @@ private final class MockRemoteClient: ZSpeakRemoteClientProtocol, @unchecked Sen
 // MARK: - Testes
 
 final class PairingConfigTests: XCTestCase {
+    func testAudioDestinationHidesCredentialsAndURLParameters() {
+        let config = PairingConfig(baseURL: "https://user:secret@host.example:8443/path?token=private#key", token: "token")
+        XCTAssertEqual(config.audioDestination, "host.example:8443")
+        XCTAssertEqual(PairingConfig(baseURL: "https://host.example", token: "token").audioDestination, "host.example")
+    }
+
     func testParseAndRoundTripValidPairingURL() {
         let raw = "  zspeak://pair?url=http%3A%2F%2F100.64.1.2%3A48731&token=abc_123  "
         let parsed = PairingConfig.parse(pairingString: raw)
@@ -1519,17 +1528,20 @@ final class HighLatency5GPerformanceTests: XCTestCase {
             return XCTFail("Esperado abertura otimista em .recording, atual: \(controller.state)")
         }
 
-        for _ in 0..<90 {
-            if case .error = controller.state { break }
+        for _ in 0..<95 {
+            if case .waitingReturn = controller.state { break }
             try await Task.sleep(for: .milliseconds(20))
         }
 
-        guard case .error = controller.state else {
-            return XCTFail("Não deveria ficar preso em gravação falsa nem trocar de app ao falhar ACK; esperado .error no teclado, atual: \(controller.state)")
+        guard case .waitingReturn(let fallbackReqID) = controller.state else {
+            return XCTFail("Não deveria ficar preso em gravação falsa nem exigir 2º toque com .error; esperado .waitingReturn abrindo zspeak://record, atual: \(controller.state)")
         }
         XCTAssertFalse(controller.isCompanionConnected)
-        XCTAssertTrue(openedURLs.isEmpty)
-        XCTAssertEqual(store.localControlAction, "cancel")
+        XCTAssertEqual(openedURLs.count, 1)
+        XCTAssertEqual(openedURLs.first?.scheme, "zspeak")
+        XCTAssertEqual(openedURLs.first?.host, "record")
+        XCTAssertEqual(store.pendingRequestID, fallbackReqID)
+        XCTAssertNil(store.localControlAction)
     }
 
     func testKeyboardStartsLocalRecordingInstantlyEvenWhenMacIsOfflineAndAutoSyncsWhenServerRecovers() async throws {
@@ -1658,15 +1670,17 @@ final class HighLatency5GPerformanceTests: XCTestCase {
         XCTAssertFalse(controller.isCompanionConnected)
 
         controller.toggleDictation()
-        for _ in 0..<70 {
-            if case .error = controller.state { break }
+        for _ in 0..<45 {
+            if case .waitingReturn = controller.state { break }
             try await Task.sleep(for: .milliseconds(20))
         }
 
-        guard case .error = controller.state else {
-            return XCTFail("Sem microfone vivo local, deve orientar tocar em Ativar no próprio teclado sem entrar em .recording falso; atual: \(controller.state)")
+        guard case .waitingReturn(let reqID) = controller.state else {
+            return XCTFail("Sem microfone vivo local, deve abrir zspeak://record no mesmo 1º toque sem entrar em .recording falso; atual: \(controller.state)")
         }
-        XCTAssertTrue(openedURLs.isEmpty)
+        XCTAssertEqual(openedURLs.count, 1)
+        XCTAssertEqual(openedURLs.first?.host, "record")
+        XCTAssertEqual(store.pendingRequestID, reqID)
         let actions = await client.state.actions()
         XCTAssertTrue(actions.isEmpty)
     }
@@ -2710,6 +2724,93 @@ final class QWERTYKeyboardEngineTests: XCTestCase {
         XCTAssertEqual(shift.state, .once)
     }
 
+    func testLowercaseTypographyAppliesUniformOpticalCenteringAndZeroOffsetForUppercaseAndSymbols() {
+        let size = CGSize(width: 390, height: 216)
+        let lowerKeys = QWERTYLayoutEngine.keys(
+            in: size,
+            layer: .letters,
+            shiftState: .off,
+            needsInputModeSwitchKey: false
+        )
+        let upperKeys = QWERTYLayoutEngine.keys(
+            in: size,
+            layer: .letters,
+            shiftState: .once,
+            needsInputModeSwitchKey: false
+        )
+        let numberKeys = QWERTYLayoutEngine.keys(
+            in: size,
+            layer: .numbers,
+            shiftState: .off,
+            needsInputModeSwitchKey: false
+        )
+
+        #if canImport(UIKit)
+        let lowerFont = UIFont.systemFont(ofSize: 24, weight: .regular)
+        let upperFont = UIFont.systemFont(ofSize: 23, weight: .regular)
+        let expectedLowerOffset = QWERTYKeyTypographyLayout.verticalOffset(
+            isLowercaseLetter: true,
+            capHeight: lowerFont.capHeight,
+            xHeight: lowerFont.xHeight
+        )
+        XCTAssertLessThan(expectedLowerOffset, -1.5, "Minúsculas devem subir opticamente pela xHeight")
+
+        // Verifica centralização óptica real da faixa de x-height dentro de uma tecla de 45pt
+        let keyHeight: CGFloat = 45
+        let lineTop = (keyHeight - lowerFont.lineHeight) / 2
+        let shiftedBaseline = lineTop + lowerFont.ascender + expectedLowerOffset
+        let xBandMidY = shiftedBaseline - (lowerFont.xHeight / 2)
+        XCTAssertEqual(xBandMidY, keyHeight / 2, accuracy: 1.0)
+
+        let letterSpecs = lowerKeys.filter { $0.style == .letter && $0.action != .space }
+        XCTAssertEqual(letterSpecs.count, 26)
+        for spec in letterSpecs {
+            let metrics = QWERTYKeyTypographyLayout.styleMetrics(for: spec, shiftState: .off)
+            XCTAssertTrue(metrics.isLowercaseLetter, "Tecla \(spec.label) deve ser tratada como minúscula")
+            XCTAssertEqual(metrics.fontSize, 24)
+            let offset = QWERTYKeyTypographyLayout.verticalOffset(
+                isLowercaseLetter: metrics.isLowercaseLetter,
+                capHeight: lowerFont.capHeight,
+                xHeight: lowerFont.xHeight
+            )
+            XCTAssertEqual(offset, expectedLowerOffset, accuracy: 0.001, "Todas as 26 letras minúsculas devem compartilhar a mesma linha de base")
+        }
+
+        for spec in upperKeys where spec.style == .letter && spec.action != .space {
+            let metrics = QWERTYKeyTypographyLayout.styleMetrics(for: spec, shiftState: .once)
+            XCTAssertFalse(metrics.isLowercaseLetter)
+            XCTAssertEqual(metrics.fontSize, 23)
+            XCTAssertEqual(
+                QWERTYKeyTypographyLayout.verticalOffset(
+                    isLowercaseLetter: metrics.isLowercaseLetter,
+                    capHeight: upperFont.capHeight,
+                    xHeight: upperFont.xHeight
+                ),
+                0
+            )
+        }
+
+        for spec in numberKeys where spec.style == .letter && spec.action != .space {
+            let metrics = QWERTYKeyTypographyLayout.styleMetrics(for: spec, shiftState: .off)
+            XCTAssertFalse(metrics.isLowercaseLetter)
+            XCTAssertEqual(metrics.fontSize, 22.5)
+            XCTAssertEqual(
+                QWERTYKeyTypographyLayout.verticalOffset(
+                    isLowercaseLetter: metrics.isLowercaseLetter,
+                    capHeight: lowerFont.capHeight,
+                    xHeight: lowerFont.xHeight
+                ),
+                0
+            )
+        }
+
+        let modeKey = try! XCTUnwrap(lowerKeys.first { $0.id == "r4-mode" })
+        let modeMetrics = QWERTYKeyTypographyLayout.styleMetrics(for: modeKey, shiftState: .off)
+        XCTAssertEqual(modeMetrics.fontSize, 16)
+        XCTAssertFalse(modeMetrics.isLowercaseLetter)
+        #endif
+    }
+
     @MainActor
     func testNotifyManualEditSkipsDocumentContextQueryWhenIdle() async throws {
         let suite = "zspeak.ios.tests.manualedit.\(UUID().uuidString)"
@@ -3043,9 +3144,9 @@ final class HistoryAndSubmitBehaviorTests: XCTestCase {
             onOpenURL: { _ in }
         )
 
-        // Simula erro anterior de microfone encerrado pelo iOS
-        controller.toggleDictation()
-        for _ in 0..<70 {
+        // Simula erro anterior de microfone encerrado pelo iOS (ex.: ativação silenciosa em background sem trocar de app)
+        controller.toggleMicSession()
+        for _ in 0..<45 {
             if case .error = controller.state { break }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -3065,7 +3166,7 @@ final class HistoryAndSubmitBehaviorTests: XCTestCase {
         }
     }
 
-    func testWakeCompanionInAppOpensActivateOnlyAfterQuickDarwinCheckFails() async throws {
+    func testSingleTapOpensRecordOnlyAfterQuickDarwinCheckFails() async throws {
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -3085,24 +3186,21 @@ final class HistoryAndSubmitBehaviorTests: XCTestCase {
             onOpenURL: { openedURLs.append($0) }
         )
 
-        // 1º toque em Falar: fica no teclado sem abrir o app automaticamente
+        // 1 único toque em Falar: sonda Darwin rapidamente e, se o iOS matou o app, abre zspeak://record direto
+        // (sem tela de erro nem necessidade de 2º toque nem cair na tela de ajustes zspeak://activate).
         controller.toggleDictation()
-        for _ in 0..<70 {
-            if case .error = controller.state { break }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertTrue(controller.needsCompanionWakeInApp)
-        XCTAssertTrue(openedURLs.isEmpty)
-
-        // 2º toque ("Ligar"): tenta Darwin rápido e abre zspeak://activate em 1 toque se iOS matou o app
-        controller.toggleDictation()
-        for _ in 0..<30 {
+        for _ in 0..<40 {
             if !openedURLs.isEmpty { break }
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(openedURLs.count, 1)
         XCTAssertEqual(openedURLs.first?.scheme, "zspeak")
-        XCTAssertEqual(openedURLs.first?.host, "activate")
+        XCTAssertEqual(openedURLs.first?.host, "record")
+        guard case .waitingReturn(let reqID) = controller.state else {
+            return XCTFail("Esperado .waitingReturn após 1º toque abrir zspeak://record; atual: \(controller.state)")
+        }
+        XCTAssertEqual(store.pendingRequestID, reqID)
+        XCTAssertFalse(controller.needsCompanionWakeInApp)
     }
 }
 
@@ -3264,17 +3362,22 @@ final class BatteryOptimizationTests: XCTestCase {
         XCTAssertTrue(controller.needsCompanionWakeInApp)
         XCTAssertFalse(controller.isCompanionConnected)
 
-        // Um toque em "Ligar" abre zspeak://activate quando o app dormiu por economia de bateria.
+        // Um único toque em Falar abre zspeak://record (religa o background e já começa gravando) quando dormiu por bateria.
         controller.toggleDictation()
-        for _ in 0..<30 {
+        for _ in 0..<40 {
             if !openedURLs.isEmpty { break }
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(openedURLs.count, 1)
         XCTAssertEqual(openedURLs.first?.scheme, "zspeak")
-        XCTAssertEqual(openedURLs.first?.host, "activate")
+        XCTAssertEqual(openedURLs.first?.host, "record")
+        guard case .waitingReturn(let reqID) = controller.state else {
+            return XCTFail("Esperado .waitingReturn após abrir zspeak://record em 1 toque; atual: \(controller.state)")
+        }
+        XCTAssertEqual(store.pendingRequestID, reqID)
 
-        // Quando o companheiro religa e publica "ready", limpa estado de dormência.
+        // Quando o companheiro religa e publica "ready" (sem gravação pendente), limpa estado de dormência.
+        store.pendingRequestID = nil
         store.updateCompanionHeartbeat(state: "ready", macReachable: true, modelName: "Parakeet Ultra")
         controller.onAppear()
         XCTAssertFalse(controller.isSleepingForBattery)
@@ -3734,9 +3837,11 @@ private actor MockLocalEngineState {
     var previewResults: [String] = []
     var unloadCount = 0
     var loadCount = 0
+    var warmUpCount = 0
     var deleteCount = 0
     var transcribeCalls = 0
     var downloadDelayMs: UInt64 = 0
+    var loadDelayMs: UInt64 = 0
     var transcribeDelayMs: UInt64 = 0
 
     func setInstalled(_ v: Bool, loaded: Bool = false, bytes: Int64 = 632_000_000) {
@@ -3748,6 +3853,7 @@ private actor MockLocalEngineState {
     func setDownloadError(_ error: Error?) { downloadError = error }
     func setTranscribeResult(_ text: String) { transcribeResult = text }
     func setDownloadDelayMs(_ ms: UInt64) { downloadDelayMs = ms }
+    func setLoadDelayMs(_ ms: UInt64) { loadDelayMs = ms }
     func setTranscribeDelayMs(_ ms: UInt64) { transcribeDelayMs = ms }
 
     func markDownloaded() {
@@ -3761,6 +3867,12 @@ private actor MockLocalEngineState {
         loaded = true
         loadCount += 1
         return true
+    }
+
+    func recordWarmUp() {
+        if loaded {
+            warmUpCount += 1
+        }
     }
 
     func unload() {
@@ -3805,7 +3917,13 @@ private final class MockLocalASREngine: LocalASREngineProtocol, @unchecked Senda
     }
 
     func loadFromDiskIfInstalled() async throws -> Bool {
-        await state.loadFromDisk()
+        let delay = await state.loadDelayMs
+        if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+        return await state.loadFromDisk()
+    }
+
+    func warmUpIfLoaded() async {
+        await state.recordWarmUp()
     }
 
     func unloadFromMemory() async {
@@ -3976,6 +4094,129 @@ final class LocalCompanionAndKeyboardTests: XCTestCase {
     private func makeDefaults() -> (UserDefaults, String) {
         let suite = "zspeak.local.tests.\(UUID().uuidString)"
         return (UserDefaults(suiteName: suite)!, suite)
+    }
+
+    func testPendingAudioAndOlderHistorySurviveNewRecordingsAndAccountChanges() throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let account = CloudAccountStore(userDefaults: defaults, tokenStorage: InMemoryCloudTokenStorage())
+        let user = CloudUserProfile(id: "a", email: "a@example.com", name: "A", createdAt: "2026-11-30T10:00:00Z")
+        account.saveAuthSession(token: "token-a", user: user)
+        let config = PairingConfigStore(userDefaults: defaults)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        config.pendingRetryRequestID = "primeiro"
+        try Data([1, 0]).write(to: dir.appendingPathComponent("pending-retry.pcm"))
+        let retry = PendingAudioRetryStore(directory: dir, configStore: config, cloudAccountStore: account)
+        retry.save(pcmData: Data([2, 0]), requestId: "segundo", durationSeconds: 1)
+        XCTAssertEqual(retry.load(ifMatching: "primeiro"), Data([1, 0]))
+        XCTAssertEqual(retry.load(ifMatching: "segundo"), Data([2, 0]))
+        account.clearSession()
+        XCTAssertFalse(retry.hasPendingAudio)
+        retry.clear(ifMatching: "segundo")
+        account.saveAuthSession(token: "token-a", user: user)
+        retry.clear(ifMatching: "primeiro")
+        XCTAssertEqual(retry.metadata?.requestId, "segundo")
+
+        let history = TranscriptionHistoryStore(directory: dir, maxItems: 1)
+        let id = UUID().uuidString.lowercased()
+        history.append(id: id, text: "Pendente", timestampEpochSeconds: 1)
+        history.append(text: "Segundo", timestampEpochSeconds: 2, preservingIDs: [id])
+        XCTAssertEqual(history.page(offset: 0, limit: 10).items.map(\.text), ["Segundo", "Pendente"])
+        history.append(text: "Terceiro", timestampEpochSeconds: 3)
+        XCTAssertEqual(history.page(offset: 0, limit: 10).items.map(\.text), ["Terceiro"])
+    }
+
+    func testSilentCompletionAndDifferentDocumentRequireNoAutomaticInsertion() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            if FileManager.default.fileExists(atPath: dir.path) { try? FileManager.default.removeItem(at: dir) }
+        }
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.autoRecordOnOpen = false
+        store.lastText = "Anterior"
+        store.updateCompanionHeartbeat(state: "ready", macReachable: true, modelName: "Parakeet Ultra")
+        let retry = PendingAudioRetryStore(directory: dir, configStore: store)
+        retry.save(pcmData: Data([1, 0]), requestId: "anterior", durationSeconds: 1)
+        var inserted: [String] = []
+        var document = UUID()
+        let controller = KeyboardSessionController(
+            store: store, retryStore: retry, historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(), onInsertText: { inserted.append($0) }, onOpenURL: { _ in },
+            documentIdentifier: { document }
+        )
+        controller.toggleDictation()
+        guard case .recording(let firstID) = controller.state else { return XCTFail("Gravação não iniciou") }
+        controller.stopAndInsert()
+        store.completeWithoutSpeech(requestId: firstID)
+        for _ in 0..<20 {
+            if controller.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertEqual(store.lastText, "Anterior")
+        XCTAssertEqual(retry.metadata?.requestId, "anterior")
+        controller.toggleDictation()
+        guard case .recording(let secondID) = controller.state else { return XCTFail("Nova gravação não iniciou") }
+        controller.stopAndInsert()
+        document = UUID()
+        store.completedResultRequestID = secondID
+        store.completedResultText = "Rascunho"
+        for _ in 0..<20 {
+            if case .readyToInsert = controller.state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(inserted.isEmpty)
+        XCTAssertEqual(controller.state, .readyToInsert(text: "Rascunho", latencyMs: nil))
+        controller.confirmInsertDraft()
+        XCTAssertEqual(inserted, ["Rascunho"])
+    }
+
+    func testRemoteSampleLimitStopsAtBoundaryOnlyOnce() throws {
+        XCTAssertEqual(BackgroundAudioRecorder.remoteSampleLimit, 9_600_000)
+        let accumulator = SampleAccumulator()
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128))
+        buffer.frameLength = 128
+        buffer.floatChannelData?[0].initialize(repeating: 0.1, count: 128)
+        let reached = expectation(description: "Limite de áudio")
+        reached.assertForOverFulfill = true
+        accumulator.beginCapture(sampleLimit: 97) { reached.fulfill() }
+        accumulator.append(buffer: buffer)
+        accumulator.append(buffer: buffer)
+        XCTAssertEqual(accumulator.finishCapture().count, 97)
+        wait(for: [reached], timeout: 0.1)
+    }
+
+    func testCloudBatchesUseEncodedBytesAndNeverSplitText() throws {
+        let texts = (0..<7).map { i in CloudTranscriptionDTO(
+            id: UUID().uuidString, text: String(repeating: "á/\"😃", count: 20) + String(i),
+            recordedAt: "2026-11-30T09:00:00.000Z", modelName: "Ultra", updatedAt: "2026-11-30T09:00:00.000Z"
+        ) }
+        let request = CloudSyncPushRequest(transcriptions: texts)
+        let batches = try request.batches(maxBytes: 1_000)
+        XCTAssertGreaterThan(batches.count, 1)
+        XCTAssertEqual(batches.flatMap(\.transcriptions), texts)
+        for batch in batches { XCTAssertLessThanOrEqual(try JSONEncoder().encode(batch).count, 1_000) }
+        XCTAssertThrowsError(try request.batches(maxBytes: 100))
+    }
+
+    func testHistoryDoesNotResurrectDeletedTextOrDeleteIndependentRepetition() {
+        let deleted = TranscriptionHistoryItem(id: "A", text: "Mesma fala", timestampEpochSeconds: 10,
+                                               updatedAtEpochSeconds: 20, deletedAtEpochSeconds: 20)
+        let stale = TranscriptionHistoryItem(id: "A", text: "Mesma fala", timestampEpochSeconds: 10,
+                                             processingMs: 100, updatedAtEpochSeconds: 19)
+        let independent = TranscriptionHistoryItem(id: "B", text: "Mesma fala", timestampEpochSeconds: 11)
+        let result = TranscriptionHistoryStore.mergeUniqueNewestFirst(existing: [deleted], incoming: [stale, independent])
+        XCTAssertEqual(result, [independent, deleted])
+        XCTAssertEqual(TranscriptionHistoryStore.mergeUniqueNewestFirst(existing: [stale], incoming: [deleted]), [deleted])
     }
 
     func testCompanionDownloadsRetriesAndUnloadsOnSleepAndMemoryWarning() async throws {
@@ -4457,7 +4698,11 @@ final class LocalCompanionAndKeyboardTests: XCTestCase {
         let pushedVocabA = await mockCloud.vocab(for: "tok-a")
         XCTAssertTrue(pushedVocabA.contains { $0.term == "Parakeet Ultra" })
 
-        // Logout limpa tudo localmente; login na conta B nunca herda dados de A.
+        // Sair antes do envio deve isolar o conteúdo sem descartar a alteração pendente.
+        let offlineID = UUID().uuidString.lowercased()
+        historyStore.append(id: offlineID, text: "Alteração pendente de A")
+        accountStore.markHistoryDirty(offlineID)
+        vocabStore.addEntry(term: "LocalSomenteA", aliasesText: "só em a")
         await manager.cloudLogout()
         XCTAssertFalse(manager.isCloudAuthenticated)
         XCTAssertTrue(vocabStore.entries.isEmpty)
@@ -4467,7 +4712,14 @@ final class LocalCompanionAndKeyboardTests: XCTestCase {
         XCTAssertEqual(vocabStore.entries.map(\.term), ["Terraform"])
         XCTAssertFalse(historyStore.hasItems)
         let pushedVocabB = await mockCloud.vocab(for: "tok-b")
-        XCTAssertFalse(pushedVocabB.contains { $0.term == "Fastlane" || $0.term == "Parakeet Ultra" })
+        XCTAssertFalse(pushedVocabB.contains { $0.term == "Fastlane" || $0.term == "Parakeet Ultra" || $0.term == "LocalSomenteA" })
+        await manager.cloudLogout()
+        try await manager.cloudLogin(email: userA.email, password: "Password123")
+        XCTAssertTrue(historyStore.page(offset: 0, limit: 10).items.contains { $0.id == offlineID })
+        let restored = await mockCloud.lastPushedTranscriptions
+        XCTAssertTrue(restored.contains { $0.id == offlineID })
+        XCTAssertTrue(vocabStore.entries.contains { $0.term == "LocalSomenteA" })
+        XCTAssertTrue(accountStore.dirtyHistoryIDs.isEmpty)
     }
 
     func testCloudSyncPaginationDirtyFlag401NoWipeChangePassword400AndInviteCode() async throws {
@@ -4632,6 +4884,1115 @@ final class LocalCompanionAndKeyboardTests: XCTestCase {
         }
         XCTAssertTrue(openedURLs.isEmpty, "Não deve redirecionar para o app/Configurações quando o bridge está pronto")
     }
+
+    func testReturnFromAppWithRecreatedExtensionAndNewDocumentIdentifierAutoInsertsViaSafeBuffer() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-return-buf-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.autoRecordOnOpen = false
+        store.pendingRequestID = "req-from-app"
+        store.publishCompletedResult(
+            requestId: "req-from-app",
+            text: "tudo bem",
+            latencyMs: 185
+        )
+
+        var inserted: [String] = []
+        var hostContextBeforeCursor: String? = nil
+        let buffer = KeyboardTextInsertionBuffer(
+            deliverText: { inserted.append($0) },
+            contextBeforeCursor: { hostContextBeforeCursor },
+            hasWindow: { true },
+            fallbackDelaySeconds: 0.25
+        )
+
+        // Simula extensão recriada ao voltar do app zspeak: novo UUID de documento e proxy ainda conectando.
+        let returnedDocumentID = UUID()
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { buffer.enqueueOrInsert($0) },
+            onInsertTextDeferred: { text, onDelivered in
+                buffer.enqueueOrInsert(text, onDelivered: onDelivered)
+            },
+            onOpenURL: { _ in },
+            contextBeforeCursor: { hostContextBeforeCursor },
+            documentIdentifier: { returnedDocumentID },
+            isKeyboardVisible: { buffer.isKeyboardVisible }
+        )
+
+        // `viewWillAppear` roda antes de `viewDidAppear`/`textDidChange`.
+        buffer.markViewWillAppear()
+        controller.onAppear()
+
+        for _ in 0..<30 {
+            if !buffer.pendingTexts.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(controller.state, .idle, "Não deve travar em .readyToInsert ao voltar do app zspeak")
+        XCTAssertEqual(buffer.pendingTexts, ["tudo bem"])
+        XCTAssertTrue(inserted.isEmpty, "Deve aguardar o proxy do campo conectar antes de chamar insertText")
+        XCTAssertEqual(store.completedResultText, "tudo bem", "Só deve limpar App Group depois de efetivamente entregar ao proxy")
+
+        // App hospedeiro conecta o campo com texto existente antes do cursor.
+        hostContextBeforeCursor = "Olá"
+        buffer.markTextDidChange(flushDelaySeconds: 0.01)
+
+        for _ in 0..<30 {
+            if !inserted.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(inserted, [" tudo bem"], "Deve reformatar o espaço inicial com o contexto real ao conectar")
+        XCTAssertTrue(buffer.pendingTexts.isEmpty)
+        XCTAssertNil(store.completedResultText)
+        XCTAssertNil(store.pendingRequestID)
+    }
+
+    func testBounceViewWillDisappearBeforeFlushPreservesCompletedResultAndInsertsOnNextAppear() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-bounce-buf-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.autoRecordOnOpen = false
+        store.pendingRequestID = "req-bounce"
+        store.publishCompletedResult(requestId: "req-bounce", text: "Sobreviveu ao bounce", latencyMs: 130)
+
+        var inserted: [String] = []
+        let buffer = KeyboardTextInsertionBuffer(
+            deliverText: { inserted.append($0) },
+            hasWindow: { true },
+            fallbackDelaySeconds: 0.12
+        )
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { buffer.enqueueOrInsert($0) },
+            onInsertTextDeferred: { text, onDelivered in
+                buffer.enqueueOrInsert(text, onDelivered: onDelivered)
+            },
+            onOpenURL: { _ in },
+            documentIdentifier: { UUID() },
+            isKeyboardVisible: { buffer.isKeyboardVisible }
+        )
+
+        // 1ª abertura sofre bounce de `viewWillDisappear` antes do proxy conectar (com `view.window != nil` ainda ativo!).
+        buffer.markViewWillAppear()
+        controller.onAppear()
+        for _ in 0..<25 {
+            if !buffer.pendingTexts.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(buffer.pendingTexts, ["Sobreviveu ao bounce"])
+
+        buffer.markViewWillDisappear()
+        controller.handleKeyboardDisappear()
+        // Mesmo que `textDidChange` chegue durante o desaparecimento com `hasWindow == true`, não pode reabrir nem perder o texto.
+        buffer.markTextDidChange(flushDelaySeconds: 0)
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(inserted.isEmpty)
+        XCTAssertEqual(store.completedResultText, "Sobreviveu ao bounce", "App Group precisa preservar o resultado quando viewWillDisappear cancela antes do flush")
+        XCTAssertEqual(store.pendingRequestID, "req-bounce")
+
+        // 2ª abertura estabiliza e cola automaticamente no foco.
+        buffer.markViewWillAppear()
+        controller.onAppear()
+        buffer.markViewDidAppear(flushDelaySeconds: 0.01)
+
+        for _ in 0..<40 {
+            if !inserted.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(inserted, ["Sobreviveu ao bounce"])
+        XCTAssertNil(store.completedResultText)
+        XCTAssertNil(store.pendingRequestID)
+    }
+
+    func testInsertionBufferMaintainsFIFOWhenEnqueueingBeforeScheduledFlush() async throws {
+        var delivered: [String] = []
+        let buffer = KeyboardTextInsertionBuffer(
+            deliverText: { delivered.append($0) },
+            hasWindow: { true },
+            fallbackDelaySeconds: 0.20
+        )
+
+        buffer.markViewWillAppear()
+        buffer.enqueueOrInsert("Primeiro")
+        buffer.markViewDidAppear(flushDelaySeconds: 0.04)
+        // Enfileira segundo item enquanto o flush de 40 ms do primeiro ainda está agendado.
+        buffer.enqueueOrInsert("Segundo")
+
+        XCTAssertTrue(delivered.isEmpty, "Segundo item não pode furar a fila antes do primeiro")
+        for _ in 0..<30 {
+            if delivered.count == 2 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(delivered, ["Primeiro", "Segundo"])
+    }
+
+    func testKeyboardAutoInsertsEvenWhenHostSkipsViewDidAppearAndRefreshesDocumentOnStop() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-nodidappear-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.localModelLoaded = true
+        store.autoRecordOnOpen = false
+        store.updateCompanionHeartbeat(state: "ready", macReachable: true, modelName: "Parakeet Ultra")
+
+        var inserted: [String] = []
+        var activeDocumentID = UUID()
+        let buffer = KeyboardTextInsertionBuffer(
+            deliverText: { inserted.append($0) },
+            contextBeforeCursor: { nil },
+            hasWindow: { true },
+            fallbackDelaySeconds: 0.03
+        )
+
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { buffer.enqueueOrInsert($0) },
+            onOpenURL: { _ in },
+            documentIdentifier: { activeDocumentID },
+            isKeyboardVisible: { buffer.isKeyboardVisible }
+        )
+
+        // Simula app iOS que chama apenas viewWillAppear e nunca dispara viewDidAppear.
+        buffer.markViewWillAppear()
+        controller.onAppear()
+        controller.toggleDictation()
+        guard case .recording(let reqID) = controller.state else {
+            return XCTFail("Esperado .recording")
+        }
+        store.companionAckRequestID = reqID
+
+        // Simula host renovando documentIdentifier quando o teclado expande de compacto para compositor.
+        activeDocumentID = UUID()
+        controller.stopAndInsert()
+        store.publishCompletedResult(requestId: reqID, text: "Texto no foco", latencyMs: 120)
+        SharedDarwinBridge.post(.resultReady)
+
+        for _ in 0..<40 {
+            if !inserted.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(inserted, ["Texto no foco"])
+        XCTAssertEqual(controller.state, .idle)
+    }
+
+    func testHiddenKeyboardPreservesCompletedResultAndAutoInsertsWhenReappearing() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-hidden-res-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.localModelLoaded = true
+        store.autoRecordOnOpen = false
+        store.updateCompanionHeartbeat(state: "ready", macReachable: true, modelName: "Parakeet Ultra")
+
+        var inserted: [String] = []
+        // `hasWindow` permanece `true` durante `viewWillDisappear`, como ocorre no UIKit real!
+        let buffer = KeyboardTextInsertionBuffer(
+            deliverText: { inserted.append($0) },
+            hasWindow: { true },
+            fallbackDelaySeconds: 0.02
+        )
+        let docID = UUID()
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { buffer.enqueueOrInsert($0) },
+            onInsertTextDeferred: { text, onDelivered in
+                buffer.enqueueOrInsert(text, onDelivered: onDelivered)
+            },
+            onOpenURL: { _ in },
+            documentIdentifier: { docID },
+            isKeyboardVisible: { buffer.isKeyboardVisible }
+        )
+
+        buffer.markViewWillAppear()
+        buffer.markViewDidAppear(flushDelaySeconds: 0)
+        controller.toggleDictation()
+        guard case .recording(let reqID) = controller.state else {
+            return XCTFail("Esperado .recording")
+        }
+        store.companionAckRequestID = reqID
+        controller.stopAndInsert()
+
+        // Teclado minimiza antes do resultado terminar.
+        buffer.markViewWillDisappear()
+        controller.handleKeyboardDisappear()
+
+        store.publishCompletedResult(requestId: reqID, text: "Voltou e colou", latencyMs: 140)
+        SharedDarwinBridge.post(.resultReady)
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertTrue(inserted.isEmpty, "Não deve tentar colar enquanto o teclado está oculto")
+        XCTAssertEqual(store.completedResultText, "Voltou e colou", "Deve preservar resultado no App Group até reaparecer")
+
+        // Teclado volta ao foco no campo de texto.
+        buffer.markViewWillAppear()
+        controller.onAppear()
+        buffer.markViewDidAppear(flushDelaySeconds: 0.01)
+
+        for _ in 0..<40 {
+            if !inserted.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(inserted, ["Voltou e colou"])
+        XCTAssertEqual(controller.state, .idle)
+    }
+
+    func testResumeRecordingAfterMinimizeRebindsTargetAndAutoInsertsOnStop() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-resume-rebind-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.localModelLoaded = true
+        store.autoRecordOnOpen = false
+        let activeID = "req-resumed-1"
+        store.markActiveRecording(requestId: activeID)
+        store.updateCompanionHeartbeat(state: "recording", macReachable: true, modelName: "Parakeet Ultra")
+
+        var inserted: [String] = []
+        let docID = UUID()
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { inserted.append($0) },
+            onOpenURL: { _ in },
+            documentIdentifier: { docID },
+            isKeyboardVisible: { true }
+        )
+
+        controller.onAppear()
+        XCTAssertEqual(controller.state, .recording(requestId: activeID))
+
+        controller.stopAndInsert()
+        store.publishCompletedResult(requestId: activeID, text: "Retomado e colado", latencyMs: 110)
+        SharedDarwinBridge.post(.resultReady)
+
+        for _ in 0..<40 {
+            if !inserted.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(inserted, ["Retomado e colado"])
+        XCTAssertEqual(controller.state, .idle)
+    }
+
+    func testLocalModeAppearPingsCompanionWhenModelUnloadedAndActivatePromptClearsInBackground() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-local-warm-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.localModelLoaded = false
+        store.autoRecordOnOpen = false
+        store.updateCompanionHeartbeat(state: "ready", macReachable: true, modelName: "Parakeet Ultra")
+
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { _ in },
+            onOpenURL: { _ in }
+        )
+
+        // Mesmo com heartbeat recente (<5s), se o modelo local ainda não está na RAM deve disparar ping para pré-aquecer.
+        controller.onAppear()
+        XCTAssertEqual(store.localControlAction, "ping")
+
+        // Verifica também que zspeak://activate não exibe banner falso se a ativação falhar (ex.: sem permissão/modelo).
+        let engine = MockLocalASREngine()
+        await engine.state.setInstalled(true, loaded: false)
+        let manager = CompanionSessionManager(
+            store: store,
+            retryStore: PendingAudioRetryStore(directory: dir, configStore: store),
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            localEngine: engine,
+            vocabularyStore: IOSVocabularyStore(baseDirectory: dir.appendingPathComponent("vocab")),
+            enableRemotePollFallback: false,
+            shouldScheduleOTANotification: false
+        )
+        manager.handleIncomingURL(URL(string: "zspeak://activate")!)
+        try await Task.sleep(for: .milliseconds(80))
+        if !manager.isBackgroundSessionActive {
+            XCTAssertFalse(manager.isActivatedReturnPromptVisible, "Não deve exibir banner verde quando a sessão não ativou")
+        }
+        manager.notifyEnteredBackground()
+        XCTAssertFalse(manager.isActivatedReturnPromptVisible)
+
+        // Carregar o modelo na memória deve acionar `warmUpIfLoaded()` para aquecer o grafo Core ML.
+        await manager.loadLocalModelIntoMemory()
+        XCTAssertTrue(store.localModelLoaded)
+        let warmCount = await engine.state.warmUpCount
+        XCTAssertEqual(warmCount, 1, "loadLocalModelIntoMemory deve aquecer o grafo Core ML via warmUpIfLoaded()")
+    }
+
+    func testCancelDuringTranscriptionNeverPublishesOrPastesCancelledText() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-cancel-trans-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.localModelLoaded = true
+        store.autoRecordOnOpen = false
+
+        let retryStore = PendingAudioRetryStore(directory: dir, configStore: store)
+        let historyStore = TranscriptionHistoryStore(directory: dir)
+        let engine = MockLocalASREngine()
+        await engine.state.setInstalled(true, loaded: true)
+        await engine.state.setTranscribeDelayMs(150)
+        await engine.state.setTranscribeResult("Texto que foi cancelado")
+
+        // Gera 1 segundo de fala senoidal válida para passar pelo AccidentalCaptureGuard.
+        var samples = [Float](repeating: 0, count: 16_000)
+        for i in samples.indices {
+            samples[i] = 0.25 * sin(Float(i) * 0.08)
+        }
+        let pcm = PCM16AudioEncoder.encodePCM16LE(samples)
+        let reqID = "req-cancel-trans-1"
+        retryStore.save(pcmData: pcm, requestId: reqID, durationSeconds: 1.0)
+
+        let manager = CompanionSessionManager(
+            store: store,
+            retryStore: retryStore,
+            historyStore: historyStore,
+            localEngine: engine,
+            vocabularyStore: IOSVocabularyStore(baseDirectory: dir.appendingPathComponent("vocab")),
+            enableRemotePollFallback: false,
+            shouldScheduleOTANotification: false
+        )
+
+        var inserted: [String] = []
+        let controller = KeyboardSessionController(
+            store: store,
+            retryStore: retryStore,
+            historyStore: historyStore,
+            client: MockRemoteClient(),
+            onInsertText: { inserted.append($0) },
+            onOpenURL: { _ in },
+            isKeyboardVisible: { true }
+        )
+
+        // Inicia transcrição local via retry (evitando dependência de microfone TCC no xctest).
+        manager.retryPendingTranscription()
+        for _ in 0..<25 {
+            if case .transcribing = manager.phase { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(manager.phase, .transcribing(requestId: reqID))
+
+        // Cancela no meio da transcrição.
+        manager.cancelActiveRecording(requestId: reqID)
+        try await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertNil(store.completedResultText, "Transcrição cancelada não pode publicar resultado no App Group")
+        XCTAssertNil(store.completedResultRequestID)
+        XCTAssertFalse(historyStore.hasItems, "Transcrição cancelada não pode ser gravada no histórico")
+        XCTAssertTrue(inserted.isEmpty, "Teclado não pode colar texto de transcrição cancelada")
+        XCTAssertEqual(controller.state, .idle)
+    }
+
+    func testPublishCompletedResultSetsLatencyAndTextBeforeRequestID() {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        var observedMissingTextWhenIDPresent = false
+        let observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: defaults,
+            queue: nil
+        ) { _ in
+            if defaults.string(forKey: "zspeak.remote.completedResultRequestID") == "req-atomic",
+               defaults.string(forKey: "zspeak.remote.completedResultText") == nil {
+                observedMissingTextWhenIDPresent = true
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        store.publishCompletedResult(requestId: "req-atomic", text: "Pronto", latencyMs: 95)
+
+        XCTAssertFalse(observedMissingTextWhenIDPresent, "requestID nunca deve ficar visível antes do text")
+        XCTAssertEqual(store.completedResultRequestID, "req-atomic")
+        XCTAssertEqual(store.completedResultText, "Pronto")
+        XCTAssertEqual(store.completedResultLatencyMs, 95)
+        XCTAssertTrue(store.isCompletedResultFresh())
+    }
+
+    func testSingleTapStaysInlineWhenCompanionSendsStartingAckDuringSlowBluetoothAudioSetup() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-starting-ack-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.autoRecordOnOpen = false
+        // Heartbeat envelhecido (30s atrás), porém o companion segue vivo em background e demora 950 ms para abrir Bluetooth HFP.
+        store.updateCompanionHeartbeat(
+            state: "ready",
+            macReachable: true,
+            modelName: "Parakeet Ultra",
+            now: CFAbsoluteTimeGetCurrent() - 30.0
+        )
+
+        let companionObserver = SharedDarwinObserver(events: [.localCommand]) { _ in
+            if store.localControlAction == "start", let reqID = store.localControlRequestID {
+                store.clearLocalControl()
+                // Confirma imediatamente via "starting" (< 20 ms) antes do AVAudioEngine terminar.
+                store.companionStartingRequestID = reqID
+                store.updateCompanionHeartbeat(state: "starting", macReachable: true, modelName: "Parakeet Ultra")
+                SharedDarwinBridge.post(.companionStateChanged)
+
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(950))
+                    store.companionStartingRequestID = nil
+                    store.companionAckRequestID = reqID
+                    store.updateCompanionHeartbeat(state: "recording", macReachable: true, modelName: "Parakeet Ultra")
+                    SharedDarwinBridge.post(.companionStateChanged)
+                }
+            }
+        }
+        defer { _ = companionObserver }
+
+        var openedURLs: [URL] = []
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { _ in },
+            onOpenURL: { openedURLs.append($0) }
+        )
+
+        controller.toggleDictation()
+        for _ in 0..<90 {
+            if case .recording = controller.state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        guard case .recording = controller.state else {
+            return XCTFail("Com ACK imediato de 'starting', captura lenta (950 ms) deve permanecer inline sem timeout; atual: \(controller.state)")
+        }
+        XCTAssertTrue(openedURLs.isEmpty, "Não deve trocar de tela quando o app companheiro respondeu 'starting'")
+        XCTAssertTrue(controller.isCompanionConnected)
+    }
+
+    func testSingleTapOpensRecordImmediatelyWhenCompanionRepliesOfflineWithoutWaitingProbeTimeout() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-fast-offline-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.autoRecordOnOpen = false
+        store.updateCompanionHeartbeat(
+            state: "ready",
+            macReachable: true,
+            modelName: "Parakeet Ultra",
+            now: CFAbsoluteTimeGetCurrent() - 25.0
+        )
+
+        let companionObserver = SharedDarwinObserver(events: [.localCommand]) { _ in
+            if store.localControlAction == "start" {
+                store.clearLocalControl()
+                store.updateCompanionHeartbeat(state: "offline", macReachable: true, modelName: "Parakeet Ultra")
+                SharedDarwinBridge.post(.companionStateChanged)
+            }
+        }
+        defer { _ = companionObserver }
+
+        var openedURLs: [URL] = []
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { _ in },
+            onOpenURL: { openedURLs.append($0) }
+        )
+
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        controller.toggleDictation()
+        for _ in 0..<25 {
+            if !openedURLs.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+
+        XCTAssertEqual(openedURLs.count, 1)
+        XCTAssertEqual(openedURLs.first?.host, "record")
+        XCTAssertLessThan(elapsedMs, 250.0, "Resposta explícita 'offline' deve abrir zspeak://record quase instantaneamente sem esperar 600 ms")
+        guard case .waitingReturn(let reqID) = controller.state else {
+            return XCTFail("Esperado .waitingReturn; atual: \(controller.state)")
+        }
+        XCTAssertEqual(store.pendingRequestID, reqID)
+    }
+
+    func testAutoRecordOnOpenNeverSwitchesAppsInvoluntarilyWhenCompanionDied() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-autorec-safe-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        store.autoRecordOnOpen = true
+        // Heartbeat recente (1s atrás), mas processo companheiro morreu por Jetsam logo em seguida.
+        store.updateCompanionHeartbeat(
+            state: "ready",
+            macReachable: true,
+            modelName: "Parakeet Ultra",
+            now: CFAbsoluteTimeGetCurrent() - 1.0
+        )
+
+        var openedURLs: [URL] = []
+        let controller = KeyboardSessionController(
+            store: store,
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            client: MockRemoteClient(),
+            onInsertText: { _ in },
+            onOpenURL: { openedURLs.append($0) }
+        )
+
+        controller.onAppear()
+        for _ in 0..<95 {
+            if case .error = controller.state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertTrue(openedURLs.isEmpty, "autoRecordOnOpen automático ao abrir o teclado nunca deve puxar o usuário para outro app sem toque explícito")
+        XCTAssertTrue(controller.needsCompanionWakeInApp)
+    }
+
+    func testBackgroundModelIdleUnloadFreesRAMEvenWhenMicSleepTimeoutIsNever() async throws {
+        let (defaults, suite) = makeDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-jetsam-unload-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.micSleepTimeout = .never
+        let engine = MockLocalASREngine()
+        await engine.state.setInstalled(true, loaded: false)
+
+        let manager = CompanionSessionManager(
+            store: store,
+            retryStore: PendingAudioRetryStore(directory: dir, configStore: store),
+            historyStore: TranscriptionHistoryStore(directory: dir),
+            localEngine: engine,
+            vocabularyStore: IOSVocabularyStore(baseDirectory: dir.appendingPathComponent("vocab")),
+            enableRemotePollFallback: false,
+            modelIdleUnloadDelaySeconds: 0.08,
+            shouldScheduleOTANotification: false
+        )
+
+        XCTAssertEqual(manager.micSleepTimeout, .never)
+        await manager.loadLocalModelIntoMemory()
+        XCTAssertTrue(store.localModelLoaded)
+
+        // Simula ida ao background: mesmo com micSleepTimeout == .never, deve liberar a RAM do modelo após inatividade.
+        manager.notifyEnteredBackground()
+        for _ in 0..<30 {
+            if !store.localModelLoaded { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        XCTAssertFalse(store.localModelLoaded, "Modelo (~603 MB) deve descarregar da RAM em background mesmo com micSleepTimeout = Nunca para evitar Jetsam")
+        XCTAssertTrue(store.localModelInstalled, "Pesos devem permanecer instalados em disco para recarga rápida ao ditar")
+        let unloadCount = await engine.state.unloadCount
+        XCTAssertEqual(unloadCount, 1)
+    }
+}
+
+// MARK: - Testes de Prévia e Colagem da Área de Transferência no Teclado iOS
+
+@MainActor
+private final class MockKeyboardClipboardReader: KeyboardClipboardReading {
+    var changeCount: Int = 0
+    var itemToReturn: KeyboardClipboardItem?
+    var ocrResult: String?
+    var ocrDelayMs: UInt64 = 0
+    var attachmentReady: Bool = true
+    private(set) var readCalls: [(changeCount: Int, allowPayloadRead: Bool)] = []
+    private(set) var ocrKinds: [KeyboardClipboardKind] = []
+
+    var ocrCallsCount: Int { ocrKinds.count }
+
+    func currentChangeCount() -> Int {
+        changeCount
+    }
+
+    func readItem(changeCount: Int, allowPayloadRead: Bool) -> KeyboardClipboardItem? {
+        readCalls.append((changeCount, allowPayloadRead))
+        return itemToReturn
+    }
+
+    func recognizeTextFromCurrentAttachment(expectedKind: KeyboardClipboardKind) async -> String? {
+        ocrKinds.append(expectedKind)
+        if ocrDelayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(ocrDelayMs))
+        }
+        return ocrResult
+    }
+
+    func hasAttachmentReadyInPasteboard() -> Bool {
+        attachmentReady
+    }
+}
+
+final class KeyboardClipboardPreviewTests: XCTestCase {
+    @MainActor
+    private func makeController(
+        reader: MockKeyboardClipboardReader,
+        defaults existingDefaults: UserDefaults? = nil,
+        contextBeforeCursor: @escaping @MainActor () -> String? = { nil },
+        isKeyboardVisible: @escaping @MainActor () -> Bool = { true },
+        inserted: @escaping @MainActor (String) -> Void
+    ) -> (KeyboardSessionController, UserDefaults, String) {
+        let suite = "zspeak.ios.tests.clipboard.\(UUID().uuidString)"
+        let defaults = existingDefaults ?? UserDefaults(suiteName: suite)!
+        let store = PairingConfigStore(userDefaults: defaults)
+        store.transcriptionEngineMode = .local
+        store.localModelInstalled = true
+        let controller = KeyboardSessionController(
+            store: store,
+            client: MockRemoteClient(),
+            clipboardReader: reader,
+            onInsertText: inserted,
+            onOpenURL: { _ in },
+            contextBeforeCursor: contextBeforeCursor,
+            isKeyboardVisible: isKeyboardVisible
+        )
+        return (controller, defaults, suite)
+    }
+
+    @MainActor
+    func testTextClipboardReadsOncePerChangeCountInsertsVerbatimAndPersistsDismissAcrossReload() {
+        let reader = MockKeyboardClipboardReader()
+        let multiline = "  func hello() {\n    print(\"oi\")\n  }"
+        reader.changeCount = 10
+        reader.itemToReturn = KeyboardClipboardItem(
+            changeCount: 10,
+            kind: .text,
+            title: "func hello() {",
+            subtitle: "Texto • 3 linhas • 36 chars",
+            previewText: multiline,
+            insertableText: multiline,
+            typeBadge: "TEXTO"
+        )
+
+        var pasted: [String] = []
+        let (controller, defaults, suite) = makeController(reader: reader) { pasted.append($0) }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        controller.onAppear()
+        controller.refreshClipboardIfNeeded()
+        controller.refreshClipboardIfNeeded()
+
+        XCTAssertEqual(reader.readCalls.map(\.changeCount), [10], "Deve inspecionar a área de transferência uma única vez por changeCount")
+        XCTAssertEqual(reader.readCalls.map(\.allowPayloadRead), [true])
+        XCTAssertEqual(controller.clipboardItem?.kind, .text)
+        XCTAssertFalse(controller.isClipboardPreviewExpanded)
+
+        controller.toggleClipboardPreview()
+        XCTAssertTrue(controller.isClipboardPreviewExpanded)
+
+        XCTAssertTrue(controller.insertClipboardText())
+        XCTAssertEqual(pasted, [multiline], "Colagem de texto deve preservar indentação e quebras de linha exatas")
+        XCTAssertFalse(controller.isClipboardPreviewExpanded)
+        XCTAssertEqual(controller.clipboardFeedbackMessage, "Colado ✓")
+        XCTAssertNotNil(controller.clipboardItem, "Chip compacto segue disponível após colar até o usuário dispensar")
+
+        // Dispensar bloqueia o mesmo changeCount inclusive após recriar a extension com o mesmo UserDefaults
+        controller.dismissClipboardPreview()
+        XCTAssertNil(controller.clipboardItem)
+        controller.refreshClipboardIfNeeded()
+        XCTAssertNil(controller.clipboardItem)
+
+        let (reloadedController, _, _) = makeController(reader: reader, defaults: defaults) { pasted.append($0) }
+        reloadedController.onAppear()
+        XCTAssertNil(reloadedController.clipboardItem, "Item dispensado não deve reaparecer após recarga da extension")
+        XCTAssertEqual(reader.readCalls.map(\.changeCount), [10])
+
+        // Nova cópia (changeCount novo) volta a exibir prévia automaticamente
+        reader.changeCount = 11
+        reader.itemToReturn = KeyboardClipboardItem(
+            changeCount: 11,
+            kind: .url,
+            title: "zspeak.app/docs",
+            subtitle: "Link • HTTPS",
+            previewText: "https://zspeak.app/docs",
+            insertableText: "https://zspeak.app/docs",
+            typeBadge: "LINK"
+        )
+        reloadedController.refreshClipboardIfNeeded()
+        XCTAssertEqual(reader.readCalls.map(\.changeCount), [10, 11])
+        XCTAssertEqual(reloadedController.clipboardItem?.kind, .url)
+    }
+
+    @MainActor
+    func testImageClipboardRunsOCRAndGuidesNativeAttachmentPaste() async throws {
+        let reader = MockKeyboardClipboardReader()
+        reader.changeCount = 21
+        reader.itemToReturn = KeyboardClipboardItem(
+            changeCount: 21,
+            kind: .image,
+            title: "Foto copiada",
+            subtitle: "Imagem • 1170 × 2532 px",
+            previewText: "Pronta para colar no campo ou extrair texto (OCR).",
+            insertableText: nil,
+            thumbnailData: Data([0xFF, 0xD8, 0xFF]),
+            typeBadge: "FOTO",
+            canRunOCR: true,
+            requiresFieldPasteForAttachment: true
+        )
+        reader.ocrResult = "Total R$ 149,90"
+
+        var pasted: [String] = []
+        let (controller, defaults, suite) = makeController(
+            reader: reader,
+            contextBeforeCursor: { "Valor:" }
+        ) { pasted.append($0) }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        controller.refreshClipboardIfNeeded()
+        controller.toggleClipboardPreview()
+        XCTAssertTrue(controller.isClipboardPreviewExpanded)
+
+        // Confirma fluxo de colagem nativa de anexo
+        controller.confirmAttachmentReadyForHostPaste()
+        XCTAssertFalse(controller.isClipboardPreviewExpanded)
+        XCTAssertEqual(controller.clipboardFeedbackMessage, "Foto pronta — toque no campo → Colar")
+
+        // Se o anexo sumir da área de transferência, orienta e força releitura
+        reader.attachmentReady = false
+        controller.confirmAttachmentReadyForHostPaste()
+        XCTAssertEqual(controller.clipboardFeedbackMessage, "Item não está mais na área de transferência")
+
+        // Executa OCR local e cola texto formatado com espaço inicial após "Valor:"
+        reader.attachmentReady = true
+        controller.toggleClipboardPreview()
+        controller.extractAndInsertClipboardImageText()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(reader.ocrKinds, [.image])
+        XCTAssertFalse(controller.isExtractingClipboardOCR)
+        XCTAssertEqual(pasted, [" Total R$ 149,90"])
+        XCTAssertEqual(controller.clipboardFeedbackMessage, "Texto extraído e colado ✓")
+
+        // OCR vazio informa sem colar texto vazio
+        reader.ocrResult = "   \n "
+        controller.extractAndInsertClipboardImageText()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(pasted.count, 1)
+        XCTAssertEqual(controller.clipboardFeedbackMessage, "Nenhum texto legível encontrado")
+    }
+
+    @MainActor
+    func testPermissionDeniedPersistsAcrossReloadAndOCRCancelsOnChangeCountDismissAndHiddenKeyboard() async throws {
+        let reader = MockKeyboardClipboardReader()
+        reader.changeCount = 30
+        reader.itemToReturn = KeyboardClipboardItem(
+            changeCount: 30,
+            kind: .image,
+            title: "Foto copiada",
+            subtitle: "Toque para liberar prévia",
+            previewText: "Permita Colar de Outros Apps",
+            typeBadge: "FOTO",
+            canRunOCR: false,
+            requiresFieldPasteForAttachment: true,
+            permissionRestricted: true
+        )
+
+        var pasted: [String] = []
+        var visible = true
+        let (controller, defaults, suite) = makeController(
+            reader: reader,
+            isKeyboardVisible: { visible }
+        ) { pasted.append($0) }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Sem Acesso Total não inspeciona área de transferência
+        controller.setOpenAccess(false)
+        controller.refreshClipboardIfNeeded()
+        XCTAssertTrue(reader.readCalls.isEmpty)
+        XCTAssertNil(controller.clipboardItem)
+
+        // Com Acesso Total carrega item restrito; recarregar a extension NÃO pode pedir payload novamente (allowPayloadRead == false)
+        controller.setOpenAccess(true)
+        controller.refreshClipboardIfNeeded()
+        XCTAssertEqual(controller.clipboardItem?.permissionRestricted, true)
+        XCTAssertEqual(reader.readCalls.last?.allowPayloadRead, true)
+
+        let (reloaded, _, _) = makeController(
+            reader: reader,
+            defaults: defaults,
+            isKeyboardVisible: { visible }
+        ) { pasted.append($0) }
+        reloaded.refreshClipboardIfNeeded()
+        XCTAssertEqual(reader.readCalls.last?.allowPayloadRead, false, "Bloqueio iOS 16+ deve persistir para não repetir aviso")
+
+        // Tocar explicitamente força leitura de payload
+        reader.itemToReturn = KeyboardClipboardItem(
+            changeCount: 30,
+            kind: .image,
+            title: "Foto copiada",
+            subtitle: "Imagem • 800 × 600 px",
+            previewText: "Pronta para colar",
+            typeBadge: "FOTO",
+            canRunOCR: true,
+            requiresFieldPasteForAttachment: true,
+            permissionRestricted: false
+        )
+        reader.ocrDelayMs = 100
+        reader.ocrResult = "Texto atrasado"
+
+        reloaded.toggleClipboardPreview()
+        XCTAssertEqual(reader.readCalls.last?.allowPayloadRead, true)
+        XCTAssertEqual(reloaded.clipboardItem?.permissionRestricted, false)
+        XCTAssertTrue(reloaded.isClipboardPreviewExpanded)
+
+        // 1. Minimizar teclado durante OCR cancela e impede colagem atrasada
+        reloaded.extractAndInsertClipboardImageText()
+        XCTAssertTrue(reloaded.isExtractingClipboardOCR)
+        reloaded.handleKeyboardDisappear()
+        XCTAssertFalse(reloaded.isClipboardPreviewExpanded)
+        XCTAssertFalse(reloaded.isExtractingClipboardOCR)
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertTrue(pasted.isEmpty)
+
+        // 2. Mudança de changeCount no meio do OCR descarta resultado antigo
+        reloaded.extractAndInsertClipboardImageText()
+        reader.changeCount = 31
+        reader.itemToReturn = KeyboardClipboardItem(
+            changeCount: 31,
+            kind: .text,
+            title: "Novo texto",
+            subtitle: "Texto • 10 chars",
+            previewText: "Novo texto",
+            insertableText: "Novo texto",
+            typeBadge: "TEXTO"
+        )
+        reloaded.refreshClipboardIfNeeded()
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertTrue(pasted.isEmpty, "OCR de changeCount antigo nunca pode colar após nova cópia")
+
+        // 3. Teclado oculto (isKeyboardVisible == false) no retorno do await impede colagem
+        reader.changeCount = 32
+        reader.itemToReturn = KeyboardClipboardItem(
+            changeCount: 32,
+            kind: .document,
+            title: "scan.pdf",
+            subtitle: "PDF • 1 pág.",
+            previewText: "PDF sem texto",
+            typeBadge: "PDF",
+            canRunOCR: true,
+            requiresFieldPasteForAttachment: true
+        )
+        reloaded.refreshClipboardIfNeeded()
+        reloaded.extractAndInsertClipboardImageText()
+        visible = false
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertTrue(pasted.isEmpty, "OCR não pode colar quando teclado não está visível")
+        XCTAssertEqual(reader.ocrKinds.last, .document)
+
+        // 4. Dispensar no meio do OCR e abrir histórico fecham o card
+        visible = true
+        reloaded.toggleClipboardPreview()
+        XCTAssertTrue(reloaded.isClipboardPreviewExpanded)
+        reloaded.openHistory()
+        XCTAssertTrue(reloaded.isHistoryPresented)
+        XCTAssertFalse(reloaded.isClipboardPreviewExpanded)
+        reloaded.closeHistory()
+
+        reloaded.extractAndInsertClipboardImageText()
+        reloaded.dismissClipboardPreview()
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertTrue(pasted.isEmpty)
+        XCTAssertNil(reloaded.clipboardItem)
+    }
+
+    #if canImport(UIKit)
+    func testSystemClipboardReaderDownscalesLargeImageAndExtractsPDFAndFiles() throws {
+        // 1. Imagem grande (1200x900) deve gerar miniatura <= 160px preservando dimensões originais
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let bigImage = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 900), format: format).image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 900))
+        }
+        let pngData = try XCTUnwrap(bigImage.pngData())
+        let thumbResult = try XCTUnwrap(SystemKeyboardClipboardReader.makeImageThumbnailAndDimensions(from: pngData))
+        XCTAssertEqual(thumbResult.width, 1200)
+        XCTAssertEqual(thumbResult.height, 900)
+        let decodedThumb = try XCTUnwrap(UIImage(data: thumbResult.thumbnailData))
+        XCTAssertLessThanOrEqual(max(decodedThumb.size.width * decodedThumb.scale, decodedThumb.size.height * decodedThumb.scale), 160.5)
+
+        // 2. PDF real de 2 páginas com texto selecionável gera miniatura da página 1 e texto colável
+        let pdfRenderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 420))
+        let textPDFData = pdfRenderer.pdfData { ctx in
+            ctx.beginPage()
+            ("Contrato zspeak página 1" as NSString).draw(
+                at: CGPoint(x: 20, y: 40),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 16)]
+            )
+            ctx.beginPage()
+            ("Cláusula final página 2" as NSString).draw(
+                at: CGPoint(x: 20, y: 40),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 16)]
+            )
+        }
+        let pdfItem = try XCTUnwrap(
+            SystemKeyboardClipboardReader.inspectPDFDocument(data: textPDFData, fileName: "contrato.pdf", changeCount: 41)
+        )
+        XCTAssertEqual(pdfItem.kind, .document)
+        XCTAssertEqual(pdfItem.title, "contrato.pdf")
+        XCTAssertEqual(pdfItem.typeBadge, "PDF")
+        XCTAssertTrue(pdfItem.subtitle.contains("2 págs."))
+        XCTAssertNotNil(pdfItem.thumbnailData)
+        XCTAssertTrue(pdfItem.insertableText?.contains("Contrato zspeak") == true)
+        XCTAssertTrue(pdfItem.insertableText?.contains("Cláusula final") == true)
+        XCTAssertFalse(pdfItem.canRunOCR)
+        XCTAssertTrue(pdfItem.requiresFieldPasteForAttachment)
+
+        // 2b. Proteção Jetsam: PDF acima do limite degrada para anexo sem decodificar PDFKit
+        let oversizedPDF = try XCTUnwrap(
+            SystemKeyboardClipboardReader.inspectPDFDocument(
+                data: textPDFData,
+                fileName: "gigante.pdf",
+                changeCount: 410,
+                maxBytes: 128
+            )
+        )
+        XCTAssertEqual(oversizedPDF.kind, .document)
+        XCTAssertEqual(oversizedPDF.title, "gigante.pdf")
+        XCTAssertNil(oversizedPDF.thumbnailData)
+        XCTAssertNil(oversizedPDF.insertableText)
+        XCTAssertFalse(oversizedPDF.canRunOCR)
+        XCTAssertTrue(oversizedPDF.requiresFieldPasteForAttachment)
+
+        // 3. PDF escaneado (sem camada de texto) oferece OCR da página 1 + colagem de anexo
+        let blankPDFRenderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 420))
+        let blankPDFData = blankPDFRenderer.pdfData { ctx in
+            ctx.beginPage()
+            UIColor.darkGray.setFill()
+            ctx.fill(CGRect(x: 30, y: 30, width: 100, height: 100))
+        }
+        XCTAssertFalse(blankPDFData.isEmpty, "PDF gerado sem texto deve conter bytes válidos")
+        let scannedPDF = try XCTUnwrap(
+            SystemKeyboardClipboardReader.inspectPDFDocument(data: blankPDFData, fileName: nil, changeCount: 42)
+        )
+        XCTAssertNil(scannedPDF.insertableText)
+        XCTAssertTrue(scannedPDF.canRunOCR)
+        XCTAssertNotNil(scannedPDF.thumbnailData)
+
+        // 4. Classificação de texto e URL
+        let urlItem = try XCTUnwrap(SystemKeyboardClipboardReader.inspectTextOrURL(string: "https://github.com/michel/zspeak", changeCount: 43))
+        XCTAssertEqual(urlItem.kind, .url)
+        XCTAssertEqual(urlItem.typeBadge, "LINK")
+        XCTAssertEqual(urlItem.insertableText, "https://github.com/michel/zspeak")
+
+        let textItem = try XCTUnwrap(SystemKeyboardClipboardReader.inspectTextOrURL(string: "Linha 1\nLinha 2", changeCount: 44))
+        XCTAssertEqual(textItem.kind, .text)
+        XCTAssertEqual(textItem.typeBadge, "TEXTO")
+        XCTAssertTrue(textItem.subtitle.contains("2 linhas"))
+        XCTAssertEqual(textItem.insertableText, "Linha 1\nLinha 2")
+
+        // 5. Arquivos locais (.md extraível, .docx binário, imagem via fileURL para OCR e fallback sandboxed)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-clip-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let mdURL = tmpDir.appendingPathComponent("notas.md")
+        try "# Resumo\nTudo pronto".write(to: mdURL, atomically: true, encoding: .utf8)
+        let mdItem = try XCTUnwrap(SystemKeyboardClipboardReader.inspectLocalFileURL(mdURL, changeCount: 45))
+        XCTAssertEqual(mdItem.kind, .document)
+        XCTAssertEqual(mdItem.typeBadge, "MD")
+        XCTAssertEqual(mdItem.insertableText, "# Resumo\nTudo pronto")
+        XCTAssertTrue(mdItem.requiresFieldPasteForAttachment)
+
+        let docxURL = tmpDir.appendingPathComponent("proposta.docx")
+        try Data([0x50, 0x4B, 0x03, 0x04]).write(to: docxURL)
+        let docxItem = try XCTUnwrap(SystemKeyboardClipboardReader.inspectLocalFileURL(docxURL, changeCount: 46))
+        XCTAssertEqual(docxItem.kind, .document)
+        XCTAssertEqual(docxItem.typeBadge, "DOCX")
+        XCTAssertNil(docxItem.insertableText)
+        XCTAssertTrue(docxItem.requiresFieldPasteForAttachment)
+
+        let imgURL = tmpDir.appendingPathComponent("captura.png")
+        try pngData.write(to: imgURL)
+        let imgFileItem = try XCTUnwrap(SystemKeyboardClipboardReader.inspectLocalFileURL(imgURL, changeCount: 461))
+        XCTAssertEqual(imgFileItem.kind, .image)
+        XCTAssertTrue(imgFileItem.canRunOCR)
+        let ocrCGImage = try XCTUnwrap(SystemKeyboardClipboardReader.makeBoundedCGImage(fromImageFileURL: imgURL, maxPixelSize: 640))
+        XCTAssertLessThanOrEqual(max(ocrCGImage.width, ocrCGImage.height), 640)
+
+        let unreadableImageURL = tmpDir.appendingPathComponent("ausente.png")
+        XCTAssertNil(
+            SystemKeyboardClipboardReader.inspectLocalFileURL(unreadableImageURL, changeCount: 47, hasInlineImageFallback: true),
+            "Imagem inacessível por fileURL deve cair para o leitor de payload inline do UIPasteboard"
+        )
+    }
+    #endif
 }
 
 private actor MockCloudSyncClient: CloudSyncClientProtocol {

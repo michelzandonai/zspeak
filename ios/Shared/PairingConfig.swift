@@ -248,6 +248,14 @@ public struct PairingConfig: Codable, Sendable, Equatable {
         return true
     }
 
+    /// Mostra somente o servidor e a porta, sem credenciais, caminho ou parâmetros.
+    public var audioDestination: String {
+        guard let url = URL(string: baseURL), let host = url.host, !host.isEmpty else {
+            return "o servidor pareado"
+        }
+        return host + (url.port.map { ":\($0)" } ?? "")
+    }
+
     public var pairingURLString: String {
         var components = URLComponents()
         components.scheme = "zspeak"
@@ -448,6 +456,7 @@ public final class PairingConfigStore: @unchecked Sendable {
         static let companionModelName = "zspeak.remote.companionModelName"
         static let companionLastError = "zspeak.remote.companionLastError"
         static let companionAckRequestID = "zspeak.remote.companionAckRequestID"
+        static let companionStartingRequestID = "zspeak.remote.companionStartingRequestID"
         static let liveAudioLevel = "zspeak.remote.liveAudioLevel"
         static let liveAudioLevelTimestamp = "zspeak.remote.liveAudioLevelTimestamp"
         static let hasLocalHeartbeatBridge = "zspeak.remote.hasLocalHeartbeatBridge"
@@ -468,6 +477,8 @@ public final class PairingConfigStore: @unchecked Sendable {
         static let localLivePreviewEnabled = "zspeak.local.livePreviewEnabled"
         static let activeRecordingRequestID = "zspeak.remote.activeRecordingRequestID"
         static let activeRecordingStartedAt = "zspeak.remote.activeRecordingStartedAt"
+        static let clipboardDismissedChangeCount = "zspeak.keyboard.clipboardDismissedChangeCount"
+        static let clipboardDeniedChangeCount = "zspeak.keyboard.clipboardDeniedChangeCount"
     }
 
     private let userDefaults: UserDefaults
@@ -684,6 +695,28 @@ public final class PairingConfigStore: @unchecked Sendable {
         set { userDefaults.set(newValue, forKey: Keys.lastSequence) }
     }
 
+    public var clipboardDismissedChangeCount: Int? {
+        get { userDefaults.object(forKey: Keys.clipboardDismissedChangeCount) as? Int }
+        set {
+            if let newValue {
+                userDefaults.set(newValue, forKey: Keys.clipboardDismissedChangeCount)
+            } else {
+                userDefaults.removeObject(forKey: Keys.clipboardDismissedChangeCount)
+            }
+        }
+    }
+
+    public var clipboardDeniedChangeCount: Int? {
+        get { userDefaults.object(forKey: Keys.clipboardDeniedChangeCount) as? Int }
+        set {
+            if let newValue {
+                userDefaults.set(newValue, forKey: Keys.clipboardDeniedChangeCount)
+            } else {
+                userDefaults.removeObject(forKey: Keys.clipboardDeniedChangeCount)
+            }
+        }
+    }
+
     public var hapticEnabled: Bool {
         get {
             if userDefaults.object(forKey: Keys.hapticEnabled) == nil {
@@ -823,6 +856,19 @@ public final class PairingConfigStore: @unchecked Sendable {
         return (now - ts) <= maxAge
     }
 
+    /// Publica um resultado concluído na ordem segura (`latency` -> `text` -> `requestID`)
+    /// para que a extensão de teclado nunca observe `requestID` antes do texto estar gravado.
+    public func publishCompletedResult(requestId: String, text: String, latencyMs: Int?) {
+        completedResultLatencyMs = latencyMs
+        completedResultText = text
+        completedResultRequestID = requestId
+    }
+
+    /// Texto vazio com o ID da captura é uma conclusão válida, distinta de resultado pendente.
+    public func completeWithoutSpeech(requestId: String) {
+        publishCompletedResult(requestId: requestId, text: "", latencyMs: nil)
+    }
+
     public func clearCompletedResult() {
         userDefaults.removeObject(forKey: Keys.completedResultRequestID)
         userDefaults.removeObject(forKey: Keys.completedResultText)
@@ -929,6 +975,7 @@ public final class PairingConfigStore: @unchecked Sendable {
         }
         if state == "offline" {
             userDefaults.set(0.0, forKey: Keys.companionHeartbeatTimestamp)
+            userDefaults.removeObject(forKey: Keys.companionStartingRequestID)
         } else {
             userDefaults.removeObject(forKey: Keys.companionSleepReason)
             userDefaults.set(now, forKey: Keys.companionHeartbeatTimestamp)
@@ -945,6 +992,18 @@ public final class PairingConfigStore: @unchecked Sendable {
     public var companionAckRequestID: String? {
         get { userDefaults.string(forKey: Keys.companionAckRequestID) }
         set { userDefaults.set(newValue, forKey: Keys.companionAckRequestID) }
+    }
+
+    /// Confirma imediatamente que o app companheiro recebeu `start` em background e está subindo o `AVAudioEngine`.
+    public var companionStartingRequestID: String? {
+        get { userDefaults.string(forKey: Keys.companionStartingRequestID) }
+        set {
+            if let newValue, !newValue.isEmpty {
+                userDefaults.set(newValue, forKey: Keys.companionStartingRequestID)
+            } else {
+                userDefaults.removeObject(forKey: Keys.companionStartingRequestID)
+            }
+        }
     }
 
     public func publishAudioLevel(_ level: Float, now: TimeInterval = CFAbsoluteTimeGetCurrent()) {
