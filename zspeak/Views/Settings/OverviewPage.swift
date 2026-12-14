@@ -34,12 +34,10 @@ struct OverviewPage: View {
         Form {
             Section {
                 ZSStatusBanner(
-                    title: attentionIssues.isEmpty ? "Tudo funcionando" : "Atenção necessária",
-                    subtitle: attentionIssues.isEmpty
-                        ? "zspeak está pronto para transcrever localmente no Mac."
-                        : "Resolva os itens pendentes para liberar gravação, colagem e correções.",
+                    title: bannerTitle,
+                    subtitle: bannerSubtitle,
                     systemImage: attentionIssues.isEmpty ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
-                    tone: attentionIssues.isEmpty ? .success : .warning,
+                    tone: appState.modelLoadError != nil ? .danger : (attentionIssues.isEmpty ? .success : .warning),
                     chipText: attentionIssues.isEmpty
                         ? "Pronto"
                         : "\(attentionIssues.count) pendente\(attentionIssues.count == 1 ? "" : "s")"
@@ -60,13 +58,21 @@ struct OverviewPage: View {
             }
 
             Section("Estado operacional") {
-                statusRow(
-                    icon: "waveform",
-                    tint: .blue,
-                    title: "Modelo de transcrição",
-                    status: asrStatus.text,
-                    statusColor: asrStatus.color
-                )
+                HStack {
+                    statusRow(
+                        icon: "waveform",
+                        tint: .blue,
+                        title: "Modelo de transcrição",
+                        status: asrStatus.text,
+                        statusColor: asrStatus.color
+                    )
+                    if appState.modelLoadError != nil {
+                        Button("Tentar novamente") {
+                            Task { await appState.initialize() }
+                        }
+                        .disabled(appState.isLoadingModel)
+                    }
+                }
 
                 HStack {
                     statusRow(
@@ -173,8 +179,22 @@ struct OverviewPage: View {
 
     // MARK: - Dados derivados
 
+    private var bannerTitle: String {
+        if appState.modelLoadError != nil { return "Não foi possível carregar o modelo" }
+        if !pendingPermissions.isEmpty { return "Confira as permissões" }
+        return appState.isModelReady ? "Pronto para ditar" : "Preparando a transcrição"
+    }
+
+    private var bannerSubtitle: String {
+        if let error = appState.modelLoadError { return error }
+        if !pendingPermissions.isEmpty { return "Confira em Permissões o acesso a " + pendingPermissions.joined(separator: ", ") + "." }
+        if !appState.isModelReady { return "O primeiro uso requer internet para baixar o modelo. Depois, você pode ditar offline." }
+        return "Use o atalho \(activationKeyManager.selectedKeyDisplay) para começar."
+    }
+
     private var asrStatus: (text: String, color: Color) {
         if appState.isModelReady { return ("Pronto", .green) }
+        if appState.modelLoadError != nil { return ("Falha", .red) }
         return ("Carregando...", .orange)
     }
 
@@ -199,7 +219,7 @@ struct OverviewPage: View {
     }
 
     private var asrTone: ZSTone {
-        appState.isModelReady ? .success : .warning
+        appState.modelLoadError != nil ? .danger : (appState.isModelReady ? .success : .warning)
     }
 
     private var llmTone: ZSTone {

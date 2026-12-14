@@ -1,6 +1,15 @@
 import Foundation
+import CryptoKit
 import FluidAudio
 import os
+
+/// Não armazena áudio. A impressão digital impede misturar trechos caso o
+/// arquivo tenha sido substituído desde a primeira tentativa.
+struct MeetingRecovery: Sendable {
+    let audioDigest: Data
+    let missing: [SpeakerSegment]
+    var recognized: [TranscribedSegment]
+}
 
 /// Resultado de uma transcrição de arquivo
 struct FileTranscriptionResult: Sendable {
@@ -16,6 +25,32 @@ struct FileTranscriptionResult: Sendable {
 
     /// Samples PCM 16 kHz mono — usado pelo TranscriptionStore para salvar WAV no histórico
     let samples: [Float]
+    /// A fila conserva só os recortes necessários para reconhecer cada voz.
+    var speakerPreviews: [String: [Float]] = [:]
+    /// Intervalos que o reconhecedor não conseguiu transcrever na reunião.
+    var failedSegments: [ClosedRange<TimeInterval>] = []
+    var meetingRecovery: MeetingRecovery? = nil
+
+    func exportedText(speakerNames: [String: String] = [:]) -> String {
+        guard let segments, !segments.isEmpty else { return text }
+        return Self.meetingText(segments: segments, failedSegments: failedSegments, speakerNames: speakerNames)
+    }
+
+    static func meetingText(
+        segments: [TranscribedSegment],
+        failedSegments: [ClosedRange<TimeInterval>],
+        speakerNames: [String: String] = [:]
+    ) -> String {
+        let transcript = segments.map { segment in
+            let name = speakerNames[segment.speakerId] ?? segment.speakerId
+            return "\(AudioFileTranscriber.formatTimestamp(segment.startTimeSeconds)) \(name): \(segment.text)"
+        }.joined(separator: "\n\n")
+        guard !failedSegments.isEmpty else { return transcript }
+        let intervals = failedSegments.map { interval in
+            "\(AudioFileTranscriber.formatTimestamp(interval.lowerBound)) a \(AudioFileTranscriber.formatTimestamp(interval.upperBound))"
+        }.joined(separator: ", ")
+        return "Transcrição parcial. Trechos sem transcrição de \(intervals).\n\n\(transcript)"
+    }
 }
 
 /// Segmento transcrito + identificação do interlocutor
@@ -178,6 +213,7 @@ final class AudioFileTranscriber {
         mode: Mode,
         numSpeakers: Int? = nil,
         preTranscodedURL: URL? = nil,
+        retryMeeting: MeetingRecovery? = nil,
         onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
     ) async throws -> FileTranscriptionResult {
         let ext = url.pathExtension.lowercased()
@@ -246,6 +282,17 @@ final class AudioFileTranscriber {
             )
 
         case .meeting:
+            if let retryMeeting {
+                guard try await Self.audioDigest(samples) == retryMeeting.audioDigest else {
+                    throw TranscriberError.transcriptionFailed(
+                        "O áudio mudou desde a primeira tentativa. Transcreva o arquivo inteiro para evitar misturar gravações."
+                    )
+                }
+                return try await transcribeMeetingSegments(
+                    retryMeeting.missing, samples: samples, sourceFileName: sourceFileName,
+                    retryMeeting: retryMeeting, onProgress: onProgress
+                )
+            }
             guard let diarizer else {
                 throw TranscriberError.diarizerUnavailable
             }
@@ -268,8 +315,10 @@ final class AudioFileTranscriber {
             do {
                 speakerSegments = try await diarizer.diarize(samples: samples, numSpeakers: numSpeakers)
                 pollTask.cancel()
+                try Task.checkCancellation()
             } catch {
                 pollTask.cancel()
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 throw TranscriberError.transcriptionFailed(error.localizedDescription)
             }
 
@@ -285,56 +334,110 @@ final class AudioFileTranscriber {
                 )
             }
 
-            // Transcreve cada segmento individualmente
-            var transcribedSegments: [TranscribedSegment] = []
-            for (idx, seg) in speakerSegments.enumerated() {
+            return try await transcribeMeetingSegments(
+                speakerSegments, samples: samples, sourceFileName: sourceFileName, onProgress: onProgress
+            )
+        }
+    }
+
+    /// Mantém falas recuperáveis e identifica lacunas na tela, no histórico e na exportação.
+    func transcribeMeetingSegments(
+        _ speakerSegments: [SpeakerSegment], samples: [Float], sourceFileName: String,
+        retryMeeting: MeetingRecovery? = nil,
+        onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
+    ) async throws -> FileTranscriptionResult {
+        var transcribed: [TranscribedSegment] = []
+        var missing: [SpeakerSegment] = []
+        let duration = Double(samples.count) / 16_000
+        for (index, segment) in speakerSegments.enumerated() {
+            try Task.checkCancellation()
+            onProgress(.transcribing(current: index + 1, total: speakerSegments.count))
+            // Valida antes do padding. Um trecho fora do arquivo não pode repetir
+            // o fim da fala anterior nem provocar overflow ao calcular o índice PCM.
+            let start = segment.startTimeSeconds.isFinite ? min(duration, max(0, segment.startTimeSeconds)) : duration
+            let end = segment.endTimeSeconds.isFinite ? min(duration, max(start, segment.endTimeSeconds)) : start
+            let marker = SpeakerSegment(speakerId: segment.speakerId, startTimeSeconds: start, endTimeSeconds: end)
+            guard end > start else {
+                missing.append(marker)
+                continue
+            }
+            let slice = DiarizationManager.slice(
+                samples: samples, from: start, to: end,
+                paddingSeconds: Self.diarizedSegmentPaddingSeconds
+            )
+            guard slice.count > 1_600 else {
+                missing.append(marker)
+                continue
+            }
+            do {
+                let prepared = try await Self.prepareSegmentOffMainActor(slice)
+                let text = try await transcribe(prepared).trimmingCharacters(in: .whitespacesAndNewlines)
                 try Task.checkCancellation()
-                onProgress(.transcribing(current: idx + 1, total: speakerSegments.count))
-
-                let slice = DiarizationManager.slice(
-                    samples: samples,
-                    from: seg.startTimeSeconds,
-                    to: seg.endTimeSeconds,
-                    paddingSeconds: Self.diarizedSegmentPaddingSeconds
-                )
-
-                // Segmento muito curto: pula
-                guard slice.count > 1600 else { continue }  // < 0.1s
-
-                let segmentText: String
-                do {
-                    let preparedSegment = try await Self.prepareSegmentOffMainActor(slice)
-                    segmentText = try await transcribe(preparedSegment)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    Self.logger.error("Segmento \(idx) falhou: \(error.localizedDescription, privacy: .public)")
+                guard !text.isEmpty else {
+                    missing.append(marker)
                     continue
                 }
-
-                let trimmed = segmentText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-
-                transcribedSegments.append(TranscribedSegment(
-                    speakerId: seg.speakerId,
-                    startTimeSeconds: seg.startTimeSeconds,
-                    endTimeSeconds: seg.endTimeSeconds,
-                    text: trimmed
+                transcribed.append(TranscribedSegment(
+                    speakerId: segment.speakerId,
+                    startTimeSeconds: start,
+                    endTimeSeconds: end,
+                    text: text
                 ))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                Self.logger.error("Falha na transcrição do trecho \(index).")
+                missing.append(marker)
             }
+        }
+        try Task.checkCancellation()
+        guard !transcribed.isEmpty else {
+            let reason = retryMeeting == nil
+                ? "Nenhuma fala da reunião pôde ser transcrita. Tente novamente."
+                : "Nenhum trecho adicional foi recuperado. A transcrição anterior continua disponível."
+            throw TranscriberError.transcriptionFailed(reason)
+        }
+        if let retryMeeting {
+            transcribed.append(contentsOf: retryMeeting.recognized)
+            transcribed.sort { $0.startTimeSeconds < $1.startTimeSeconds }
+        }
+        let failed = missing.map { $0.startTimeSeconds...$0.endTimeSeconds }
+        var recovery: MeetingRecovery?
+        if missing.contains(where: { $0.durationSeconds > 0 }) {
+            let digest: Data
+            if let retryMeeting { digest = retryMeeting.audioDigest }
+            else { digest = try await Self.audioDigest(samples) }
+            recovery = MeetingRecovery(audioDigest: digest, missing: missing, recognized: transcribed)
+        }
+        return FileTranscriptionResult(
+            text: FileTranscriptionResult.meetingText(segments: transcribed, failedSegments: failed),
+            segments: transcribed, sourceFileName: sourceFileName,
+            durationSeconds: duration, samples: samples, failedSegments: failed, meetingRecovery: recovery
+        )
+    }
 
-            // Monta texto final com prefixo de speaker + timestamp
-            let finalText = transcribedSegments
-                .map { "\(Self.formatTimestamp($0.startTimeSeconds)) \($0.speakerId): \($0.text)" }
-                .joined(separator: "\n\n")
-
-            return FileTranscriptionResult(
-                text: finalText,
-                segments: transcribedSegments,
-                sourceFileName: sourceFileName,
-                durationSeconds: durationSeconds,
-                samples: samples
-            )
+    /// Compara os dados PCM, inclusive quando o ffmpeg recria o WAV temporário.
+    /// Só percorre o áudio se houver trechos recuperáveis ou uma nova tentativa.
+    private nonisolated static func audioDigest(_ samples: [Float]) async throws -> Data {
+        let task = Task.detached(priority: .userInitiated) {
+            var hasher = SHA256()
+            try samples.withUnsafeBytes { bytes in
+                let block = 1_048_576
+                for start in stride(from: 0, to: bytes.count, by: block) {
+                    try Task.checkCancellation()
+                    let end = min(start + block, bytes.count)
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: bytes[start..<end]))
+                }
+            }
+            return Data(hasher.finalize())
+        }
+        return try await withTaskCancellationHandler {
+            let digest = try await task.value
+            try Task.checkCancellation()
+            return digest
+        } onCancel: {
+            task.cancel()
         }
     }
 
@@ -384,6 +487,16 @@ final class AudioFileTranscriber {
         let isLongFile = durationSeconds > Self.longFileDurationThresholdSeconds
         let shouldWriteDiskBackedWAV = isLongFile && transcribeLongFile != nil
 
+        // O caminho de texto corrido também recebe reuniões sem interlocutores
+        // identificados. Não anuncie sucesso nem substitua o clipboard por vazio.
+        func validatedText(_ rawText: String) throws -> String {
+            let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else {
+                throw TranscriberError.transcriptionFailed("Nenhuma fala foi identificada neste arquivo.")
+            }
+            return text
+        }
+
         do {
             let progressGate: MonotonicProgressEmitter? = (shouldWriteDiskBackedWAV || (isLongFile && transcribeLongSamples != nil))
                 ? MonotonicProgressEmitter(onProgress: onProgress)
@@ -413,8 +526,10 @@ final class AudioFileTranscriber {
                         progressGate.emit(fraction: fraction)
                     }
                 }
+                try Task.checkCancellation()
+                let result = try validatedText(text)
                 progressGate.finish()
-                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return result
             }
 
             if isLongFile, let transcribeLongSamples, let progressGate {
@@ -423,16 +538,23 @@ final class AudioFileTranscriber {
                         progressGate.emit(fraction: fraction)
                     }
                 }
+                try Task.checkCancellation()
+                let result = try validatedText(text)
                 progressGate.finish()
-                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return result
             }
 
             onProgress(.transcribing(current: 1, total: 1))
             let text = try await transcribe(preparedArtifact.samples)
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            try Task.checkCancellation()
+            return try validatedText(text)
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as TranscriberError {
+            try Task.checkCancellation()
+            throw error
         } catch {
+            try Task.checkCancellation()
             throw TranscriberError.transcriptionFailed(error.localizedDescription)
         }
     }
@@ -468,7 +590,9 @@ final class AudioFileTranscriber {
                 try? FileManager.default.removeItem(at: wavURL)
                 throw error
             }
-            return (prepared, wavURL)
+            // O caminho em disco só consome a URL. Libera o PCM condicionado
+            // antes da inferência e preserva o original para o histórico.
+            return ([], wavURL)
         }
         return try await withTaskCancellationHandler {
             do {
@@ -526,7 +650,7 @@ final class AudioFileTranscriber {
     }
 
     /// Grava samples PCM 16 kHz mono float32 em WAV PCM 16-bit temporário
-    /// usando buffer contíguo `[Int16]` (zero alocações por sample).
+    /// em blocos de 64 KiB, inclusive em arquivos de várias horas.
     nonisolated static func writeTemporaryWAV(
         samples: [Float],
         sampleRate: Int = 16_000
@@ -546,19 +670,7 @@ final class AudioFileTranscriber {
             withUnsafeBytes(of: &le) { buffer.append(contentsOf: $0) }
         }
 
-        // Converte todo o áudio para um único buffer contíguo de Int16 little-endian.
-        let pcmSamples = [Int16](unsafeUninitializedCapacity: samples.count) { destination, initializedCount in
-            let scale = Float(Int16.max)
-            for index in 0..<samples.count {
-                let sample = samples[index]
-                let clamped = sample.isFinite ? max(-1.0, min(1.0, sample)) : 0
-                destination[index] = Int16((clamped * scale).rounded()).littleEndian
-            }
-            initializedCount = samples.count
-        }
-
-        var data = Data()
-        data.reserveCapacity(44 + dataByteCount)
+        var data = Data(capacity: 44)
         data.append(contentsOf: "RIFF".utf8)
         appendLE(fileSize, to: &data)
         data.append(contentsOf: "WAVE".utf8)
@@ -572,11 +684,30 @@ final class AudioFileTranscriber {
         appendLE(UInt16(16), to: &data)
         data.append(contentsOf: "data".utf8)
         appendLE(dataSize, to: &data)
-        pcmSamples.withUnsafeBytes { rawBytes in
-            data.append(contentsOf: rawBytes)
+        try Task.checkCancellation()
+        try data.write(to: url, options: .withoutOverwriting)
+        var completed = false
+        defer { if !completed { try? FileManager.default.removeItem(at: url) } }
+        let file = try FileHandle(forWritingTo: url)
+        defer { if !completed { try? file.close() } }
+        try file.seekToEnd()
+        let blockSize = 32_768
+        var block = [Int16](repeating: 0, count: blockSize)
+        let scale = Float(Int16.max)
+        for start in stride(from: 0, to: samples.count, by: blockSize) {
+            try Task.checkCancellation()
+            let count = min(blockSize, samples.count - start)
+            for offset in 0..<count {
+                let value = samples[start + offset]
+                let clamped = value.isFinite ? max(-1, min(1, value)) : 0
+                block[offset] = Int16((clamped * scale).rounded()).littleEndian
+            }
+            try block.withUnsafeBytes { rawBytes in
+                try file.write(contentsOf: rawBytes.prefix(count * MemoryLayout<Int16>.size))
+            }
         }
-
-        try data.write(to: url, options: .atomic)
+        try file.close()
+        completed = true
         return url
     }
 

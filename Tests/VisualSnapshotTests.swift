@@ -28,7 +28,7 @@ struct VisualSnapshotTests {
         try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-recording",
             of: OverlayView(model: model),
-            size: CGSize(width: 410, height: 233)
+            size: CGSize(width: 440, height: 224)
         )
     }
 
@@ -51,7 +51,7 @@ struct VisualSnapshotTests {
         try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-prompt",
             of: OverlayView(model: model),
-            size: CGSize(width: 440, height: 260)
+            size: CGSize(width: 520, height: 520)
         )
     }
 
@@ -124,60 +124,65 @@ struct VisualSnapshotTests {
         )
     }
 
-    @Test("Audio file result meeting permanece estável")
+    @Test("Reunião parcial exibe participantes e nova tentativa dos trechos ausentes")
     func testAudioFileResultMeetingSnapshot() async throws {
         let appState = AppState(skipBundlePermissionCheck: true)
-        appState.lastTranscription = "texto qualquer"
-
-        let tempDir = makeTemporaryDirectory()
-        let store = TranscriptionStore(baseDirectory: tempDir)
-
+        let store = TranscriptionStore(baseDirectory: makeTemporaryDirectory())
+        let isolated = TestUserDefaults(prefix: "snapshot-meeting-partial")
+        defer { isolated.cleanup() }
+        let names = ["Speaker 0": "Ana", "Speaker 1": "Bruno"]
+        let segments = [
+            TranscribedSegment(
+                speakerId: "Speaker 0",
+                startTimeSeconds: 0,
+                endTimeSeconds: 4.8,
+                text: "Vamos revisar o deploy."
+            ),
+            TranscribedSegment(
+                speakerId: "Speaker 1",
+                startTimeSeconds: 8,
+                endTimeSeconds: 12.2,
+                text: "Eu ajusto o banco."
+            ),
+        ]
+        let missing = SpeakerSegment(speakerId: "Speaker 0", startTimeSeconds: 5, endTimeSeconds: 8)
+        let failures = [missing.startTimeSeconds...missing.endTimeSeconds]
         let result = FileTranscriptionResult(
-            text: """
-            00:00 Ana: vamos revisar o deploy
-
-            00:05 Bruno: eu ajusto o banco
-            """,
-            segments: [
-                TranscribedSegment(
-                    speakerId: "Speaker 0",
-                    startTimeSeconds: 0,
-                    endTimeSeconds: 4.8,
-                    text: "vamos revisar o deploy"
-                ),
-                TranscribedSegment(
-                    speakerId: "Speaker 1",
-                    startTimeSeconds: 5,
-                    endTimeSeconds: 9.2,
-                    text: "eu ajusto o banco"
-                ),
-            ],
+            text: FileTranscriptionResult.meetingText(
+                segments: segments,
+                failedSegments: failures,
+                speakerNames: names
+            ),
+            segments: segments,
             sourceFileName: "reuniao-opus.opus",
-            durationSeconds: 9.2,
-            samples: Array(repeating: 0.05, count: 16000 * 9)
+            durationSeconds: 12.2,
+            samples: [],
+            failedSegments: failures,
+            meetingRecovery: MeetingRecovery(audioDigest: Data(), missing: [missing], recognized: segments)
         )
-
         let doneItem = FileTranscriptionQueue.previewItem(
-            fileName: "reuniao-opus.opus",
+            fileName: result.sourceFileName,
             status: .done,
+            mode: .meeting,
             result: result
         )
         let view = AudioFileView(
             appState: appState,
             store: store,
-            initialMode: .plain,
-            initialSpeakerNames: [
-                "Speaker 0": "Ana",
-                "Speaker 1": "Bruno",
-            ],
+            initialMode: .meeting,
+            initialDiarizerState: .ready,
+            initialSpeakerNames: names,
             previewItems: [doneItem],
-            initialSelectedItemID: doneItem.id
+            initialSelectedItemID: doneItem.id,
+            previewFolderEntries: [],
+            initialSource: .attached
         )
+        .defaultAppStorage(isolated.defaults)
 
         try await SnapshotTestHelpers.assertSnapshot(
             named: "audio-file-meeting-result",
             of: view,
-            size: CGSize(width: 720, height: 700)
+            size: CGSize(width: 820, height: 1_100)
         )
     }
 
@@ -195,7 +200,7 @@ struct VisualSnapshotTests {
         try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-preparing",
             of: OverlayView(model: model),
-            size: CGSize(width: 410, height: 104)
+            size: CGSize(width: 440, height: 162)
         )
     }
 
@@ -208,7 +213,7 @@ struct VisualSnapshotTests {
         try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-transcribing",
             of: OverlayView(model: model),
-            size: CGSize(width: 410, height: 157)
+            size: CGSize(width: 440, height: 124)
         )
     }
 
@@ -244,7 +249,7 @@ struct VisualSnapshotTests {
         try await SnapshotTestHelpers.assertSnapshot(
             named: "overlay-prompt-mode-no-prompts",
             of: OverlayView(model: model),
-            size: CGSize(width: 440, height: 200)
+            size: CGSize(width: 520, height: 220)
         )
     }
 
@@ -338,6 +343,8 @@ struct VisualSnapshotTests {
             ),
         ]
 
+        // Um gabarito revisado entra no resumo. O segundo permanece pendente.
+        context.benchmarkStore.markReviewed(fixtureID: context.benchmarkStore.fixtures[0].id)
         try await SnapshotTestHelpers.assertSnapshot(
             named: "settings-benchmark",
             of: BenchmarkView(

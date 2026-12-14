@@ -126,6 +126,7 @@ extension Transcribing {
 /// Inserção de texto no app em foco (Cmd+V simulado) e operações de clipboard.
 @MainActor
 protocol TextInserting {
+    var clipboardChangedDuringPaste: Bool { get }
     @discardableResult
     func insert(_ text: String) async -> Bool
     func copyToClipboard(_ text: String)
@@ -135,6 +136,7 @@ protocol TextInserting {
 }
 
 extension TextInserting {
+    var clipboardChangedDuringPaste: Bool { false }
     func copyOnly(_ text: String) {
         copyToClipboard(text)
         TextInserter.resetLastPaste()

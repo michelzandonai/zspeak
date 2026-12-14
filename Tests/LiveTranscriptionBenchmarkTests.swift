@@ -37,7 +37,10 @@ struct LiveTranscriptionBenchmarkTests {
         let samples = try AudioConverter().resampleAudioFile(audioURL)
 
         let transcriber = Transcriber()
+        let initializationStart = ContinuousClock.now
         try await transcriber.initialize()
+        let initializationTime = initializationStart.duration(to: .now)
+        print("[LIVE BENCH] carregamento e preparação do modelo = \(initializationTime)")
 
         let collector = LiveUpdateCollector()
         let startedAt = Date()

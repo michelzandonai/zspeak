@@ -88,22 +88,32 @@ jobs:
         # suites AppKit/áudio que compartilham estado global do processo.
         run: swift test --no-parallel
 
+      - name: Benchmark workspace cleanup
+        if: ${{ !cancelled() }}
+        run: python3 scripts/benchmarks/test_workspace.py
+
       - name: Capture performance (Release, no hardware)
+        if: ${{ !cancelled() }}
         run: ./scripts/perf_capture_bench.sh --seconds 60 --trials 3 --check > capture-performance.json
 
       - name: Speech preparation (Release, identical samples)
+        if: ${{ !cancelled() }}
         run: ./scripts/perf_speech_preparation.sh > speech-preparation.json
 
       - name: Audio sanitization (Release, identical samples)
+        if: ${{ !cancelled() }}
         run: ./scripts/perf_audio_sanitization.sh > audio-sanitization.json
 
       - name: Vocabulary fidelity and performance (Release)
+        if: ${{ !cancelled() }}
         run: ./scripts/perf_vocabulary.sh > vocabulary-performance.json
 
       - name: Live preview backlog (bounded inference, identical samples)
+        if: ${{ !cancelled() }}
         run: ./scripts/perf_live_preview_backlog.sh > live-preview-backlog.json
 
       - name: Capture performance evidence
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: capture-performance

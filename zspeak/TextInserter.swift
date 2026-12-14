@@ -18,14 +18,38 @@ struct TextInserter {
     /// App que estava em foco antes de iniciar a gravação.
     @MainActor static var previousApp: NSRunningApplication?
 
-    /// Quantidade de chars (grapheme clusters) do último texto colado via insert/replaceLastPaste.
-    /// Usado em replaceLastPaste para deletar exatamente N chars via Backspace antes de colar
-    /// o novo texto — evita Cmd+Z que agrupa operações e destrói edições anteriores do usuário.
     @MainActor static var lastPastedCount: Int = 0
-
-    /// PID do app onde ocorreu o último paste bem-sucedido — evita que `replaceLastPaste`
-    /// envie backspaces no app errado se o usuário trocou de janela.
     @MainActor static var lastPastedAppPID: pid_t?
+
+    /// A posição do editor usa unidades UTF-16, inclusive para emojis e acentos.
+    private struct PasteAnchor {
+        let id = UUID()
+        let element: AXUIElement
+        let pid: pid_t
+        let location: Int
+        let text: String
+    }
+    @MainActor private static var pasteAnchor: PasteAnchor?
+    @MainActor private static var recordingTarget: PasteAnchor?
+    @MainActor private static var recordingAppPID: pid_t?
+    @MainActor private static var deferredTarget: PasteAnchor?
+    private final class PasteStatus {
+        @MainActor var clipboardChanged = false
+    }
+    private let pasteStatus = PasteStatus()
+    @MainActor var clipboardChangedDuringPaste: Bool { pasteStatus.clipboardChanged }
+
+    /// Uma primeira inserção adiada só vale para o cursor que iniciou o ditado.
+    @MainActor static func deferInitialPaste() {
+        resetLastPaste()
+        deferredTarget = recordingTarget
+        recordingTarget = nil
+        recordingAppPID = nil
+    }
+
+    static func canDeliverDeferred(sameField: Bool, start: Int, selection: CFRange) -> Bool {
+        sameField && start >= 0 && selection.location == start && selection.length == 0
+    }
 
     /// Task pendente de restauração do clipboard, agendada após paste bem-sucedido.
     /// Operações subsequentes aguardam sua conclusão antes de capturar novo snapshot,
@@ -86,6 +110,8 @@ struct TextInserter {
     @MainActor static func resetLastPaste() {
         lastPastedCount = 0
         lastPastedAppPID = nil
+        pasteAnchor = nil
+        deferredTarget = nil
     }
 
     /// Salva o app em foco atual (chamar antes de começar gravação).
@@ -106,6 +132,17 @@ struct TextInserter {
 
         previousApp = frontmost
         logger.debug("App em foco salvo: \(previousApp?.localizedName ?? "nenhum")")
+    }
+
+    /// Atalhos auxiliares podem mudar previousApp, mas não o destino deste ditado.
+    @MainActor static func captureRecordingTarget() {
+        saveFocusedApp()
+        recordingTarget = nil
+        recordingAppPID = previousApp?.processIdentifier
+        guard let pid = recordingAppPID, pid != ProcessInfo.processInfo.processIdentifier,
+              AXIsProcessTrusted(), let field = focusedEditor(pid: pid),
+              let selection = selectedRange(in: field), selection.length == 0, selection.location >= 0 else { return }
+        recordingTarget = PasteAnchor(element: field, pid: pid, location: selection.location, text: "")
     }
 
     /// Aguarda a conclusão da restauração pendente (se houver) antes de uma nova
@@ -265,6 +302,11 @@ struct TextInserter {
     /// false se falhou (sem permissão de Acessibilidade ou erro).
     @discardableResult
     @MainActor func insert(_ text: String) async -> Bool {
+        pasteStatus.clipboardChanged = false
+        let originalTarget = Self.recordingTarget
+        let originalApp = Self.recordingAppPID
+        Self.recordingTarget = nil
+        Self.recordingAppPID = nil
         // Respeita a preferência "Apenas copiar para o clipboard" configurada em Geral
         if Self.isClipboardOnlyMode(userDefaults: userDefaults) {
             copyOnly(text)
@@ -282,6 +324,7 @@ struct TextInserter {
         // conteúdo real do usuário, não um estado intermediário nosso.
         await Self.awaitPendingClipboardRestore()
 
+        guard !Task.isCancelled else { return false }
         let pasteboard = NSPasteboard.general
         let keepInClipboard = Self.shouldKeepTranscriptionInClipboard(userDefaults: userDefaults)
 
@@ -301,6 +344,26 @@ struct TextInserter {
         }
 
         let isEditable = Self.isFocusedElementEditable(in: resolution.targetApp)
+        let anchor = resolution.targetApp.flatMap { app -> PasteAnchor? in
+            guard isEditable, let editor = Self.focusedEditor(pid: app.processIdentifier),
+                  let selection = Self.selectedRange(in: editor), selection.location >= 0 else { return nil }
+            return PasteAnchor(element: editor, pid: app.processIdentifier, location: selection.location, text: text)
+        }
+        pasteStatus.clipboardChanged = pasteboard.changeCount != transcriptChangeCount
+        guard !Task.isCancelled, !clipboardChangedDuringPaste,
+              let target = resolution.targetApp, target.isActive,
+              originalApp == nil || originalApp == target.processIdentifier else {
+            Self.resetLastPaste()
+            return false
+        }
+        if let originalTarget {
+            guard let anchor, originalTarget.pid == anchor.pid, CFEqual(originalTarget.element, anchor.element),
+                  let range = Self.selectedRange(in: anchor.element),
+                  Self.canDeliverDeferred(sameField: true, start: originalTarget.location, selection: range) else {
+                Self.resetLastPaste()
+                return false
+            }
+        }
         let pasteOk = Self.simulatePaste()
 
         if pasteOk {
@@ -319,6 +382,7 @@ struct TextInserter {
 
         // Só arma o contador quando o paste disparou num campo editável confirmado.
         if pasteOk && isEditable {
+            Self.pasteAnchor = anchor
             Self.lastPastedCount = text.count
             Self.lastPastedAppPID = resolution.targetApp?.processIdentifier
         } else {
@@ -328,106 +392,116 @@ struct TextInserter {
         return pasteOk
     }
 
-    /// Substitui o último texto colado enviando Backspace N vezes + novo Cmd+V.
-    ///
-    /// Por que Backspace e não Cmd+Z: Cmd+Z agrupa operações no undo history de muitos
-    /// apps (ex: apps baseados em AppKit, editores web), e desfaz não só o paste original
-    /// mas também edições que o usuário fez antes. Backspace N vezes deleta exatamente
-    /// os N chars colados previamente sem tocar no histórico de undo.
+    private static func focusedEditor(pid: pid_t) -> AXUIElement? {
+        let root = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(root, 0.15)
+        guard let element = copyFocusedElement(from: root) else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.15)
+        var actual: pid_t = 0
+        guard AXUIElementGetPid(element, &actual) == .success, actual == pid else { return nil }
+        return element
+    }
+
+    private static func selectedRange(in element: AXUIElement) -> CFRange? {
+        var value: CFTypeRef?
+        var range = CFRange()
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(unsafeBitCast(value, to: AXValue.self), .cfRange, &range) else { return nil }
+        return range
+    }
+
+    static func canCorrectPaste(sameField: Bool, start: Int, original: String,
+                                caret: CFRange, current: String?) -> Bool {
+        guard sameField, start >= 0, !original.isEmpty, caret.length == 0,
+              caret.location >= start, caret.location - start == original.utf16.count,
+              let current else { return false }
+        return current.utf16.elementsEqual(original.utf16)
+    }
+
+    /// Corrige só o intervalo ainda verificável. O chamador copia o texto se o editor não permitir.
     @discardableResult
     @MainActor func replaceLastPaste(_ newText: String) async -> Bool {
+        pasteStatus.clipboardChanged = false
         if Self.isClipboardOnlyMode(userDefaults: userDefaults) {
             copyOnly(newText)
             return true
         }
-
-        guard AXIsProcessTrusted() else {
-            logger.error("Sem permissão de Acessibilidade — não é possível substituir paste")
-            return false
-        }
-
-        let charsToDelete = Self.lastPastedCount
-        guard charsToDelete > 0 else {
-            logger.warning("replaceLastPaste: lastPastedCount = 0, nada para substituir — apenas cola novo texto")
-            return await insert(newText)
-        }
-
-        // Aguarda restauração pendente do paste original antes de fotografar,
-        // para capturar o conteúdo do usuário e não a transcrição bruta.
-        await Self.awaitPendingClipboardRestore()
-
-        let pasteboard = NSPasteboard.general
-        let keepInClipboard = Self.shouldKeepTranscriptionInClipboard(userDefaults: userDefaults)
-        let snapshot = keepInClipboard ? .empty : ClipboardSnapshot.capture(from: pasteboard)
-
-        guard let resolution = await resolveTargetAppForPaste(activationDelayNanoseconds: 200_000_000) else {
-            pasteboard.clearContents()
-            pasteboard.setString(newText, forType: .string)
-            Self.resetLastPaste()
-            return false
-        }
-
-        // Proteção contra troca de app: se o app alvo atual não é o mesmo onde o último
-        // paste aconteceu, nunca envia N backspaces no app errado — faz fallback para insert.
-        if let lastPID = Self.lastPastedAppPID,
-           let targetPID = resolution.targetApp?.processIdentifier,
-           lastPID != targetPID {
-            logger.warning("replaceLastPaste: foco mudou de app — abortando backspaces e inserindo texto novo")
-            Self.resetLastPaste()
-            return await insert(newText)
-        }
-
-        // Valida via AX se há campo editável antes de enviar backspaces destrutivos
-        let isEditable = Self.isFocusedElementEditable(in: resolution.targetApp)
-        guard isEditable else {
-            logger.warning("replaceLastPaste: elemento focado não é editável — mantendo texto corrigido no clipboard")
-            pasteboard.clearContents()
-            pasteboard.setString(newText, forType: .string)
-            Self.resetLastPaste()
-            return false
-        }
-
-        // Envia N Backspaces com flags limpas e throttle leve para não congestionar o app alvo
-        guard await Self.simulateBackspaces(count: charsToDelete) else {
-            logger.error("replaceLastPaste: simulateBackspaces falhou. Texto corrigido será colocado no clipboard.")
-            pasteboard.clearContents()
-            pasteboard.setString(newText, forType: .string)
-            Self.resetLastPaste()
-            return false
-        }
-        logger.debug("Enviados \(charsToDelete) backspaces para substituir paste anterior")
-
-        // Delay proporcional curto para o app processar os backspaces antes do Cmd+V
-        let settleMs = min(150, max(50, charsToDelete))
-        try? await Task.sleep(nanoseconds: UInt64(settleMs) * 1_000_000)
-
-        // Coloca texto corrigido no clipboard
-        pasteboard.clearContents()
-        pasteboard.setString(newText, forType: .string)
-        let correctedChangeCount = pasteboard.changeCount
-
-        // Delay curto para clipboard propagar
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        let pasteOk = Self.simulatePaste()
-        if pasteOk {
-            if Self.shouldRestoreClipboard(
-                isFocusedElementEditable: isEditable,
-                keepTranscriptionInClipboard: keepInClipboard
-            ) {
-                Self.scheduleClipboardRestore(snapshot, to: pasteboard, ifChangeCountIs: correctedChangeCount)
+        if let first = Self.deferredTarget {
+            let changeCount = NSPasteboard.general.changeCount
+            var delivered = false
+            defer {
+                if Self.deferredTarget?.id == first.id { Self.deferredTarget = nil }
+                if !delivered { pasteStatus.clipboardChanged = NSPasteboard.general.changeCount != changeCount }
             }
-        } else {
-            logger.error("replaceLastPaste: simulatePaste falhou. Texto permanece no clipboard.")
-        }
-
-        if pasteOk {
+            guard AXIsProcessTrusted(), !newText.isEmpty, !Task.isCancelled,
+                  let target = await resolveTargetAppForPaste(activationDelayNanoseconds: 250_000_000),
+                  target.targetApp?.processIdentifier == first.pid, target.targetApp?.isActive == true,
+                  !Task.isCancelled, Self.deferredTarget?.id == first.id else { return false }
+            pasteStatus.clipboardChanged = NSPasteboard.general.changeCount != changeCount
+            guard let editor = Self.focusedEditor(pid: first.pid),
+                  let caret = Self.selectedRange(in: editor),
+                  Self.canDeliverDeferred(sameField: CFEqual(editor, first.element), start: first.location, selection: caret),
+                  AXUIElementSetAttributeValue(editor, kAXSelectedTextAttribute as CFString, newText as CFString) == .success
+            else { return false }
+            delivered = true
+            Self.pasteAnchor = PasteAnchor(element: editor, pid: first.pid, location: first.location, text: newText)
             Self.lastPastedCount = newText.count
-            Self.lastPastedAppPID = resolution.targetApp?.processIdentifier
-        } else {
-            Self.resetLastPaste()
+            Self.lastPastedAppPID = first.pid
+            if !clipboardChangedDuringPaste && Self.shouldKeepTranscriptionInClipboard(userDefaults: userDefaults) {
+                copyToClipboard(newText)
+            }
+            return true
         }
+        guard let anchor = Self.pasteAnchor else { Self.resetLastPaste(); return false }
+        let changeCount = NSPasteboard.general.changeCount
+        var replaced = false
+        defer {
+            if !replaced {
+                pasteStatus.clipboardChanged = NSPasteboard.general.changeCount != changeCount
+                if Self.pasteAnchor?.id == anchor.id { Self.resetLastPaste() }
+            }
+        }
+        guard !newText.isEmpty, AXIsProcessTrusted(), !Task.isCancelled,
+              let target = await resolveTargetAppForPaste(activationDelayNanoseconds: 250_000_000),
+              target.targetApp?.processIdentifier == anchor.pid, target.targetApp?.isActive == true,
+              !Task.isCancelled, Self.pasteAnchor?.id == anchor.id,
+              let editor = Self.focusedEditor(pid: anchor.pid), CFEqual(editor, anchor.element),
+              let caret = Self.selectedRange(in: editor) else { return false }
 
-        return pasteOk
+        var interval = CFRange(location: anchor.location, length: anchor.text.utf16.count)
+        var actual: CFTypeRef?
+        var writable = DarwinBoolean(false)
+        guard let range = AXValueCreate(.cfRange, &interval),
+              AXUIElementCopyParameterizedAttributeValue(editor, kAXStringForRangeParameterizedAttribute as CFString,
+                                                        range, &actual) == .success,
+              Self.canCorrectPaste(sameField: CFEqual(editor, anchor.element), start: anchor.location,
+                                   original: anchor.text, caret: caret, current: actual as? String),
+              AXUIElementIsAttributeSettable(editor, kAXSelectedTextAttribute as CFString, &writable) == .success,
+              writable.boolValue, !Task.isCancelled,
+              AXUIElementSetAttributeValue(editor, kAXSelectedTextRangeAttribute as CFString, range) == .success
+        else { return false }
+
+        // Não envie teclas globais. Se o foco mudar, preserve também a seleção do novo campo.
+        guard let focused = Self.focusedEditor(pid: anchor.pid), CFEqual(editor, focused),
+              let selected = Self.selectedRange(in: editor),
+              selected.location == interval.location, selected.length == interval.length else { return false }
+        guard let text = Self.copyStringAttribute(kAXSelectedTextAttribute, from: editor),
+              text.utf16.elementsEqual(anchor.text.utf16), !Task.isCancelled,
+              AXUIElementSetAttributeValue(editor, kAXSelectedTextAttribute as CFString, newText as CFString) == .success
+        else {
+            var originalCaret = caret
+            if let old = AXValueCreate(.cfRange, &originalCaret) {
+                AXUIElementSetAttributeValue(editor, kAXSelectedTextRangeAttribute as CFString, old)
+            }
+            return false
+        }
+        Self.pasteAnchor = PasteAnchor(element: editor, pid: anchor.pid, location: anchor.location, text: newText)
+        Self.lastPastedCount = newText.count
+        Self.lastPastedAppPID = anchor.pid
+        if NSPasteboard.general.changeCount == changeCount && Self.shouldKeepTranscriptionInClipboard(userDefaults: userDefaults) { copyToClipboard(newText) }
+        replaced = true
+        return true
     }
 
     // MARK: - Resolução de Foco (sem roubar foco nem dormir à toa)
@@ -474,32 +548,6 @@ struct TextInserter {
     }
 
     // MARK: - Síntese de Eventos CGEvent (privateState + flags explícitas)
-
-    /// Envia N eventos de Backspace (keycode 51) em sequência via CGEvent usando
-    /// `privateState` e flags explicitamente vazias (`[]`) para impedir que teclas
-    /// modificadoras seguradas pelo usuário (⌘/⌥) transformem Backspace em ⌘⌫/⌥⌫.
-    private static func simulateBackspaces(count: Int) async -> Bool {
-        guard count > 0 else { return true }
-        let source = CGEventSource(stateID: .privateState)
-        for index in 0..<count {
-            if Task.isCancelled { return false }
-            guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 51, keyDown: true),
-                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 51, keyDown: false) else {
-                logger.error("simulateBackspaces: CGEvent retornou nil")
-                return false
-            }
-            keyDown.flags = []
-            keyUp.flags = []
-            keyDown.post(tap: .cgAnnotatedSessionEventTap)
-            keyUp.post(tap: .cgAnnotatedSessionEventTap)
-
-            // Throttle leve a cada 4 backspaces (~2ms) para evitar perda de eventos em Electron/browsers
-            if (index + 1) % 4 == 0 && (index + 1) < count {
-                try? await Task.sleep(nanoseconds: 2_000_000)
-            }
-        }
-        return true
-    }
 
     /// Simula pressionamento de Cmd+V via CGEvent usando `privateState` e flags
     /// `.maskCommand` explícitas tanto no `keyDown` quanto no `keyUp`.

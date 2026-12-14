@@ -73,7 +73,7 @@ final class FileIngestEntryPoints: NSObject {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
         }
 
-        queue.enqueue(urls: ordered, mode: .plain)
+        queue.enqueue(urls: ordered, mode: .plain, localOnly: UserDefaults.standard.bool(forKey: "filesLocalOnly"))
         presentQueueWindow()
         return ordered.count
     }

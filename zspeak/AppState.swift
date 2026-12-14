@@ -76,6 +76,7 @@ final class AppState {
     var store: TranscriptionStore? {
         didSet { wireStoreHooks() }
     }
+    @ObservationIgnored weak var cloudSyncManager: CloudSyncManager?
     var benchmarkStore: BenchmarkStore?
     var vocabularyStore: VocabularyStore? {
         didSet { wireVocabularyHook() }
@@ -132,6 +133,8 @@ final class AppState {
         }
         return transientNotice?.kind == .error
     }
+    private(set) var isLoadingModel = false
+    var modelLoadError: String? { recordingController.modelLoadError }
     var isModelReady: Bool {
         get { recordingController.isModelReady }
         set { recordingController.isModelReady = newValue }
@@ -404,6 +407,12 @@ final class AppState {
                 origin: .file
             )
         }
+        fileCoordinator.persistLocalTranscription = { [weak self] text, modelName, duration, app, samples in
+            self?.persistRecordingRecord(
+                text: text, modelName: modelName, duration: duration, targetAppName: app,
+                samples: samples, origin: .file, localOnly: true
+            )
+        }
         fileCoordinator.updateSpeakerNamesInStore = { [weak self] id, names in
             self?.store?.updateSpeakerNames(recordID: id, names: names)
         }
@@ -646,6 +655,8 @@ final class AppState {
             numSpeakers: request.numSpeakers,
             preTranscodedURL: request.preTranscodedURL,
             copyToClipboard: false,
+            localOnly: request.localOnly,
+            retryMeeting: request.retryMeeting,
             onProgress: onProgress
         )
         lastTranscription = outcome.result.text
@@ -777,15 +788,20 @@ final class AppState {
         duration: Double,
         targetAppName: String?,
         samples: [Float]?,
-        origin: TranscriptionOrigin = .local
+        origin: TranscriptionOrigin = .local,
+        localOnly: Bool = false
     ) -> UUID? {
+        if store?.requiresRecovery == true {
+            errorMessage = "Histórico protegido. Copie o texto antes de fechar o app e confira os arquivos no Histórico."
+        }
         let newID = store?.addRecord(
             text: text,
             modelName: modelName,
             duration: duration,
             targetAppName: targetAppName,
             samples: samples,
-            origin: origin
+            origin: origin,
+            localOnly: localOnly
         )
         // Sincroniza input do LLM
         llmCoordinator.lastTranscription = text
@@ -797,6 +813,9 @@ final class AppState {
 
     /// Carrega modelo ASR — chamado no startup do app.
     func initialize() async {
+        guard !isLoadingModel, !isModelReady else { return }
+        isLoadingModel = true
+        defer { isLoadingModel = false }
         await recordingController.initialize()
         guard isModelReady else { return }
 
@@ -855,7 +874,7 @@ final class AppState {
             )
             return
         }
-        TextInserter.saveFocusedApp()
+        TextInserter.captureRecordingTarget()
         if TextInserter.isClipboardOnlyMode() || !accessibilityGranted {
             textInserter.copyOnly(text)
             showTransientNotice(
@@ -880,6 +899,8 @@ final class AppState {
                     ),
                     duration: .seconds(2.0)
                 )
+            } else if self.textInserter.clipboardChangedDuringPaste {
+                self.errorMessage = "A área de transferência mudou. A transcrição está no histórico."
             } else {
                 self.textInserter.copyOnly(text)
                 self.errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.pasteFailedCopiedToClipboard)
@@ -942,7 +963,8 @@ final class AppState {
             targetAppName: record.targetAppName,
             samples: nil,
             sourceRecordID: record.id,
-            origin: record.origin
+            origin: record.origin,
+            localOnly: record.localOnly
         )
         lastTranscription = finalText
         lastTranscriptionRecordID = newID
@@ -982,6 +1004,7 @@ final class AppState {
             url: url,
             mode: mode,
             numSpeakers: numSpeakers,
+            localOnly: UserDefaults.standard.bool(forKey: "filesLocalOnly"),
             onProgress: onProgress
         )
         // Sincroniza estado do façade com o que o LLM vai consumir

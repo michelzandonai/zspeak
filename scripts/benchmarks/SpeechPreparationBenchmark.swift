@@ -5,6 +5,12 @@ import Foundation
 struct SpeechPreparationBenchmark {
     static func main() throws {
         var rows: [[String: Any]] = []
+        // O pico isolado é uma mudança intencional em relação à referência.
+        // O limitador atual deve preservar a fala baixa sem deixar o pico saturar.
+        var quietSpeech = [Float](repeating: 0.012, count: 16_000)
+        quietSpeech[8_000] = 0.99
+        let limited = SpeechSignalConditioner.normalizedLoudness(quietSpeech)
+        precondition(limited[0] > 0.08 && limited[8_000] <= 0.95 && limited[8_000] >= 0.9)
         for seconds in [1, 8, 60, 600] {
             let samples = (0..<(seconds * 16_000)).map { index -> Float in
                 let t = Double(index) / 16_000
@@ -28,13 +34,15 @@ struct SpeechPreparationBenchmark {
                         : AudioSamplePadding.addingSilence(to: samples, leading: 4_000, trailing: 4_000, minimumCount: 16_000)
                     let paddingElapsed = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - paddingStart) / 1e6
                     precondition(padded.count == samples.count + 8_000 && identical(Array(padded[4_000..<(4_000 + samples.count)]), samples))
+                    precondition(padded.prefix(4_000).allSatisfy { $0 == 0 } && padded.suffix(4_000).allSatisfy { $0 == 0 })
                     rows.append(["name": "segment_padding", "audio_seconds": seconds, "baseline": baseline,
                                  "trial": trial, "elapsed_ms": paddingElapsed, "samples_out": padded.count, "bit_exact": true])
                 }
             }
         }
         let report: [String: Any] = ["baseline_version": "1.0.64", "os": ProcessInfo.processInfo.operatingSystemVersionString,
-                                    "rows": rows, "quality_gate": "identical_float32_bits"]
+                                    "rows": rows, "quality_gate": "identical_float32_bits_on_low_level_signal",
+                                    "isolated_peak_checked": true, "scope": "RMS fallback and dictation padding, no ASR"]
         print(String(decoding: try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]), as: UTF8.self))
     }
 
@@ -42,7 +50,7 @@ struct SpeechPreparationBenchmark {
         let filtered = baseline ? SpeechPreparationReference.highPassFiltered(samples) : SpeechSignalConditioner.highPassFiltered(samples)
         let trimmed = baseline ? SpeechTrimReference.trimForASR(filtered) : SpeechSampleTrimmer.trimForASR(filtered)
         let normalized = baseline ? SpeechPreparationReference.normalizedLoudness(trimmed.samples) : SpeechSignalConditioner.normalizedLoudness(trimmed.samples)
-        let padding = normalized.count <= 8 * 16_000 ? 4_000 : 0
+        let padding = 4_000
         return baseline ? SpeechPreparationReference.padded(normalized, leading: padding, trailing: padding, minimumCount: 16_000)
                         : AudioSamplePadding.addingSilence(to: normalized, leading: padding, trailing: padding, minimumCount: 16_000)
     }

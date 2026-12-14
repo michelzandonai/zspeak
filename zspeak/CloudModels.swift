@@ -279,3 +279,48 @@ extension KeyedDecodingContainer {
         return nil
     }
 }
+
+extension MacCloudSyncPushRequest {
+    /// Mede o JSON em bytes para respeitar o limite de 3 MiB, mesmo com caracteres escapados.
+    func batches(maxBytes: Int = 3 * 1024 * 1024) throws -> [Self] {
+        let encoder = JSONEncoder()
+        let emptySize = try encoder.encode(Self()).count
+        var used = emptySize
+        var output = [Self]()
+        var words = [MacCloudVocabularyDTO]()
+        var texts = [MacCloudTranscriptionDTO]()
+        var prompts = [MacCloudPromptDTO]()
+
+        func flush(_ prefs: MacCloudPreferencesDTO? = nil) {
+            guard !words.isEmpty || !texts.isEmpty || !prompts.isEmpty || prefs != nil else { return }
+            output.append(Self(vocabulary: words, transcriptions: texts, correctionPrompts: prompts, preferences: prefs))
+            words = []
+            texts = []
+            prompts = []
+            used = emptySize
+        }
+        func reserve<T: Encodable>(_ item: T, overhead: Int = 1) throws {
+            let bytes = try encoder.encode(item).count + overhead
+            guard bytes + emptySize <= maxBytes else {
+                throw MacCloudAPIError.serverError("Um registro excede o limite de envio. O conteúdo foi mantido neste Mac.")
+            }
+            if used + bytes > maxBytes { flush() }
+            used += bytes
+        }
+        for word in vocabulary { try reserve(word); words.append(word) }
+        // Registros de origem devem estar disponíveis antes de suas correções.
+        for text in transcriptions where text.sourceRecordId == nil { try reserve(text); texts.append(text) }
+        for text in transcriptions where text.sourceRecordId != nil { try reserve(text); texts.append(text) }
+        for prompt in correctionPrompts { try reserve(prompt); prompts.append(prompt) }
+        if let preferences { try reserve(preferences, overhead: 15) }
+        flush(preferences)
+        return output
+    }
+
+    func confirmed(by response: MacCloudSyncPushResponse) -> Bool {
+        let applied = response.applied
+        return response.ok && (applied.skippedCrossTenant ?? 0) == 0
+            && applied.vocabulary == vocabulary.count && applied.transcriptions == transcriptions.count
+            && applied.correctionPrompts == correctionPrompts.count && applied.preferences == (preferences != nil)
+    }
+}

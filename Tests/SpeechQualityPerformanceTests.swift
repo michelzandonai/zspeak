@@ -42,7 +42,7 @@ struct SpeechQualityPerformanceTests {
             let normalized = SpeechSignalConditioner.normalizedLoudness(trimmed.samples)
             let candidatePeak = normalized.map(abs).max() ?? 0
             #expect(candidatePeak <= SpeechSignalConditioner.peakCeiling + 0.0001)
-            let padding = normalized.count <= 8 * 16_000 ? 4_000 : 0
+            let padding = 4_000
             let baseline = SpeechPreparationReference.padded(oldNormalized, leading: padding, trailing: padding, minimumCount: 16_000)
             let candidate = AudioFileTranscriber.prepareSamplesForASR(normalized, addBoundaryPadding: padding > 0)
             #expect(candidate.count == baseline.count)
@@ -66,7 +66,7 @@ struct SpeechQualityPerformanceTests {
             let newCER = BenchmarkMetrics.characterErrorRate(expected: expected, actual: candidateText)
             #expect(newWER <= oldWER + 0.05 && newCER <= oldCER + 0.05)
             if name == "silence" { #expect(candidateText.isEmpty) }
-            print(String(format: "[QUALITY AB] %@ bit_exact=true same_text=%@ WER=%.4f/%.4f CER=%.4f/%.4f ASR_ms=%.2f/%.2f", name, candidateText == baselineText ? "true" : "false", oldWER, newWER, oldCER, newCER, baselineTimes.sorted()[1], candidateTimes.sorted()[1]))
+            print(String(format: "[QUALITY AB] %@ bit_exact=%@ same_text=%@ WER=%.4f/%.4f CER=%.4f/%.4f ASR_ms=%.2f/%.2f", name, Self.identical(baseline, candidate) ? "true" : "false", candidateText == baselineText ? "true" : "false", oldWER, newWER, oldCER, newCER, baselineTimes.sorted()[1], candidateTimes.sorted()[1]))
             rows.append(["case": name, "audio_seconds": Double(samples.count) / 16_000,
                          "bit_exact": Self.identical(baseline, candidate), "same_text": candidateText == baselineText,
                          "baseline_wer": oldWER, "candidate_wer": newWER, "baseline_cer": oldCER, "candidate_cer": newCER,

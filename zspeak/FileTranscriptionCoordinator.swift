@@ -44,6 +44,8 @@ final class FileTranscriptionCoordinator {
     /// Persiste o record completo no histórico (opcionalmente com samples).
     /// Retorna o UUID do record criado, ou nil se o store não foi configurado.
     var persistTranscription: (@MainActor (_ text: String, _ modelName: String, _ duration: Double, _ targetAppName: String?, _ samples: [Float]?) -> UUID?)?
+    /// Importações privadas nunca podem recorrer ao histórico sincronizado.
+    var persistLocalTranscription: (@MainActor (_ text: String, _ modelName: String, _ duration: Double, _ targetAppName: String?, _ samples: [Float]?) -> UUID?)?
 
     /// Atualiza o map speakerID → nome em um record existente.
     var updateSpeakerNamesInStore: (@MainActor (_ recordID: UUID, _ names: [String: String]) -> Void)?
@@ -80,6 +82,8 @@ final class FileTranscriptionCoordinator {
         numSpeakers: Int? = nil,
         preTranscodedURL: URL? = nil,
         copyToClipboard: Bool = true,
+        localOnly: Bool = false,
+        retryMeeting: MeetingRecovery? = nil,
         onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
     ) async throws -> FileTranscriptionOutcome {
         let fileTranscriber = AudioFileTranscriber(
@@ -96,9 +100,11 @@ final class FileTranscriptionCoordinator {
             mode: mode,
             numSpeakers: numSpeakers,
             preTranscodedURL: preTranscodedURL,
+            retryMeeting: retryMeeting,
             onProgress: onProgress
         )
 
+        try Task.checkCancellation()
         // Aplica vocabulário customizado + normalização PT-BR tanto no texto corrido
         // quanto individualmente em cada `segments[i].text` no modo `.meeting`,
         // preservando casing de termos customizados via ranges/tokens protegidos.
@@ -107,7 +113,8 @@ final class FileTranscriptionCoordinator {
             applyReplacements: applyVocabularyReplacements,
             applyReplacementsWithMetadata: applyVocabularyReplacementsWithMetadata,
             protectedTokens: protectedTokensProvider?() ?? [],
-            normalizeText: TextNormalizationSettings.isEnabled()
+            normalizeText: TextNormalizationSettings.isEnabled(),
+            preservedSegmentIDs: Set(retryMeeting?.recognized.map(\.id) ?? [])
         )
 
         let modelName: String = {
@@ -121,7 +128,8 @@ final class FileTranscriptionCoordinator {
             ? result.samples
             : nil
 
-        let newID = persistTranscription?(
+        let persist = localOnly ? persistLocalTranscription : persistTranscription
+        let newID = persist?(
             result.text,
             modelName,
             result.durationSeconds,
@@ -153,7 +161,8 @@ final class FileTranscriptionCoordinator {
         applyReplacements: ((String) -> String)?,
         applyReplacementsWithMetadata: ((String) -> VocabularyReplacements.ReplacementOutcome)? = nil,
         protectedTokens: Set<String> = [],
-        normalizeText: Bool = TextNormalizationSettings.isEnabled()
+        normalizeText: Bool = TextNormalizationSettings.isEnabled(),
+        preservedSegmentIDs: Set<UUID> = []
     ) -> FileTranscriptionResult {
         func process(_ input: String) -> String {
             if let applyReplacementsWithMetadata {
@@ -191,18 +200,23 @@ final class FileTranscriptionCoordinator {
                     speakerId: segment.speakerId,
                     startTimeSeconds: segment.startTimeSeconds,
                     endTimeSeconds: segment.endTimeSeconds,
-                    text: process(segment.text)
+                    text: preservedSegmentIDs.contains(segment.id) ? segment.text : process(segment.text)
                 )
             }
-            let formattedText = processedSegments
-                .map { "\(AudioFileTranscriber.formatTimestamp($0.startTimeSeconds)) \($0.speakerId): \($0.text)" }
-                .joined(separator: "\n\n")
+            let formattedText = FileTranscriptionResult.meetingText(
+                segments: processedSegments, failedSegments: rawResult.failedSegments
+            )
+            var recovery = rawResult.meetingRecovery
+            recovery?.recognized = processedSegments
             return FileTranscriptionResult(
                 text: formattedText,
                 segments: processedSegments,
                 sourceFileName: rawResult.sourceFileName,
                 durationSeconds: rawResult.durationSeconds,
-                samples: rawResult.samples
+                samples: rawResult.samples,
+                speakerPreviews: rawResult.speakerPreviews,
+                failedSegments: rawResult.failedSegments,
+                meetingRecovery: recovery
             )
         }
 

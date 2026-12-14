@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 /// Mini-overlay de informação do "modo tray": faixa discreta logo abaixo da
@@ -27,9 +28,17 @@ enum TrayInfoOverlay {
     /// Folga transparente da janela ao redor do pill — espaço para a sombra
     /// e para o overshoot do spring de entrada, sem clipping.
     static let windowPadding: CGFloat = 16
-    /// Teto de caracteres exibidos (~4 linhas na largura default) — acima
-    /// disso mantém a CAUDA (palavras mais novas), com reticência à frente.
+    /// Limita o custo de medir o texto, mesmo em uma gravação longa.
     static let maxDisplayCharacters = 260
+    static let previewLines = 4
+    static let previewFontSize: CGFloat = 14.5
+    static let hintSpacing: CGFloat = 14
+    static let escapeWidth: CGFloat = 34
+
+    /// A área do texto não muda na transição entre gravar e finalizar.
+    static func previewWidth(panelWidth: CGFloat, escapeToCancel: Bool) -> CGFloat {
+        panelWidth - 2 * ZSTrayTheme.horizontalPadding - (escapeToCancel ? hintSpacing + escapeWidth : 0)
+    }
 
     static func width(defaults: UserDefaults = .standard) -> CGFloat {
         let raw = defaults.double(forKey: widthDefaultsKey)
@@ -66,12 +75,54 @@ enum TrayInfoOverlay {
         _ text: String,
         maxCharacters: Int = maxDisplayCharacters
     ) -> String {
-        guard text.count > maxCharacters else { return text }
-        let tail = text.suffix(maxCharacters)
+        let bounded = text.suffix(maxCharacters + 1)
+        guard bounded.count > maxCharacters else { return text }
+        let tail = bounded.dropFirst()
+        if bounded.first?.isWhitespace == true { return "…" + tail }
         let wordAligned = tail
             .drop(while: { !$0.isWhitespace })
             .drop(while: \.isWhitespace)
         return "…" + (wordAligned.isEmpty ? tail : wordAligned)
+    }
+
+    /// O limite de caracteres sozinho ainda cortava a última palavra na tela.
+    @MainActor
+    static func previewFits(_ text: String, width: CGFloat) -> Bool {
+        guard !text.isEmpty else { return true }
+        let attributed = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: previewFontSize, weight: .medium)
+        ])
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        var position = 0
+        for _ in 0..<previewLines {
+            // Folga para o arredondamento do desenho pelo SwiftUI.
+            position += CTTypesetterSuggestLineBreak(typesetter, position, Double(max(1, width - 2)))
+            if position >= attributed.length { return true }
+        }
+        return false
+    }
+
+    @MainActor
+    static func fittedPreview(_ text: String, width: CGFloat) -> String {
+        let tail = displayTailText(text)
+        guard !previewFits(tail, width: width) else { return tail }
+        let characters = Array(tail)
+        var lower = 1
+        var upper = characters.count - 1
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if previewFits("…" + String(characters[mid...]), width: width) {
+                upper = mid
+            } else {
+                lower = mid + 1
+            }
+        }
+        // Mantém palavras inteiras. Um identificador que ocupe sozinho mais
+        // de quatro linhas conserva o final sem dividir caracteres Unicode.
+        let start = (lower..<characters.count).first {
+            characters[$0 - 1].isWhitespace && !characters[$0].isWhitespace
+        } ?? lower
+        return "…" + String(characters[start...])
     }
 
     static func statusLabel(for state: AppState.RecordingState) -> String {
@@ -158,6 +209,8 @@ final class TrayInfoOverlayModel {
     var sourceLabel: String?
     /// App de destino do paste (`TextInserter.previousApp?.localizedName`).
     var focusedAppName: String?
+    /// Ícone real do app de destino (`TextInserter.previousApp?.icon`).
+    var focusedAppIcon: NSImage?
     /// Contexto de vocabulário/capitalização do app destino (`true` = `.dev`, `false` = `.global`, `nil` = oculto).
     var isDevContext: Bool?
     /// Espelha `activationKeyManager.escapeToCancel`.
@@ -224,16 +277,16 @@ struct TrayInfoOverlayView: View {
         .frame(width: TrayInfoOverlay.width(), alignment: .leading)
         .frame(minHeight: model.presentationState == .idle ? 54 : ZSTrayTheme.minimumPanelHeight, alignment: .center)
         .background {
-            ZStack {
-                surfaceShape.fill(.regularMaterial)
-                surfaceShape.fill(ZSTrayTheme.surface)
-            }
+            LiquidAuroraGlassBackground(cornerRadius: ZSTrayTheme.cornerRadius)
         }
         .overlay(
-            surfaceShape
-                .strokeBorder(surfaceBorderColor, lineWidth: model.presentationState == .idle && model.transientNotice?.kind == .error ? 1.0 : 0.7)
+            LiquidAuroraGlassBorder(
+                cornerRadius: ZSTrayTheme.cornerRadius,
+                semanticTint: surfaceSemanticTint,
+                lineWidth: model.presentationState == .idle && model.transientNotice?.kind == .error ? 1.1 : 0.9
+            )
         )
-        .shadow(color: .black.opacity(0.34), radius: 14, x: 0, y: 5)
+        .shadow(color: .black.opacity(0.42), radius: 20, x: 0, y: 8)
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
@@ -245,47 +298,44 @@ struct TrayInfoOverlayView: View {
         )
     }
 
-    private var surfaceBorderColor: Color {
+    private var surfaceSemanticTint: Color? {
         if model.isAwaitingEscapeConfirmation {
-            return ZSDesign.warningAccent.opacity(0.65)
+            return ZSDesign.warningAccent.opacity(0.68)
         }
         if model.presentationState == .idle, let notice = model.transientNotice {
             switch notice.kind {
-            case .error: return ZSDesign.dangerAccent.opacity(0.65)
-            case .warning: return ZSDesign.warningAccent.opacity(0.65)
-            case .info: return ZSDesign.accent.opacity(0.50)
+            case .error: return ZSDesign.dangerAccent.opacity(0.72)
+            case .warning: return ZSDesign.warningAccent.opacity(0.68)
+            case .info: return LiquidAuroraTheme.cyan.opacity(0.55)
             }
         }
-        return ZSTrayTheme.surfaceStroke
+        return nil
     }
 
     private var activeDictationSurface: some View {
         VStack(alignment: .leading, spacing: ZSTrayTheme.sectionSpacing) {
             statusRail
 
-            if hasMetaStrip {
-                metaStrip
-            }
+            Rectangle()
+                .fill(LiquidAuroraTheme.hairlineDivider)
+                .frame(height: 0.75)
+                .accessibilityHidden(true)
 
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                textContent
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 8) {
+                if hasMetaStrip {
+                    metaStrip
+                }
 
-                let hint = TrayInfoOverlay.supportingHint(
-                    for: model.presentationState,
-                    escapeToCancel: model.escapeToCancel,
-                    isAwaitingEscapeConfirmation: model.isAwaitingEscapeConfirmation
-                )
-                if !hint.isEmpty {
-                    Text(hint)
-                        .font(.system(size: 11.5, weight: model.isAwaitingEscapeConfirmation ? .semibold : .medium))
-                        .foregroundStyle(
-                            model.isAwaitingEscapeConfirmation
-                                ? ZSDesign.warningAccent
-                                : ZSTrayTheme.textSecondary
-                        )
-                        .lineLimit(1)
-                        .fixedSize()
+                HStack(alignment: .firstTextBaseline, spacing: TrayInfoOverlay.hintSpacing) {
+                    textContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if model.escapeToCancel {
+                        LiquidAuroraKeycap(text: "Esc", isWarning: model.isAwaitingEscapeConfirmation)
+                            .frame(width: TrayInfoOverlay.escapeWidth, alignment: .trailing)
+                            .opacity(model.presentationState == .processing ? 0 : 1)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
 
@@ -337,38 +387,37 @@ struct TrayInfoOverlayView: View {
                 }
                 .foregroundStyle(ZSDesign.warningAccent)
             } else if let appName = model.focusedAppName, !appName.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "app")
-                        .font(.system(size: 9.5, weight: .medium))
+                HStack(spacing: 6) {
+                    if let icon = model.focusedAppIcon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 15, height: 15)
+                            .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: "app.fill")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(LiquidAuroraTheme.devPillText.opacity(0.85))
+                            .accessibilityHidden(true)
+                    }
                     Text(appName)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .foregroundStyle(ZSTrayTheme.textSecondary)
+                .foregroundStyle(ZSTrayTheme.textPrimary.opacity(0.88))
             }
 
             if let isDev = model.isDevContext, !model.micClippingActive && !model.isAwaitingEscapeConfirmation {
-                Text(isDev ? "dev" : "global")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(isDev ? ZSDesign.accent : ZSTrayTheme.textTertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule().fill(
-                            isDev
-                                ? ZSDesign.accent.opacity(0.16)
-                                : Color.white.opacity(0.06)
-                        )
-                    )
+                LiquidAuroraContextPill(isDev: isDev)
             }
 
             Spacer(minLength: 4)
 
             if model.showLatency, let ms = model.captureLatencyMs {
                 Text("\(ms) ms")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(ZSTrayTheme.textTertiary)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(ZSTrayTheme.textSecondary.opacity(0.82))
             }
         }
     }
@@ -416,22 +465,19 @@ struct TrayInfoOverlayView: View {
         }
     }
 
-    private var surfaceShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: ZSTrayTheme.cornerRadius, style: .continuous)
-    }
-
     private var statusRail: some View {
         HStack(spacing: ZSTrayTheme.inlineSpacing) {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 statusGlyph
                 Text(model.sourceLabel ?? TrayInfoOverlay.statusLabel(for: model.presentationState))
-                    .font(.system(size: 11, weight: .bold))
-                    .tracking(0.8)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(
+                        model.presentationState == .recording
+                            ? ZSTrayTheme.textPrimary
+                            : statusAccent
+                    )
             }
-            .foregroundStyle(statusAccent)
             .fixedSize()
-
-            divider
 
             ZSTraySignalWaveform(
                 isActive: model.presentationState == .recording,
@@ -441,26 +487,17 @@ struct TrayInfoOverlayView: View {
             )
             .frame(maxWidth: .infinity)
 
-            divider
-
             timerContent
-                .frame(minWidth: 34, alignment: .trailing)
+                .frame(minWidth: 38, alignment: .trailing)
         }
-        .frame(height: 26)
-    }
-
-    private var divider: some View {
-        Rectangle()
-            .fill(ZSTrayTheme.divider)
-            .frame(width: 1, height: 22)
-            .accessibilityHidden(true)
+        .frame(height: 30)
     }
 
     @ViewBuilder
     private var statusGlyph: some View {
         switch model.presentationState {
         case .recording:
-            TrayPulsingDot(reduceMotion: reduceMotion)
+            LiquidAuroraRecordingDot(reduceMotion: reduceMotion, diameter: 8)
         case .preparing:
             ProgressView()
                 .controlSize(.mini)
@@ -468,12 +505,14 @@ struct TrayInfoOverlayView: View {
                 .accessibilityHidden(true)
         case .processing:
             Image(systemName: "waveform")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(statusAccent)
                 .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !reduceMotion)
                 .accessibilityHidden(true)
         case .idle:
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(statusAccent)
                 .accessibilityHidden(true)
         }
     }
@@ -486,14 +525,16 @@ struct TrayInfoOverlayView: View {
                     ?? model.recordingStartedAt.map { max(0, context.date.timeIntervalSince($0)) }
                     ?? 0
                 Text(TrayInfoOverlay.formattedElapsedTime(elapsed))
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundStyle(statusAccent)
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(ZSTrayTheme.textPrimary.opacity(0.92))
                     .contentTransition(.numericText())
             }
         } else {
-            Text(model.presentationState == .processing ? "•••" : "—")
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(ZSTrayTheme.textTertiary)
+            Text(model.presentationState == .processing ? TrayInfoOverlay.supportingHint(for: .processing) : "—")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(ZSTrayTheme.textSecondary)
+                .fixedSize()
         }
     }
 
@@ -514,6 +555,8 @@ struct TrayInfoOverlayView: View {
             TrayInfoOverlay.statusLabel(for: model.presentationState),
             model.sourceLabel ?? "",
             model.focusedAppName ?? "",
+            model.micClippingActive ? "Microfone muito alto. Reduza o ganho." : "",
+            model.transientNotice?.message ?? "",
             model.presentation.text,
             TrayInfoOverlay.supportingHint(
                 for: model.presentationState,
@@ -529,38 +572,22 @@ struct TrayInfoOverlayView: View {
     private var textContent: some View {
         if model.presentation.isPlaceholderText {
             Text(model.presentation.text)
-                .font(.system(size: 15.5, weight: .medium))
+                .font(.system(size: TrayInfoOverlay.previewFontSize, weight: .medium))
                 .foregroundStyle(ZSTrayTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .transition(.opacity)
         } else {
             TrayProgressiveText(
-                text: TrayInfoOverlay.displayTailText(model.presentation.text),
+                text: TrayInfoOverlay.fittedPreview(
+                    model.presentation.text,
+                    width: TrayInfoOverlay.previewWidth(
+                        panelWidth: TrayInfoOverlay.width(), escapeToCancel: model.escapeToCancel
+                    )
+                ),
                 animate: model.typingEnabled && !reduceMotion
             )
             .transition(.opacity)
         }
-    }
-}
-
-/// Dot de gravação com pulso respirado — para o pill parecer "vivo" enquanto
-/// escuta. Congela em opacidade cheia com Reduce Motion.
-private struct TrayPulsingDot: View {
-    let reduceMotion: Bool
-    @State private var pulsing = false
-
-    var body: some View {
-        Circle()
-            .fill(Color(nsColor: .systemRed))
-            .frame(width: 7.5, height: 7.5)
-            .opacity(pulsing && !reduceMotion ? 0.4 : 1)
-            .animation(
-                reduceMotion
-                    ? nil
-                    : .easeInOut(duration: 0.85).repeatForever(autoreverses: true),
-                value: pulsing
-            )
-            .onAppear { pulsing = true }
     }
 }
 
@@ -586,7 +613,7 @@ private struct TrayProgressiveText: View {
                 .hidden()
                 .accessibilityHidden(true)
 
-            transcriptText(displayedText)
+            transcriptText(animate ? displayedText : text)
                 .foregroundStyle(ZSTrayTheme.textPrimary)
         }
             .onAppear { updateRevealTarget(text) }
@@ -604,10 +631,11 @@ private struct TrayProgressiveText: View {
 
     private func transcriptText(_ value: String) -> some View {
         Text(value)
-            .font(.system(size: 15.5, weight: .medium))
+            .font(.system(size: TrayInfoOverlay.previewFontSize, weight: .medium))
             .multilineTextAlignment(.leading)
-            .lineSpacing(2)
-            .lineLimit(4)
+            .lineSpacing(2.5)
+            .lineLimit(TrayInfoOverlay.previewLines)
+            .truncationMode(.head)
             .fixedSize(horizontal: false, vertical: true)
     }
 

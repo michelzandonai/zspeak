@@ -210,3 +210,32 @@ struct ErrorMapperTests {
         #expect(ErrorMapper.category(for: CancellationError()) == .cancelled)
     }
 }
+
+@Suite("Proteção da correção no editor")
+struct PasteSafetyTests {
+    @Test("A primeira correção exige a mesma posição sem texto selecionado")
+    func deferredPrompt() {
+        let same = CFRange(location: 7, length: 0)
+        #expect(TextInserter.canDeliverDeferred(sameField: true, start: 7, selection: same))
+        #expect(!TextInserter.canDeliverDeferred(sameField: false, start: 7, selection: same))
+        #expect(!TextInserter.canDeliverDeferred(sameField: true, start: 6, selection: same))
+        #expect(!TextInserter.canDeliverDeferred(sameField: true, start: 7, selection: CFRange(location: 7, length: 1)))
+    }
+
+    @Test("Só corrige o trecho original no mesmo campo com o cursor após o texto")
+    func exactFieldAndUTF16Range() {
+        let original = "você 👩🏽‍💻"
+        let end = 8 + original.utf16.count
+        func allowed(_ field: Bool, _ location: Int, _ length: Int, _ text: String?) -> Bool {
+            TextInserter.canCorrectPaste(sameField: field, start: 8, original: original,
+                                         caret: CFRange(location: location, length: length), current: text)
+        }
+        #expect(allowed(true, end, 0, original))
+        #expect(!allowed(false, end, 0, original))
+        #expect(!allowed(true, end + 1, 0, original))
+        #expect(!allowed(true, end, 1, original))
+        #expect(!allowed(true, end, 0, "outro texto"))
+        #expect(!allowed(true, end, 0, nil))
+        #expect(!allowed(true, end, 0, original.decomposedStringWithCanonicalMapping))
+    }
+}

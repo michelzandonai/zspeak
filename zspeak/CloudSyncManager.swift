@@ -164,8 +164,10 @@ final class CloudSyncManager {
         promptStore: CorrectionPromptStore
     ) {
         self.appState = appState
+        appState.cloudSyncManager = self
         self.vocabularyStore = vocabularyStore
         self.transcriptionStore = transcriptionStore
+        transcriptionStore.trackPendingUploads = user != nil
         self.promptStore = promptStore
 
         vocabularyStore.onLocalMutation = { [weak self] in
@@ -206,7 +208,7 @@ final class CloudSyncManager {
             password: password,
             inviteCode: inviteCode
         )
-        applyAuthenticatedSession(token: res.token, user: res.user)
+        try applyAuthenticatedSession(token: res.token, user: res.user)
         _ = await syncNow(userInitiated: true)
     }
 
@@ -216,18 +218,28 @@ final class CloudSyncManager {
             email: email,
             password: password
         )
-        applyAuthenticatedSession(token: res.token, user: res.user)
+        try applyAuthenticatedSession(token: res.token, user: res.user)
         _ = await syncNow(userInitiated: true)
     }
 
     /// Logout explícito: revoga sessão e limpa registros sincronizados para isolar a conta,
     /// preservando arquivos WAV locais (respeitando a garantia de `AccountPage`).
     func logout() async {
-        stopBackgroundTasks()
-        if let token = accountStore.token, !token.isEmpty {
-            try? await client.logout(baseURL: accountStore.baseURL, token: token)
+        do {
+            if let owner = user?.id ?? accountStore.lastSyncedUserId {
+                try savePendingChanges(for: owner)
+            }
+        } catch {
+            errorMessage = "Não foi possível guardar as pendências neste Mac. A conta continua aberta."
+            return
         }
+        let token = accountStore.token
+        let baseURL = accountStore.baseURL
+        stopBackgroundTasks()
         clearLocalAccountDataForExplicitLogout()
+        if let token, !token.isEmpty {
+            try? await client.logout(baseURL: baseURL, token: token)
+        }
     }
 
     func changePassword(current: String, new: String, revokeOthers: Bool) async throws {
@@ -309,6 +321,7 @@ final class CloudSyncManager {
         debounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled else { return }
+            self?.debounceTask = nil
             await self?.syncNow(userInitiated: false)
         }
     }
@@ -405,17 +418,29 @@ final class CloudSyncManager {
             errorMessage = nil
         }
 
+        guard transcriptionStore?.requiresRecovery != true else {
+            lastSyncSucceeded = false
+            errorMessage = "Sincronização pausada para proteger o histórico. Confira os arquivos neste Mac."
+            return false
+        }
+        let sessionURL = accountStore.baseURL
+        func sameSession() -> Bool {
+            !Task.isCancelled && user?.id == activeUser.id && accountStore.token == token
+                && accountStore.baseURL == sessionURL && !isSessionExpired
+        }
         createPreCloudBackupsIfNeeded()
 
         do {
             let previousUserId = accountStore.lastSyncedUserId
             let isSwitchingAccount = (previousUserId != nil && previousUserId != activeUser.id)
             if isSwitchingAccount {
+                if let previousUserId { try savePendingChanges(for: previousUserId) }
                 resetStoresForSwitch()
                 accountStore.clearSyncWatermarks()
                 resetSyncedManifest(for: activeUser.id)
             }
 
+            transcriptionStore?.trackPendingUploads = true
             let existingCursor = accountStore.syncCursor ?? accountStore.lastSyncAt
             let isInitialPull = previousUserId != activeUser.id || existingCursor == nil
 
@@ -445,6 +470,8 @@ final class CloudSyncManager {
                     cursor: pageCursor,
                     limit: Self.defaultSyncPageLimit
                 )
+                guard sameSession() else { return false }
+                guard pullRes.ok else { throw MacCloudAPIError.serverError("Falha ao receber alterações da conta.") }
                 latestPullServerTime = pullRes.serverTime
                 if let next = pullRes.nextCursor, !next.isEmpty {
                     latestPullCursor = next
@@ -461,7 +488,7 @@ final class CloudSyncManager {
 
                 guard pullRes.hasMore == true else { break }
                 guard let nextCursor = pullRes.nextCursor, !nextCursor.isEmpty, nextCursor != pageCursor else {
-                    break
+                    throw MacCloudAPIError.serverError("A sincronização foi interrompida porque a próxima página não chegou.")
                 }
                 pageCursor = nextCursor
             } while pagesFetched < maxPages
@@ -477,6 +504,7 @@ final class CloudSyncManager {
                 isInitialAccountPull: isInitialPull
             ) ?? false
             _ = transcriptionStore?.applyRemoteRecords(pulledTranscriptions)
+            transcriptionStore?.confirmUploaded(pulledTranscriptions)
             _ = promptStore?.applyRemotePrompts(
                 pulledPrompts,
                 isInitialAccountPull: isInitialPull
@@ -543,6 +571,7 @@ final class CloudSyncManager {
                 try? await appState?.applyVocabulary()
             }
 
+            guard sameSession() else { return false }
             // 3. Seleciona registros locais dirty (por diferença contra o manifesto confirmado, imune a clock skew).
             var manifest = syncedManifest ?? SyncedRecordsManifest(userId: activeUser.id)
             let allLocalVocab = vocabularyStore?.syncableRecords(since: nil) ?? []
@@ -597,59 +626,67 @@ final class CloudSyncManager {
 
             var finalDisplaySyncTime = latestPullServerTime ?? CloudISO8601.string(from: Date())
             if !dirtyVocab.isEmpty || !dirtyTranscriptions.isEmpty || !dirtyPrompts.isEmpty || localPrefs != nil {
-                let pushRes = try await client.pushSync(
-                    baseURL: accountStore.baseURL,
-                    token: token,
-                    payload: MacCloudSyncPushRequest(
-                        vocabulary: dirtyVocab,
-                        transcriptions: dirtyTranscriptions,
-                        correctionPrompts: dirtyPrompts,
-                        preferences: localPrefs
-                    )
+                let request = MacCloudSyncPushRequest(
+                    vocabulary: dirtyVocab, transcriptions: dirtyTranscriptions,
+                    correctionPrompts: dirtyPrompts, preferences: localPrefs
                 )
-
-                let rekeyed = pushRes.rekeyedVocabularyIds ?? [:]
-                if !rekeyed.isEmpty {
-                    let rekeyChanged = vocabularyStore?.applyRemoteDelta([], rekeyedIds: rekeyed) ?? false
-                    if rekeyChanged {
-                        try? await appState?.applyVocabulary()
+                let batches = try request.batches()
+                for (index, batch) in batches.enumerated() {
+                    guard sameSession() else { return false }
+                    let pushRes = try await client.pushSync(baseURL: accountStore.baseURL, token: token, payload: batch)
+                    guard sameSession() else { return false }
+                    guard batch.confirmed(by: pushRes) else {
+                        throw MacCloudAPIError.serverError("Parte do envio ficou pendente. Sincronize novamente.")
                     }
-                }
-
-                // Confirma no manifesto apenas os digests exatos que foram enviados com sucesso.
-                let postRekeyVocabByID = Dictionary(
-                    (vocabularyStore?.syncableRecords(since: nil) ?? []).map { ($0.id, $0) },
-                    uniquingKeysWith: { first, _ in first }
-                )
-                for (sentID, sentDigest) in sentVocabDigests {
-                    if let canonicalID = rekeyed[sentID] {
-                        manifest.vocabulary.removeValue(forKey: sentID)
-                        if let canonicalDTO = postRekeyVocabByID[canonicalID] {
-                            manifest.vocabulary[canonicalID] = Self.recordDigest(canonicalDTO)
-                        } else {
-                            manifest.vocabulary[canonicalID] = sentDigest
+                    let rekeyed = pushRes.rekeyedVocabularyIds ?? [:]
+                    if !rekeyed.isEmpty {
+                        let rekeyChanged = vocabularyStore?.applyRemoteDelta([], rekeyedIds: rekeyed) ?? false
+                        if rekeyChanged {
+                            try? await appState?.applyVocabulary()
+                            guard sameSession() else { return false }
                         }
-                    } else {
-                        manifest.vocabulary[sentID] = sentDigest
+                    }
+
+                    // Confirma no manifesto apenas os digests exatos que foram enviados com sucesso.
+                    for word in batch.vocabulary {
+                        let sentID = word.id
+                        let sentDigest = sentVocabDigests[sentID]
+                        if let canonicalID = rekeyed[sentID] {
+                            manifest.vocabulary.removeValue(forKey: sentID)
+                            let sentCanonical = MacCloudVocabularyDTO(
+                                id: canonicalID, term: word.term, aliases: word.aliases, weight: word.weight,
+                                context: word.context, isEnabled: word.isEnabled, createdAt: word.createdAt,
+                                updatedAt: word.updatedAt, deletedAt: word.deletedAt
+                            )
+                            manifest.vocabulary[canonicalID] = Self.recordDigest(sentCanonical)
+                        } else {
+                            manifest.vocabulary[sentID] = sentDigest
+                        }
+                    }
+                    transcriptionStore?.confirmUploaded(batch.transcriptions)
+                    for text in batch.transcriptions {
+                        manifest.transcriptions[text.id] = sentTransDigests[text.id]
+                    }
+                    for prompt in batch.correctionPrompts {
+                        manifest.prompts[prompt.id] = sentPromptDigests[prompt.id]
+                    }
+
+                    if batch.preferences != nil {
+                        accountStore.lastSyncedPreferences = currentPrefs
+                        if currentPreferencesValues() == currentPrefs {
+                            preferencesDirty = false
+                            accountStore.localPreferencesUpdatedAt = nil
+                            lastObservedPreferencesValues = currentPrefs
+                        }
+                    }
+
+                    finalDisplaySyncTime = pushRes.serverTime
+                    if index + 1 < batches.count {
+                        syncedManifest = manifest
+                        manifestLoadedFromPersistence = true
+                        saveSyncedManifest(manifest)
                     }
                 }
-                for (sentID, sentDigest) in sentTransDigests {
-                    manifest.transcriptions[sentID] = sentDigest
-                }
-                for (sentID, sentDigest) in sentPromptDigests {
-                    manifest.prompts[sentID] = sentDigest
-                }
-
-                if localPrefs != nil {
-                    accountStore.lastSyncedPreferences = currentPrefs
-                    if currentPreferencesValues() == currentPrefs {
-                        preferencesDirty = false
-                        accountStore.localPreferencesUpdatedAt = nil
-                        lastObservedPreferencesValues = currentPrefs
-                    }
-                }
-
-                finalDisplaySyncTime = pushRes.serverTime
             } else if accountStore.lastSyncedPreferences == nil {
                 accountStore.lastSyncedPreferences = currentPrefs
                 lastObservedPreferencesValues = currentPrefs
@@ -667,6 +704,7 @@ final class CloudSyncManager {
             if let latestPullCursor, !latestPullCursor.isEmpty {
                 accountStore.syncCursor = latestPullCursor
             }
+            if let url = try? pendingURL(for: activeUser.id) { try? FileManager.default.removeItem(at: url) }
             accountStore.lastSyncAt = finalDisplaySyncTime
             lastSyncAt = finalDisplaySyncTime
             lastSyncSucceeded = true
@@ -675,12 +713,14 @@ final class CloudSyncManager {
             errorMessage = nil
             return true
         } catch MacCloudAPIError.unauthenticated {
+            guard sameSession() else { return false }
             // CRÍTICO: em 401 (sessão expirada), NUNCA chamar resetForAccountSwitch() nem apagar dados/WAVs locais!
             handleSessionExpired()
             return false
         } catch is CancellationError {
             return false
         } catch {
+            guard sameSession() else { return false }
             lastSyncSucceeded = false
             if userInitiated {
                 errorMessage = error.localizedDescription
@@ -735,12 +775,85 @@ final class CloudSyncManager {
         periodicPullTask = nil
     }
 
-    private func applyAuthenticatedSession(token: String, user newUser: MacCloudUserProfile) {
-        if let previousUserId = accountStore.lastSyncedUserId, previousUserId != newUser.id {
-            resetStoresForSwitch()
-            accountStore.clearSyncWatermarks()
-            accountStore.lastSyncedUserId = nil
+    private struct PendingChanges: Codable {
+        let owner: String
+        let vocabulary: [MacCloudVocabularyDTO]
+        let transcriptions: [MacCloudTranscriptionDTO]
+        let prompts: [MacCloudPromptDTO]
+        let privateRecords: [TranscriptionRecord]
+        let preferences: MacCloudPreferencesDTO?
+
+        var isEmpty: Bool {
+            vocabulary.isEmpty && transcriptions.isEmpty && prompts.isEmpty &&
+                privateRecords.isEmpty && preferences == nil
+        }
+    }
+
+    private func pendingURL(for owner: String) throws -> URL {
+        guard let appSupportDirectory else { throw CocoaError(.fileNoSuchFile) }
+        let key = Self.recordDigest([accountStore.baseURL, owner])
+        return appSupportDirectory.appendingPathComponent("pending-\(key).json")
+    }
+
+    /// Não libera os dados da sessão anterior até confirmar a cópia local das edições offline.
+    private func savePendingChanges(for owner: String) throws {
+        guard transcriptionStore?.requiresRecovery != true else { throw CocoaError(.fileReadCorruptFile) }
+        let manifest = syncedManifest?.userId == owner ? syncedManifest : nil
+        let url = try pendingURL(for: owner)
+        let prefs = currentPreferencesValues()
+        let dirtyPrefs = preferencesDirty || accountStore.localPreferencesUpdatedAt != nil
+            || (accountStore.lastSyncedPreferences.map { $0 != prefs } ?? false)
+        let pending = PendingChanges(
+            owner: owner,
+            vocabulary: (vocabularyStore?.syncableRecords() ?? []).filter { manifest?.vocabulary[$0.id] != Self.recordDigest($0) },
+            transcriptions: (transcriptionStore?.syncableRecords() ?? []).filter { manifest?.transcriptions[$0.id] != Self.recordDigest($0) },
+            prompts: (promptStore?.syncablePrompts() ?? []).filter { manifest?.prompts[$0.id] != Self.recordDigest($0) },
+            privateRecords: transcriptionStore?.records.filter(\.localOnly) ?? [],
+            preferences: dirtyPrefs ? MacCloudPreferencesDTO(
+                values: prefs, updatedAt: CloudISO8601.string(from: accountStore.localPreferencesUpdatedAt ?? Date())
+            ) : nil
+        )
+        if pending.isEmpty {
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            return
+        }
+        let data = try JSONEncoder().encode(pending)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        guard try Data(contentsOf: url) == data else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private func applyAuthenticatedSession(token: String, user newUser: MacCloudUserProfile) throws {
+        guard transcriptionStore?.requiresRecovery != true else {
+            throw MacCloudAPIError.serverError("Recupere o histórico local antes de trocar de conta.")
+        }
+        let url = try pendingURL(for: newUser.id)
+        var pending: PendingChanges?
+        do {
+            pending = try JSONDecoder().decode(PendingChanges.self, from: Data(contentsOf: url))
+            guard pending?.owner == newUser.id else { throw CocoaError(.fileReadCorruptFile) }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            pending = nil
+        }
+        if let previous = user?.id ?? accountStore.lastSyncedUserId, previous != newUser.id {
+            try savePendingChanges(for: previous)
+            stopBackgroundTasks()
+            clearLocalAccountDataForExplicitLogout()
             resetSyncedManifest(for: newUser.id)
+        }
+        transcriptionStore?.trackPendingUploads = true
+        if let pending {
+            transcriptionStore?.protectPending(pending.transcriptions)
+            try transcriptionStore?.restorePrivateRecords(pending.privateRecords)
+            _ = vocabularyStore?.applyRemoteDelta(pending.vocabulary)
+            _ = transcriptionStore?.applyRemoteRecords(pending.transcriptions)
+            _ = promptStore?.applyRemotePrompts(pending.prompts)
+            if let prefs = pending.preferences {
+                applySyncablePreferences(prefs.values)
+                accountStore.localPreferencesUpdatedAt = CloudISO8601.parse(prefs.updatedAt)
+                preferencesDirty = true
+            }
         }
         accountStore.saveAuthSession(token: token, user: newUser)
         self.user = newUser
@@ -1003,8 +1116,7 @@ final class CloudSyncManager {
             userDefaults.set(v, forKey: TrayLivePreview.enabledDefaultsKey)
         }
         if case .int(let v)? = values[TranscriptionStoreRetention.limitKey] {
-            userDefaults.set(v, forKey: TranscriptionStoreRetention.limitKey)
-            transcriptionStore?.applyRetentionLimit()
+            transcriptionStore?.receiveRemoteRetention(v)
         }
     }
 }

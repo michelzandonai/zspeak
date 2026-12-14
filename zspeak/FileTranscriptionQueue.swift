@@ -13,10 +13,8 @@ import os
 /// - **Prefetch de transcodificação**: enquanto o item atual ocupa o ANE, o
 ///   próximo item que precisa de ffmpeg (.opus/.ogg do WhatsApp) já é
 ///   convertido para WAV na CPU. Remove a espera do ffmpeg entre itens.
-/// - **Descarte de samples em modo `.plain`**: só o modo `.meeting` reproduz
-///   trechos por interlocutor (`AudioFileView` → `SpeakerAudioPlayer`). Um
-///   áudio de 30 min ocupa ~115 MB de `[Float]`; segurar isso para N itens
-///   concluídos estouraria a memória sem nenhum uso.
+/// - **Áudio de resultados concluídos**: guarda só recortes curtos por voz em
+///   reuniões e libera o áudio inteiro nos demais casos.
 @MainActor
 @Observable
 final class FileTranscriptionQueue {
@@ -47,6 +45,8 @@ final class FileTranscriptionQueue {
         let fileName: String
         let mode: AudioFileTranscriber.Mode
         let numSpeakers: Int?
+        var localOnly: Bool = false
+        fileprivate var retryMeeting: MeetingRecovery?
         var status: ItemStatus = .pending
         var phase: FileTranscriptionPhase?
         var result: FileTranscriptionResult?
@@ -71,6 +71,8 @@ final class FileTranscriptionQueue {
         let preTranscodedURL: URL?
         let mode: AudioFileTranscriber.Mode
         let numSpeakers: Int?
+        var localOnly: Bool = false
+        var retryMeeting: MeetingRecovery?
     }
 
     struct Outcome {
@@ -165,21 +167,27 @@ final class FileTranscriptionQueue {
         mode: AudioFileTranscriber.Mode,
         numSpeakers: Int? = nil,
         displayNames: [URL: String] = [:],
-        ownsSourceFiles: Bool = false
+        ownsSourceFiles: Bool = false,
+        localOnly: Bool = false
     ) -> [UUID] {
         var created: [UUID] = []
         var accepted = 0
+        // Uma repetição completa também pode usar o temporário do Finder.
+        // Enquanto houver uma referência, limpar a linha anterior não o apaga.
+        let ownedSources = Dictionary(grouping: items.filter(\.ownsSourceFile), by: \.url)
 
         for url in urls {
+            let shared = ownedSources[url]
             let isSupported = AudioFileTranscriber.isSupported(url: url)
             var item = Item(
                 id: UUID(),
                 url: url,
-                fileName: displayNames[url] ?? url.lastPathComponent,
+                fileName: displayNames[url] ?? shared?.first?.fileName ?? url.lastPathComponent,
                 mode: mode,
-                numSpeakers: numSpeakers
+                numSpeakers: numSpeakers,
+                localOnly: localOnly || shared?.contains(where: \.localOnly) == true
             )
-            item.ownsSourceFile = ownsSourceFiles
+            item.ownsSourceFile = ownsSourceFiles || shared != nil
 
             if !isSupported {
                 let ext = url.pathExtension.lowercased()
@@ -198,6 +206,22 @@ final class FileTranscriptionQueue {
 
         if accepted > 0 { start() }
         return created
+    }
+
+    /// Mantém o resultado anterior disponível mesmo se a nova leitura falhar.
+    @discardableResult
+    func retryMissingSegments(itemID: UUID, localOnly: Bool) -> UUID? {
+        guard let previous = item(id: itemID), previous.status == .done, previous.mode == .meeting,
+              let recovery = previous.result?.meetingRecovery, !recovery.missing.isEmpty else { return nil }
+        var retry = Item(
+            id: UUID(), url: previous.url, fileName: previous.fileName, mode: .meeting,
+            numSpeakers: previous.numSpeakers, localOnly: localOnly || previous.localOnly,
+            retryMeeting: recovery
+        )
+        retry.ownsSourceFile = previous.ownsSourceFile
+        items.append(retry)
+        start()
+        return retry.id
     }
 
     func start() {
@@ -312,6 +336,7 @@ final class FileTranscriptionQueue {
 
             guard let currentIndex = items.firstIndex(where: { $0.id == itemID }) else { continue }
             discardPrepared(at: currentIndex)
+            items[currentIndex].retryMeeting = nil
 
             switch outcome {
             case .success(let value):
@@ -328,7 +353,7 @@ final class FileTranscriptionQueue {
                 } else {
                     items[currentIndex].status = .failed(error.localizedDescription)
                     failed += 1
-                    Self.logger.error("Item da fila falhou: \(item.fileName, privacy: .public) — \(error.localizedDescription, privacy: .public)")
+                    Self.logger.error("Item da fila falhou: \(item.fileName, privacy: .private) — \(error.localizedDescription, privacy: .private)")
                 }
             }
         }
@@ -346,7 +371,7 @@ final class FileTranscriptionQueue {
             throw AudioFileTranscriber.TranscriberError.transcriptionFailed("Fila sem handler de transcrição configurado.")
         }
 
-        try await prepareForMode?(item.mode)
+        if item.retryMeeting == nil { try await prepareForMode?(item.mode) }
         try Task.checkCancellation()
 
         // Relê o item: o prefetch pode ter anexado o WAV depois do enfileiramento.
@@ -356,7 +381,9 @@ final class FileTranscriptionQueue {
             url: item.url,
             preTranscodedURL: prepared,
             mode: item.mode,
-            numSpeakers: item.numSpeakers
+            numSpeakers: item.numSpeakers,
+            localOnly: item.localOnly,
+            retryMeeting: item.retryMeeting
         )
 
         let itemID = item.id
@@ -405,7 +432,10 @@ final class FileTranscriptionQueue {
 
     private func discardSourceIfOwned(at index: Int) {
         guard index < items.count, items[index].ownsSourceFile else { return }
-        discardTemporaryURL(items[index].url)
+        let url = items[index].url
+        items[index].ownsSourceFile = false
+        guard !items.contains(where: { $0.ownsSourceFile && $0.url == url }) else { return }
+        discardTemporaryURL(url)
     }
 
     private func discardPrepared(at index: Int) {
@@ -428,20 +458,25 @@ final class FileTranscriptionQueue {
 
     // MARK: - Helpers
 
-    /// Modo `.plain` não usa os samples depois de transcrever (o WAV já foi
-    /// persistido no histórico) — descartar evita segurar centenas de MB numa
-    /// fila longa. Modo `.meeting` mantém: a UI reproduz trechos por interlocutor.
+    /// Para nomear cada voz, a tela só toca até 10 s por interlocutor.
+    /// Reuniões curtas podem reutilizar o próprio áudio sem criar recortes.
     nonisolated static func trimmedForStorage(
         _ result: FileTranscriptionResult,
         mode: AudioFileTranscriber.Mode
     ) -> FileTranscriptionResult {
-        guard mode == .plain else { return result }
+        var previews = result.speakerPreviews
+        if mode == .meeting {
+            if result.samples.count <= 10 * 16_000 { return result }
+            for (speaker, segments) in Dictionary(grouping: result.segments ?? [], by: \.speakerId) {
+                previews[speaker] = SpeakerSnippetBuilder.buildSnippet(
+                    samples: result.samples, segments: segments, speakerId: speaker
+                )
+            }
+        }
         return FileTranscriptionResult(
-            text: result.text,
-            segments: result.segments,
-            sourceFileName: result.sourceFileName,
-            durationSeconds: result.durationSeconds,
-            samples: []
+            text: result.text, segments: result.segments, sourceFileName: result.sourceFileName,
+            durationSeconds: result.durationSeconds, samples: [],
+            speakerPreviews: previews, failedSegments: result.failedSegments, meetingRecovery: result.meetingRecovery
         )
     }
 

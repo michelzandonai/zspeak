@@ -309,6 +309,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Mini-overlay do modo tray — mostra a cauda recente da transcrição em
     /// até quatro linhas logo abaixo da barra de menu.
     private let infoPanel = TrayInfoOverlayPanel()
+    private var lastTrayIconAppPID: pid_t?
 
     init(
         appState: AppState,
@@ -356,6 +357,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             _ = appState.recordingStartedAt
             _ = appState.recordingController.recordingSourceLabel
             _ = appState.isModelReady
+            _ = appState.modelLoadError
+            _ = appState.isLoadingModel
             _ = appState.microphoneManager.permissionState
             _ = appState.errorMessage
             _ = appState.transientNotice
@@ -397,13 +400,22 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 hasWarning: hasWarning
             )
         TrayLivePreview.apply(itemPresentation, to: statusItem)
+        if appState.state == .preparing || (appState.state == .idle && !hasWarning) {
+            statusItem.button?.setAccessibilityLabel("zspeak, \(statusText)")
+        }
         let errorSuffix = appState.errorMessage.map { " · ⚠️ \($0)" } ?? ""
         statusItem.button?.toolTip = "\(statusText) · \(appState.recordingController.recordingSourceLabel)\(errorSuffix)"
 
         let activeDictation = appState.isRecordingOrPreparing || appState.state == .processing
+        let targetApp = activeDictation ? TextInserter.previousApp : nil
+        let targetAppPID = targetApp?.processIdentifier
         infoPanel.overlayModel.sourceLabel = appState.isRecordingOrPreparing ? appState.recordingController.recordingSourceLabel : nil
-        infoPanel.overlayModel.focusedAppName = activeDictation ? TextInserter.previousApp?.localizedName : nil
-        infoPanel.overlayModel.isDevContext = (activeDictation && TextInserter.previousApp != nil)
+        infoPanel.overlayModel.focusedAppName = targetApp?.localizedName
+        if lastTrayIconAppPID != targetAppPID {
+            lastTrayIconAppPID = targetAppPID
+            infoPanel.overlayModel.focusedAppIcon = targetApp?.icon
+        }
+        infoPanel.overlayModel.isDevContext = (activeDictation && targetApp != nil)
             ? appState.isFocusedAppDevContext
             : nil
         infoPanel.overlayModel.escapeToCancel = activationKeyManager?.escapeToCancel ?? true
@@ -457,7 +469,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             action: #selector(toggleSelectionLookupMode)
         )
 
-        if appState.microphoneManager.permissionState != .authorized {
+        if appState.recordingController.requiresMicrophone && appState.microphoneManager.permissionState != .authorized {
             addItem(title: microphonePermissionTitle, symbolName: "mic.slash", enabled: false)
 
             if appState.microphoneManager.permissionState != .notDetermined {
@@ -514,6 +526,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 action: #selector(dismissRecentError)
             )
             menu.addItem(.separator())
+        }
+
+        if appState.modelLoadError != nil && !appState.isLoadingModel {
+            addItem(
+                title: "Tentar carregar o modelo novamente",
+                symbolName: "arrow.clockwise",
+                action: #selector(retryModelLoad)
+            )
         }
 
         addItem(
@@ -707,12 +727,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
+    @objc private func retryModelLoad() {
+        Task { await appState.initialize() }
+    }
+
     private var statusText: String {
-        if appState.microphoneManager.permissionState != .authorized { return microphonePermissionTitle }
-        if !appState.isModelReady { return "Carregando modelo..." }
         switch appState.state {
-        case .idle: return "Pronto"
-        case .preparing: return "Preparando..."
+        case .idle:
+            if appState.modelLoadError != nil { return "Falha ao carregar o modelo" }
+            if appState.recordingController.requiresMicrophone && appState.microphoneManager.permissionState != .authorized {
+                return microphonePermissionTitle
+            }
+            return appState.isModelReady ? "Pronto" : "Carregando modelo..."
+        case .preparing: return "Preparando \(appState.recordingController.recordingSourceLabel.lowercased())…"
         case .recording: return "Gravando..."
         case .processing: return "Transcrevendo..."
         }

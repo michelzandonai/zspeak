@@ -80,7 +80,7 @@ struct AccountPage: View {
                 }
             }
         } message: {
-            Text("Os registros sincronizados serão removidos deste Mac para isolar sua conta. Arquivos de áudio e backups anteriores não são apagados.")
+            Text("O histórico sai da tela. Áudios, backups, arquivos locais e alterações pendentes ficam neste Mac. As pendências voltam quando você entrar nesta conta.")
         }
     }
 

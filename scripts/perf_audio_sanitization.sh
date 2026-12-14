@@ -2,8 +2,8 @@
 set -euo pipefail
 # PCM Float32 válido deve manter o buffer e todos os bits da referência.
 TASK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TASK_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/zspeak-sanitization-bench.XXXXXX")"
-trap 'rm -rf "$TASK_TEMP"' EXIT
+source "$TASK_ROOT/scripts/benchmarks/workspace.sh"
+create_benchmark_workspace sanitization
 xcrun swiftc -O -whole-module-optimization -swift-version 6 \
   "$TASK_ROOT/zspeak/AudioSampleSanitizer.swift" \
   "$TASK_ROOT/Tests/Support/AudioSanitizationReference.swift" \

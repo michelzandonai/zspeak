@@ -54,8 +54,18 @@ actor Transcriber {
             version: .ultra,
             encoderComputeUnits: Self.preferredEncoderComputeUnits
         )
+        // Carregar os pesos não executa o grafo Core ML. Faz a primeira predição
+        // antes de anunciar o modelo pronto, com a mesma janela da primeira prévia.
+        // A entrada é silêncio sintético e o decoder é descartado ao fim da chamada.
+        let previewManager = AsrManager(config: .default, models: models)
+        let warmupStarted = ContinuousClock.now
+        let warmupSamples = 16_000 + CumulativeLiveTranscriptionSession.leadingPaddingSamples
+            + CumulativeLiveTranscriptionSession.trailingPaddingSamples
+        _ = try await Self.decode([Float](repeating: 0, count: warmupSamples), using: previewManager)
+        try Task.checkCancellation()
+        Self.logger.info("Prévia preparada em \(String(describing: warmupStarted.duration(to: .now)), privacy: .public)")
         asrManager = AsrManager(config: .default, models: models)
-        previewAsrManager = AsrManager(config: .default, models: models)
+        previewAsrManager = previewManager
         longFormAsrManager = AsrManager(
             config: ASRConfig(dualDecodeArbitration: true),
             models: models
@@ -240,14 +250,9 @@ actor Transcriber {
             rescoredText: rescored.text,
             replacements: rescored.replacements
         )
-        for item in resolution.accepted {
+        if !resolution.accepted.isEmpty || !resolution.blocked.isEmpty {
             Self.logger.info(
-                "CTC rescore aplicado: '\(item.originalWord, privacy: .public)' -> '\(item.replacementWord ?? "", privacy: .public)' (orig=\(String(format: "%.2f", item.originalScore), privacy: .public), vocab=\(String(format: "%.2f", item.replacementScore ?? 0), privacy: .public))"
-            )
-        }
-        for item in resolution.blocked {
-            Self.logger.info(
-                "CTC rescore bloqueado (guarda PT-BR): '\(item.originalWord, privacy: .public)' -> '\(item.replacementWord ?? "", privacy: .public)'"
+                "CTC: \(resolution.accepted.count, privacy: .public) substituições aplicadas, \(resolution.blocked.count, privacy: .public) bloqueadas pela guarda PT-BR."
             )
         }
         return resolution.text

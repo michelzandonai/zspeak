@@ -17,6 +17,7 @@ struct AudioFileView: View {
     let appState: AppState
     let store: TranscriptionStore
 
+    @AppStorage("filesLocalOnly") private var filesLocalOnly = false
     @State private var mode: AudioFileTranscriber.Mode = .plain
     @State private var isDropTargeted: Bool = false
     @State private var diarizerState: DiarizationManager.ModelState = .notReady
@@ -97,6 +98,21 @@ struct AudioFileView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 AudioFileHeader()
+                Toggle(isOn: $filesLocalOnly) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Somente neste Mac")
+                            .font(.callout.weight(.medium))
+                        Text(Self.privacyDescription(
+                            localOnly: filesLocalOnly,
+                            authenticated: appState.cloudSyncManager?.isAuthenticated == true
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+                .accessibilityHint("Aplica-se às próximas importações, inclusive pelo Finder.")
 
                 FileSourceTabs(
                     source: $source,
@@ -178,7 +194,7 @@ struct AudioFileView: View {
             handleDrop(providers: providers)
         }
         .task(id: mode) {
-            if mode == .meeting {
+            if mode == .meeting && previewItems.isEmpty {
                 await refreshDiarizerState()
             }
         }
@@ -217,6 +233,7 @@ struct AudioFileView: View {
                         currentRecordID: selected.recordID,
                         appState: appState,
                         speakerPlayer: speakerPlayer,
+                        onRetryMissing: { retryMissing(selected) },
                         onTranscribeAnother: openFilePicker
                     )
                 }
@@ -229,6 +246,20 @@ struct AudioFileView: View {
                 EmptyView()
             }
         }
+    }
+
+    static func privacyDescription(localOnly: Bool, authenticated: Bool) -> String {
+        if localOnly {
+            return "As próximas importações ficam fora da sincronização, inclusive se você conectar uma conta depois."
+        }
+        return authenticated
+            ? "As próximas transcrições entram no histórico sincronizado com a sua conta."
+            : "Se você entrar em uma conta, os textos importados poderão ser sincronizados com a nuvem."
+    }
+
+    // Uma nova tentativa pode reforçar a proteção do arquivo, nunca removê-la.
+    static func keepLocal(preference: Bool, previous: Bool) -> Bool {
+        preference || previous
     }
 
     // MARK: - Ações
@@ -251,8 +282,23 @@ struct AudioFileView: View {
     /// Reenfileira um item. O arquivo de origem continua em disco justamente
     /// para isto — os temporários da fila só são apagados ao sair da lista.
     private func retry(_ item: FileTranscriptionQueue.Item) {
-        let ids = queue.enqueue(urls: [item.url], mode: item.mode, numSpeakers: item.numSpeakers)
+        let ids = queue.enqueue(
+            urls: [item.url], mode: item.mode, numSpeakers: item.numSpeakers,
+            localOnly: Self.keepLocal(preference: filesLocalOnly, previous: item.localOnly)
+        )
         if let first = ids.first { select(itemID: first) }
+    }
+
+    private func retryMissing(_ item: FileTranscriptionQueue.Item) {
+        guard !queue.isRunning,
+              let id = queue.retryMissingSegments(itemID: item.id, localOnly: filesLocalOnly) else { return }
+        // A nova tentativa aparece em Anexados. O original continua acessível
+        // na aba de origem mesmo se a fonte sumir ou a repetição falhar.
+        let previousNames = selectedItemID == item.id ? speakerNames : [:]
+        source = .attached
+        select(itemID: id)
+        speakerNames = previousNames
+        expandedRows.insert(id.uuidString)
     }
 
     private func clearFinished() {
@@ -289,7 +335,7 @@ struct AudioFileView: View {
 
     private func refreshDiarizerState() async {
         guard let diarizer = appState.diarizationManager else {
-            diarizerState = .error("DiarizationManager não configurado")
+            diarizerState = .error("A identificação de vozes está indisponível. Reabra o app ou use Texto corrido.")
             return
         }
         diarizerState = await diarizer.modelState
@@ -418,6 +464,7 @@ struct AudioFileView: View {
                         item: linkedItem,
                         isSelected: selectedRecent.contains(entry.url),
                         isActiveDetail: linkedItem != nil && linkedItem?.id == selectedItemID,
+                        hasMeetingDetail: mode == .meeting && linkedItem?.id == selectedItemID,
                         isExpanded: expandedRows.contains(entry.url.path),
                         showsSelection: true,
                         onToggleSelection: { toggleRecent(entry.url) },
@@ -427,6 +474,8 @@ struct AudioFileView: View {
                             }
                         },
                         onTranscribe: { enqueueRecent([entry.url]) },
+                        onRetryMissing: { if let linkedItem { retryMissing(linkedItem) } },
+                        isQueueRunning: queue.isRunning,
                         onToggleExpanded: {
                             if let id = linkedItem?.id {
                                 select(itemID: id)
@@ -472,11 +521,14 @@ struct AudioFileView: View {
                         item: item,
                         isSelected: false,
                         isActiveDetail: item.id == selectedItemID,
+                        hasMeetingDetail: mode == .meeting && item.id == selectedItemID,
                         isExpanded: expandedRows.contains(item.id.uuidString),
                         showsSelection: false,
                         onToggleSelection: {},
                         onSelectItem: { select(itemID: item.id) },
                         onTranscribe: { retry(item) },
+                        onRetryMissing: { retryMissing(item) },
+                        isQueueRunning: queue.isRunning,
                         onToggleExpanded: {
                             select(itemID: item.id)
                             toggleExpanded(item.id.uuidString)
@@ -525,19 +577,27 @@ struct AudioFileView: View {
         let ordered = scanner.entries.map(\.url).filter { chosen.contains($0) }
         let finalOrder = ordered.isEmpty ? urls : ordered
 
-        // "Transcrever de novo" no mesmo arquivo: o item da rodada anterior sai
-        // da fila antes, senão o vínculo abaixo o deixa órfão e ele reaparece
-        // como linha fantasma na aba "Anexados".
+        // Preserva a proteção individual mesmo se o lote contiver uma mistura
+        // de arquivos locais e sincronizáveis. Agrupa trechos sem reordenar.
+        let previousLocal = Set(queue.items.filter(\.localOnly).map(\.id))
+        let jobs = finalOrder.map { url in
+            let previous = jobsByURL[url].map { previousLocal.contains($0) } ?? false
+            return (url, Self.keepLocal(preference: filesLocalOnly, previous: previous))
+        }
         for url in finalOrder {
             if let previous = jobsByURL[url] { queue.remove(itemID: previous) }
         }
 
-        let ids = queue.enqueue(urls: finalOrder, mode: mode, numSpeakers: numSpeakersHint)
-        // Guarda o vínculo para a linha da pasta mostrar progresso e texto sem
-        // o arquivo aparecer duplicado na aba "Anexados".
-        for (url, id) in zip(finalOrder, ids) {
-            jobsByURL[url] = id
-            expandedRows.insert(url.path)
+        var pending = jobs[...]
+        while let first = pending.first {
+            let batch = pending.prefix { $0.1 == first.1 }
+            let urls = batch.map { $0.0 }
+            let ids = queue.enqueue(urls: urls, mode: mode, numSpeakers: numSpeakersHint, localOnly: first.1)
+            for (url, id) in zip(urls, ids) {
+                jobsByURL[url] = id
+                expandedRows.insert(url.path)
+            }
+            pending = pending.dropFirst(batch.count)
         }
         selectedRecent.subtract(chosen)
     }
@@ -603,7 +663,7 @@ struct AudioFileView: View {
     private func enqueue(urls: [URL]) {
         guard !urls.isEmpty else { return }
         source = .attached
-        let ids = queue.enqueue(urls: urls, mode: mode, numSpeakers: numSpeakersHint)
+        let ids = queue.enqueue(urls: urls, mode: mode, numSpeakers: numSpeakersHint, localOnly: filesLocalOnly)
         // Foca o primeiro item novo para o detalhe não continuar preso num
         // resultado antigo enquanto o lote roda.
         if let first = ids.first {
@@ -641,12 +701,12 @@ private struct AudioFileHeader: View {
     var body: some View {
         ZSPageHeader(
             title: "Transcrever arquivo de áudio",
-            subtitle: "Importe arquivos longos, áudios de WhatsApp e reuniões sem enviar nada para a nuvem.",
+            subtitle: "O áudio de arquivos e reuniões é processado neste Mac. A sincronização do histórico inclui apenas o texto e seus dados de identificação.",
             systemImage: "waveform.badge.plus",
             tone: .accent
         ) {
             VStack(alignment: .trailing, spacing: 6) {
-                ZSStatusChip(text: "Local", tone: .success, systemImage: "lock.fill")
+                ZSStatusChip(text: "Áudio local", tone: .success, systemImage: "lock.fill")
                 Text("WAV · MP3 · M4A · FLAC · OPUS")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -807,6 +867,7 @@ private struct AudioFileResultView: View {
     let currentRecordID: UUID?
     let appState: AppState
     @ObservedObject var speakerPlayer: SpeakerAudioPlayer
+    let onRetryMissing: () -> Void
     let onTranscribeAnother: () -> Void
 
     var body: some View {
@@ -830,6 +891,19 @@ private struct AudioFileResultView: View {
                 }
             }
 
+            if !result.failedSegments.isEmpty {
+                let intervals = result.failedSegments.map { interval in
+                    "\(AudioFileTranscriber.formatTimestamp(interval.lowerBound)) a \(AudioFileTranscriber.formatTimestamp(interval.upperBound))"
+                }.joined(separator: ", ")
+                Label("Transcrição parcial. Faltou transcrever de \(intervals).", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(ZSDesign.warningAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+                if result.meetingRecovery != nil {
+                    Button("Repetir apenas os trechos que falharam", action: onRetryMissing)
+                        .disabled(appState.fileQueue.isRunning)
+                }
+            }
+
             if let segments = result.segments, !segments.isEmpty {
                 SpeakersPanel(
                     result: result,
@@ -844,7 +918,7 @@ private struct AudioFileResultView: View {
             HStack(spacing: 8) {
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(exportedText(for: result, speakerNames: speakerNames), forType: .string)
+                    NSPasteboard.general.setString(result.exportedText(speakerNames: speakerNames), forType: .string)
                 } label: {
                     Label("Copiar", systemImage: "doc.on.doc")
                 }
@@ -857,7 +931,7 @@ private struct AudioFileResultView: View {
 
                 if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
-                        let sourceText = exportedText(for: result, speakerNames: speakerNames)
+                        let sourceText = result.exportedText(speakerNames: speakerNames)
                         appState.applyPromptToFileText(sourceText, sourceRecordID: currentRecordID)
                     } label: {
                         Label("Aplicar prompt LLM", systemImage: "sparkles")
@@ -887,7 +961,7 @@ private struct AudioFileResultView: View {
         panel.canCreateDirectories = true
 
         if panel.runModal() == .OK, let url = panel.url {
-            try? exportedText(for: result, speakerNames: speakerNames).write(to: url, atomically: true, encoding: .utf8)
+            try? result.exportedText(speakerNames: speakerNames).write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }
@@ -956,7 +1030,7 @@ private struct SpeakerRow: View {
                 if isPlaying {
                     speakerPlayer.stop()
                 } else {
-                    let snippet = SpeakerSnippetBuilder.buildSnippet(
+                    let snippet = result.speakerPreviews[speakerId] ?? SpeakerSnippetBuilder.buildSnippet(
                         samples: result.samples,
                         segments: segments,
                         speakerId: speakerId
@@ -971,6 +1045,7 @@ private struct SpeakerRow: View {
                     .foregroundStyle(colorForSpeaker(speakerId))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isPlaying ? "Parar amostra de voz" : "Ouvir amostra de voz de \(nameBinding.wrappedValue)")
 
             TextField(speakerId, text: nameBinding)
                 .textFieldStyle(.roundedBorder)
@@ -1172,23 +1247,12 @@ private struct DiarizerStatusSection: View {
 
 // MARK: - Helpers compartilhados
 
-/// Texto exportado (Copiar / Baixar) usando os nomes renomeados se houver.
-/// Usado por `AudioFileResultView`.
-private func exportedText(for result: FileTranscriptionResult, speakerNames: [String: String]) -> String {
-    guard let segments = result.segments, !segments.isEmpty else {
-        return result.text
-    }
-    return segments.map { seg in
-        let name = speakerNames[seg.speakerId] ?? seg.speakerId
-        return "\(AudioFileTranscriber.formatTimestamp(seg.startTimeSeconds)) \(name): \(seg.text)"
-    }.joined(separator: "\n\n")
-}
-
 /// Cores estáveis por speakerId (hash-based).
 private func colorForSpeaker(_ speakerId: String) -> Color {
     let palette: [Color] = [.blue, .green, .orange, .purple, .pink, .teal, .red, .indigo]
-    let hash = abs(speakerId.hashValue)
-    return palette[hash % palette.count]
+    // hashValue muda entre execuções. O mesmo interlocutor deve manter a cor.
+    let index = speakerId.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }
+    return palette[index]
 }
 
 
@@ -1269,11 +1333,14 @@ private struct FileRow: View {
     let item: FileTranscriptionQueue.Item?
     let isSelected: Bool
     let isActiveDetail: Bool
+    let hasMeetingDetail: Bool
     let isExpanded: Bool
     let showsSelection: Bool
     let onToggleSelection: () -> Void
     let onSelectItem: () -> Void
     let onTranscribe: () -> Void
+    let onRetryMissing: () -> Void
+    let isQueueRunning: Bool
     let onToggleExpanded: () -> Void
     let onCopyText: (String) -> Void
     let onCancel: () -> Void
@@ -1307,6 +1374,16 @@ private struct FileRow: View {
                     Text(statusLine)
                         .font(.caption)
                         .foregroundStyle(statusColor)
+                    if item?.localOnly == true {
+                        Label("Somente neste Mac", systemImage: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if item?.result?.failedSegments.isEmpty == false {
+                        Label("Transcrição parcial", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ZSDesign.warningAccent)
+                    }
                 }
 
                 Spacer()
@@ -1341,6 +1418,13 @@ private struct FileRow: View {
                 } else if showsSelection {
                     onToggleSelection()
                 }
+            }
+
+            if !hasMeetingDetail, let result = item?.result, !result.failedSegments.isEmpty, result.meetingRecovery != nil {
+                Button("Repetir apenas os trechos que falharam", action: onRetryMissing)
+                    .controlSize(.small)
+                    .disabled(isQueueRunning)
+                    .padding(.bottom, 6)
             }
 
             if isExpanded, let text = item?.result?.text, !text.isEmpty {

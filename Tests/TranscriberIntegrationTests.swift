@@ -204,24 +204,32 @@ struct TranscriberIntegrationTests {
     }
 
     @Test(
-        "silence.wav retorna texto vazio ou muito curto",
+        "silence.wav rejeita ausência de fala ou retorna texto muito curto",
         .timeLimit(.minutes(10))
     )
     func silenceReturnsEmptyOrTrivial() async throws {
         guard !Self.shouldSkip else { return }
 
-        let result = try await transcribeFixture("silence.wav")
-        let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let result = try await transcribeFixture("silence.wav")
+            let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Modelos ASR às vezes alucinam pontuação ou uma única sílaba em silêncio.
-        // Toleramos até 5 caracteres — mais que isso indica alucinação relevante.
-        #expect(
-            trimmed.count <= 5,
-            """
-            Silêncio gerou transcrição longa (\(trimmed.count) chars): "\(result.text)"
-            Esperava <= 5 chars (vazio ou pontuação residual).
-            """
-        )
+            // Modelos ASR às vezes alucinam pontuação ou uma única sílaba em silêncio.
+            // Toleramos até 5 caracteres — mais que isso indica alucinação relevante.
+            #expect(
+                trimmed.count <= 5,
+                """
+                Silêncio gerou transcrição longa (\(trimmed.count) chars): "\(result.text)"
+                Esperava <= 5 chars (vazio ou pontuação residual).
+                """
+            )
+        } catch let error as AudioFileTranscriber.TranscriberError {
+            guard case .transcriptionFailed(let reason) = error,
+                  reason.localizedCaseInsensitiveContains("Nenhuma fala") else {
+                Issue.record("Erro inesperado ao transcrever silence.wav: \(error)")
+                return
+            }
+        }
     }
 
     @Test(

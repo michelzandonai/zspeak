@@ -31,6 +31,11 @@ struct VocabularyBenchmark {
             let current = VocabularyReplacements(entries: scenario.entries)
             let expected = reference.apply(to: scenario.text)
             precondition(current.apply(to: scenario.text) == expected, "Mudança inesperada fora do corpus: \(scenario.name)")
+            let unicode = VocabularyReplacements(entries: scenario.entries, useLatinIndex: false)
+            precondition(
+                current.applyWithMetadata(to: scenario.text) == unicode.applyWithMetadata(to: scenario.text),
+                "Divergência de texto ou ranges: \(scenario.name)"
+            )
             for mode in ["cold", "warm"] {
                 let iterations = mode == "cold" ? 1 : scenario.iterations
                 var baselineTimes: [Double] = []
@@ -70,9 +75,17 @@ struct VocabularyBenchmark {
         var regressions: [[String: Any]] = []
         for row in TextPostProcessingRegressionCorpus.vocabulary {
             let before = VocabularyReplacementReference(entries: row.entries).apply(to: row.input)
-            let after = VocabularyReplacements(entries: row.entries).apply(to: row.input)
+            // O corpus histórico impede partir uma marca combinante no modo
+            // exato. O app atual também aceita a palavra inteira com acento.
+            let after = VocabularyReplacements(
+                entries: row.entries, diacriticInsensitive: false, matchPluralSuffix: false
+            ).apply(to: row.input)
             precondition(before != row.expected && after == row.expected, "Regressão não comprovada: \(row.name)")
-            regressions.append(["name": row.name, "stage": "vocabulary", "input": row.input, "before": before, "after": after, "expected": row.expected])
+            let current = VocabularyReplacements(entries: row.entries).apply(to: row.input)
+            let expectedCurrent = row.name == "combining-mark-boundary" ? "Coffee Coffee" : row.expected
+            precondition(current == expectedCurrent, "Resultado incorreto no perfil do app: \(row.name)")
+            regressions.append(["name": row.name, "stage": "vocabulary", "input": row.input, "before": before,
+                                "after": after, "expected": row.expected, "current": current, "expected_current": expectedCurrent])
         }
         for row in TextPostProcessingRegressionCorpus.numbers {
             let before = PTBRTextNormalizerReference.normalize(row.input)

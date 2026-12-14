@@ -47,7 +47,8 @@ struct LivePreviewBacklogBenchmark {
         let results = PreviewBenchmarkResults()
         let session = CumulativeLiveTranscriptionSession(
             transcribePreview: { samples in results.add(samples); return "trecho" },
-            onUpdate: { _ in results.publish() }
+            onUpdate: { _ in results.publish() },
+            conditionAudio: false
         )
         await session.append(samples)
         let deadline = ContinuousClock.now + .seconds(5)
@@ -61,6 +62,29 @@ struct LivePreviewBacklogBenchmark {
         precondition(snapshot.published, "O backlog deveria terminar publicando um preview")
         precondition(bitExact, "A divisão em commits deve preservar todas as amostras e sua ordem")
         precondition(snapshot.buffers.allSatisfy { $0.count <= 195_200 }, "Inferência além de 12 s + padding")
+        // Verifica também o caminho do app, com o sinal condicionado e as duas
+        // margens. A igualdade com a entrada crua só é válida no caminho acima.
+        let production = PreviewBenchmarkResults()
+        let conditionedSession = CumulativeLiveTranscriptionSession(
+            transcribePreview: { samples in production.add(samples); return "trecho" },
+            onUpdate: { _ in production.publish() }
+        )
+        await conditionedSession.append(samples)
+        let conditionedDeadline = ContinuousClock.now + .seconds(5)
+        while !production.snapshot().published && ContinuousClock.now < conditionedDeadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        _ = try await conditionedSession.finish()
+        let actual = production.snapshot()
+        let leading = CumulativeLiveTranscriptionSession.leadingPaddingSamples
+        let trailing = CumulativeLiveTranscriptionSession.trailingPaddingSamples
+        precondition(actual.published && actual.buffers.count == snapshot.buffers.count)
+        for (raw, processed) in zip(snapshot.buffers, actual.buffers) {
+            let expected = SpeechSignalConditioner.conditionAudioIfEnabled(Array(raw.dropLast(trailing)))
+            precondition(processed.count <= 192_000 + leading + trailing)
+            precondition(processed.prefix(leading).allSatisfy { $0 == 0 } && processed.suffix(trailing).allSatisfy { $0 == 0 })
+            precondition(processed.dropFirst(leading).dropLast(trailing).elementsEqual(expected))
+        }
 
         let iterations = 60
         let referenceTiming = timeSearch(samples: samples, iterations: iterations, bounded: false)
@@ -72,7 +96,8 @@ struct LivePreviewBacklogBenchmark {
             "iterations": iterations,
             "audio_bit_exact": bitExact,
             "reference_first_commit_samples_with_padding": referenceCut + 3_200,
-            "candidate_max_inference_samples_with_padding": snapshot.buffers.map(\.count).max() ?? 0,
+            "candidate_max_inference_samples_with_padding": actual.buffers.map(\.count).max() ?? 0,
+            "conditioned_preview_checked": true,
             "candidate_inference_calls": snapshot.buffers.count,
             "reference_cut_search_ms": referenceTiming.milliseconds,
             "candidate_cut_search_ms": candidateTiming.milliseconds,

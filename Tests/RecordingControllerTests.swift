@@ -6,6 +6,25 @@ import Testing
 @Suite("RecordingController")
 struct RecordingControllerTests {
 
+    @Test("Falha ao preparar o modelo é exibida e desaparece após nova tentativa")
+    func initializationRecoversFromLoadError() async throws {
+        let transcriber = FakeRecordingTranscriber(failFirstAttempt: true)
+        let controller = RecordingController(
+            audioCapture: LiveFakeAudioCapture(), transcriber: transcriber,
+            textInserter: FakeRecordingTextInserter(),
+            microphoneManager: MicrophoneManager(skipBundlePermissionCheck: true)
+        )
+        await controller.initialize()
+        #expect(!controller.isModelReady)
+        let failure = try #require(controller.modelLoadError)
+        #expect(!failure.isEmpty)
+        #expect(controller.errorMessage == failure)
+        await controller.initialize()
+        #expect(controller.isModelReady)
+        #expect(controller.modelLoadError == nil)
+        #expect(controller.errorMessage == nil)
+    }
+
     @Test("initialize só marca modelo pronto depois do warmUp")
     func initializeMarcaModeloProntoDepoisDoWarmUp() async throws {
         let audioCapture = ControlledWarmUpAudioCapture()
@@ -546,6 +565,59 @@ struct RecordingControllerTests {
         #expect(textInserter.insertedTexts.isEmpty)
         #expect(textInserter.copiedTexts == ["texto final"])
         #expect(controller.errorMessage == nil)
+        #expect(controller.lastDeliveryPath == .clipboard)
+        #expect(controller.lastDeliveryLatencyMs != nil)
+    }
+
+    @Test("Medição distingue a cópia de contingência e exclui entregas adiadas pelo modo Prompt")
+    func deliveryMetricsDistinguishFallbackAndDeferredInsertion() async throws {
+        let isolated = TestUserDefaults(prefix: "recording-delivery-metrics")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+        defaults.set("instant", forKey: TextInserter.pasteModeKey)
+        let inserter = RecordingTextInserterSpy()
+        let microphone = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphone.permissionState = .authorized
+        let controller = RecordingController(
+            audioCapture: LiveFakeAudioCapture(), transcriber: LiveFakeTranscriber(),
+            textInserter: inserter, microphoneManager: microphone, userDefaults: defaults
+        )
+        controller.isModelReady = true
+        controller.accessibilityGranted = false
+        controller.shouldRunLivePreview = { false }
+
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain { controller.state == .recording }
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain { controller.state == .idle }
+        #expect(controller.lastDeliveryPath == .clipboardFallback)
+        #expect(controller.lastDeliveryLatencyMs != nil)
+        #expect(inserter.copiedTexts == ["texto final"])
+
+        controller.shouldDeferInsertionAfterTranscription = { true }
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain { controller.state == .recording }
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain { controller.state == .idle }
+        #expect(controller.lastTranscriptionLatencyMs != nil)
+        #expect(controller.lastDeliveryPath == nil)
+        #expect(controller.lastDeliveryLatencyMs == nil)
+        #expect(inserter.copiedTexts == ["texto final"])
+        #expect(inserter.insertedTexts.isEmpty)
+
+        controller.shouldDeferInsertionAfterTranscription = { false }
+        controller.accessibilityGranted = true
+        inserter.insertResult = false
+        inserter.clipboardChangedDuringPaste = true
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain { controller.state == .recording }
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain { controller.state == .idle }
+        #expect(controller.lastDeliveryLatencyMs == nil)
+        #expect(controller.lastDeliveryPath == nil)
+        #expect(inserter.insertedTexts == ["texto final"])
+        #expect(inserter.copiedTexts == ["texto final"])
+        #expect(controller.errorMessage?.contains("área de transferência mudou") == true)
     }
 
     @Test("Polimento automático entrega texto polido quando elegível")
@@ -569,7 +641,8 @@ struct RecordingControllerTests {
         controller.accessibilityGranted = true
         controller.shouldRunLivePreview = { false }
         controller.autoPolishTranscription = { text, _, _, _ in
-            "Polido: \(text)"
+            try? await Task.sleep(for: .milliseconds(40))
+            return "Polido: \(text)"
         }
 
         controller.startRecordingIfIdle()
@@ -578,6 +651,10 @@ struct RecordingControllerTests {
         try await waitUntilOnMain { controller.state == .idle }
 
         #expect(textInserter.insertedTexts == ["Polido: texto final"])
+        #expect(controller.lastDeliveryPath == .pasteEvent)
+        let total = try #require(controller.lastDeliveryLatencyMs)
+        let asr = try #require(controller.lastTranscriptionLatencyMs)
+        #expect(total >= asr + 30)
     }
 
     @Test("Stop encerra live preview via cancelImmediately() sem aguardar inferência bloqueada")
@@ -813,8 +890,17 @@ private actor ControlledWarmUpAudioCapture: AudioCapturing {
 
 private actor FakeRecordingTranscriber: Transcribing {
     private(set) var didInitialize = false
+    private var failFirstAttempt: Bool
+
+    init(failFirstAttempt: Bool = false) {
+        self.failFirstAttempt = failFirstAttempt
+    }
 
     func initialize() async throws {
+        if failFirstAttempt {
+            failFirstAttempt = false
+            throw Transcriber.TranscriberError.notInitialized
+        }
         didInitialize = true
     }
 
@@ -897,13 +983,15 @@ private actor LiveFakeTranscriptionSession: LiveTranscriptionSession {
 
 @MainActor
 private final class RecordingTextInserterSpy: TextInserting {
+    var insertResult = true
+    var clipboardChangedDuringPaste = false
     private(set) var insertedTexts: [String] = []
     private(set) var replacedTexts: [String] = []
     private(set) var copiedTexts: [String] = []
 
     func insert(_ text: String) async -> Bool {
         insertedTexts.append(text)
-        return true
+        return insertResult
     }
 
     func copyToClipboard(_ text: String) {

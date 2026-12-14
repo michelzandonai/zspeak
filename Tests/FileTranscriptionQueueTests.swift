@@ -9,7 +9,7 @@ struct FileTranscriptionQueueTests {
     // MARK: - Helpers
 
     private func makeTmpDir() throws -> URL {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zspeak-queue-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         return tmp
     }
@@ -69,9 +69,70 @@ struct FileTranscriptionQueueTests {
 
     // MARK: - Enfileiramento
 
+    @Test("A opção de guardar só neste Mac acompanha o item, sem contaminar o lote seguinte")
+    func propagatesLocalOnlyPerItem() async throws {
+        let queue = FileTranscriptionQueue()
+        var received: [Bool] = []
+        queue.transcribeHandler = { request, _ in
+            received.append(request.localOnly)
+            return .init(result: self.makeResult(text: "texto", fileName: request.url.lastPathComponent), recordID: nil)
+        }
+        queue.enqueue(urls: [URL(fileURLWithPath: "/privado.wav")], mode: .plain, localOnly: true)
+        queue.enqueue(urls: [URL(fileURLWithPath: "/normal.wav")], mode: .plain)
+        try await waitUntilIdle(queue)
+        #expect(queue.items.map(\.localOnly) == [true, false])
+        #expect(received == [true, false])
+    }
+
+    @Test("Nova tentativa herda privacidade, pula preparo de vozes e compartilha a origem temporária")
+    func retrySharesSourceAndPrivacy() async throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = try makeFile(named: "reuniao.wav", in: dir)
+        let queue = FileTranscriptionQueue()
+        let recovery = MeetingRecovery(
+            audioDigest: Data([1, 2, 3]),
+            missing: [SpeakerSegment(speakerId: "A", startTimeSeconds: 1, endTimeSeconds: 2)],
+            recognized: [TranscribedSegment(speakerId: "B", startTimeSeconds: 0, endTimeSeconds: 1, text: "início")]
+        )
+        var preparations = 0
+        queue.prepareForMode = { _ in preparations += 1 }
+        var received: [Bool] = []
+        queue.transcribeHandler = { request, _ in
+            received.append(request.localOnly)
+            var result = self.makeResult(text: "texto", fileName: source.lastPathComponent)
+            if let retry = request.retryMeeting {
+                #expect(retry.missing == recovery.missing)
+                #expect(FileManager.default.fileExists(atPath: source.path))
+            } else {
+                result.meetingRecovery = recovery
+            }
+            return .init(result: result, recordID: nil)
+        }
+        let ids = queue.enqueue(urls: [source], mode: .meeting, ownsSourceFiles: true, localOnly: true)
+        try await waitUntilIdle(queue)
+        let retryID = try #require(queue.retryMissingSegments(itemID: ids[0], localOnly: false))
+        queue.clearFinished()
+        #expect(FileManager.default.fileExists(atPath: source.path))
+        try await waitUntilIdle(queue)
+        #expect(queue.item(id: retryID)?.status == .done)
+        #expect(received == [true, true])
+        #expect(preparations == 1)
+        #expect(queue.retryMissingSegments(itemID: retryID, localOnly: false) == nil)
+        // Uma repetição completa usa a mesma origem e a mesma proteção.
+        queue.enqueue(urls: [source], mode: .plain)
+        queue.clearFinished()
+        #expect(FileManager.default.fileExists(atPath: source.path))
+        try await waitUntilIdle(queue)
+        #expect(received == [true, true, true])
+        queue.clearFinished()
+        #expect(!FileManager.default.fileExists(atPath: source.path))
+    }
+
     @Test("Arquivo com extensão não suportada entra como falha visível")
     func unsupportedFileBecomesFailedItem() throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
 
         let txt = try makeFile(named: "notas.txt", in: dir)
@@ -88,6 +149,7 @@ struct FileTranscriptionQueueTests {
     @Test("Lote roda em série, na ordem, e conclui todos os itens")
     func processesBatchInOrder() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         let recorder = OrderRecorder()
         installEchoHandler(on: queue, recorder: recorder)
@@ -105,6 +167,7 @@ struct FileTranscriptionQueueTests {
     @Test("Texto consolidado traz o nome de cada arquivo e ignora não concluídos")
     func combinedTextIncludesFileNames() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         installEchoHandler(on: queue, recorder: OrderRecorder())
 
@@ -123,6 +186,7 @@ struct FileTranscriptionQueueTests {
     @Test("Falha do handler vira item .failed com a mensagem do erro")
     func handlerErrorMarksItemFailed() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         queue.transcribeHandler = { _, _ in
             throw AudioFileTranscriber.TranscriberError.emptyAudio
@@ -139,6 +203,7 @@ struct FileTranscriptionQueueTests {
     @Test("onQueueFinished reporta os IDs concluídos e a contagem de falhas")
     func reportsFinishedCounts() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         let recorder = OrderRecorder()
         queue.transcribeHandler = { request, _ in
@@ -176,6 +241,7 @@ struct FileTranscriptionQueueTests {
     @Test("Clipboard do lote só considera o que terminou nesta rodada")
     func combinedTextIsScopedToRun() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         installEchoHandler(on: queue, recorder: OrderRecorder())
 
@@ -211,6 +277,7 @@ struct FileTranscriptionQueueTests {
     @Test("prepareForMode roda antes do item de reunião")
     func callsPrepareForMode() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         let recorder = OrderRecorder()
         queue.prepareForMode = { mode in
@@ -242,6 +309,7 @@ struct FileTranscriptionQueueTests {
     @Test("cancelAll marca os pendentes como cancelados")
     func cancelAllMarksPending() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         // Handler que trava até ser cancelado: mantém a fila ocupada no item 1.
         queue.transcribeHandler = { _, _ in
@@ -333,6 +401,7 @@ struct FileTranscriptionQueueTests {
     @Test("clearFinished remove só os itens já finalizados")
     func clearFinishedKeepsPending() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         installEchoHandler(on: queue, recorder: OrderRecorder())
 
@@ -348,6 +417,7 @@ struct FileTranscriptionQueueTests {
     @Test("Transcrever de novo tira o item antigo, sem texto repetido no Copiar tudo")
     func removeDropsFinishedItem() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         installEchoHandler(on: queue, recorder: OrderRecorder())
 
@@ -371,6 +441,7 @@ struct FileTranscriptionQueueTests {
     @Test("Item em execução não é removido pelo remove")
     func removeIgnoresRunningItem() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
 
         // Handler lento o bastante para dar tempo de tentar remover no meio.
@@ -402,6 +473,7 @@ struct FileTranscriptionQueueTests {
     @Test("Arquivo temporário de ingestão é apagado ao sair da fila")
     func removesOwnedSourceFile() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         installEchoHandler(on: queue, recorder: OrderRecorder())
 
@@ -419,6 +491,7 @@ struct FileTranscriptionQueueTests {
     @Test("Arquivo de origem que não é da fila nunca é apagado")
     func keepsUserOwnedSourceFile() async throws {
         let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
         installEchoHandler(on: queue, recorder: OrderRecorder())
 
@@ -443,6 +516,27 @@ struct FileTranscriptionQueueTests {
 
         let meeting = FileTranscriptionQueue.trimmedForStorage(heavy, mode: .meeting)
         #expect(meeting.samples.count == 16_000)
+    }
+
+    @Test("Reuniões longas conservam só a amostra de cada voz e os avisos de perda")
+    func longMeetingRetainsOnlyPlayableSnippets() {
+        let segments = [
+            TranscribedSegment(speakerId: "A", startTimeSeconds: 0, endTimeSeconds: 12, text: "início"),
+            TranscribedSegment(speakerId: "B", startTimeSeconds: 12, endTimeSeconds: 24, text: "fim")
+        ]
+        let samples = [Float](repeating: 0.1, count: 12 * 16_000) + [Float](repeating: 0.2, count: 12 * 16_000)
+        let raw = FileTranscriptionResult(
+            text: "transcrição parcial", segments: segments, sourceFileName: "a.wav",
+            durationSeconds: 24, samples: samples, failedSegments: [10.0...11.0]
+        )
+        let stored = FileTranscriptionQueue.trimmedForStorage(raw, mode: .meeting)
+        #expect(stored.samples.isEmpty)
+        #expect(stored.failedSegments == raw.failedSegments)
+        for speaker in ["A", "B"] {
+            let expected = SpeakerSnippetBuilder.buildSnippet(samples: samples, segments: segments, speakerId: speaker)
+            #expect(stored.speakerPreviews[speaker] == expected)
+            #expect(stored.speakerPreviews[speaker]?.count == 10 * 16_000)
+        }
     }
 
     @Test("Só formatos de ffmpeg entram no prefetch de transcodificação")

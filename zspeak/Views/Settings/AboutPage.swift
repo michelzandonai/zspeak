@@ -46,7 +46,7 @@ struct AboutPage: View {
                         Text("Versão \(appVersion) (\(buildNumber))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        ZSStatusChip(text: "100% local", tone: .success, systemImage: "lock.fill")
+                        ZSStatusChip(text: "Transcrição no Mac", tone: .success, systemImage: "desktopcomputer")
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -67,9 +67,10 @@ struct AboutPage: View {
             }
 
             Section("Privacidade") {
-                LabeledContent("Rede", value: "Sem envio de áudio")
-                LabeledContent("Chaves", value: "Sem API keys")
-                LabeledContent("Modelo", value: "Baixado no Mac")
+                Text("O Mac processa a fala. Com uma conta conectada, o histórico de textos, o vocabulário, os prompts e algumas preferências são sincronizados com a nuvem. Os áudios ficam fora dessa sincronização.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("No ditado remoto, o celular envia o áudio ao Mac pela conexão configurada em Dispositivos e recebe o texto de volta.")
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section {

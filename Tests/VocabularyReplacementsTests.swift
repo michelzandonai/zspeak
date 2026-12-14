@@ -4,6 +4,46 @@ import Testing
 
 @Suite("VocabularyReplacements - fidelidade e passagem única")
 struct VocabularyReplacementsTests {
+    @Test("O índice latino e o plano Unicode preservam texto, acentos, prioridades, plurais e ranges")
+    func indexedMatchesAgreeWithUnicodePlan() {
+        let entries = [
+            VocabularyEntry(term: "merge request", aliases: ["médio request"]),
+            VocabularyEntry(term: "mesclagens", aliases: ["medio requests"]),
+            VocabularyEntry(term: "Codex", aliases: ["códex"]),
+            VocabularyEntry(term: "zspeak", aliases: ["z-speak", "z speak"]),
+            VocabularyEntry(term: "ANT", aliases: ["z"]),
+            VocabularyEntry(term: "Coffee", aliases: ["cafe"]),
+            VocabularyEntry(term: "Colisão", aliases: ["CAFÉ"]),
+            VocabularyEntry(term: "C++", aliases: ["c++"]),
+            VocabularyEntry(term: "Crédito", aliases: ["cartão"]),
+            VocabularyEntry(term: "prévia", aliases: ["preview"]),
+            VocabularyEntry(term: "atalho", aliases: ["tecla"], context: .dev)
+        ]
+        let inputs = [
+            "MÉDIO REQUEST médio requests medio requests. MEDIO REQUESTS.",
+            "Cartão cartao CAFÉ CAFÉs. cafe cafes COdEX, z-speak z speak z!",
+            "préviews previews PREVIEWS café Café café. c++ C++ C++x",
+            "z-speak.dev foo_z-speak foo.cafe www.cafe.com --cafe ./cafe cafe-z cafe",
+            "cafe\u{301} 🧑🏽‍💻 CAFÉ café MÉDIO REQUESTS, `cafe` https://cafe.app",
+            "Алиас CAFÉ. café & c++ — コード. z SPEAK",
+            "tecla TECLAS! cartão? 1cartão cartão2 _cartão cartão_",
+        ]
+        for plural in [true, false] {
+            for categories: Set<VocabularyEntryContext> in [[.global], [.global, .dev]] {
+                let indexed = VocabularyReplacements(entries: entries, categories: categories, matchPluralSuffix: plural)
+                let reference = VocabularyReplacements(
+                    entries: entries, categories: categories, matchPluralSuffix: plural, useLatinIndex: false
+                )
+                for input in inputs {
+                    let current = indexed.applyWithMetadata(to: input)
+                    let expected = reference.applyWithMetadata(to: input)
+                    #expect(current == expected, "Divergência no texto \(input)")
+                    #expect(current.text.utf8.elementsEqual(expected.text.utf8))
+                }
+            }
+        }
+    }
+
     @Test("Corpus reproduz falhas antigas e exige as saídas corrigidas")
     func regressionCorpus() {
         for row in TextPostProcessingRegressionCorpus.vocabulary {

@@ -39,6 +39,138 @@ struct TranscriptionStoreTests {
         )
     }
 
+    @Test("Um índice ausente, corrompido ou incompatível nunca autoriza apagar áudio",
+          arguments: ["", "{", #"{"schemaVersion":999,"records":[]}"#])
+    func protectUntrustedHistory(index: String) throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let isolated = makeDefaults()
+        defer { isolated.cleanup() }
+        let history = dir.appendingPathComponent("history.json")
+        if !index.isEmpty { try Data(index.utf8).write(to: history) }
+        let audio = dir.appendingPathComponent("audio")
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        let wave = audio.appendingPathComponent(UUID().uuidString + ".wav")
+        let bytes = Data([1, 2, 3, 4])
+        try bytes.write(to: wave)
+        for _ in 0..<2 {
+            let store = makeStore(in: dir, defaults: isolated.defaults)
+            #expect(store.requiresRecovery)
+            addRecord(to: store, samples: [0.2])
+            #expect(store.syncableRecords().isEmpty)
+            #expect(try Data(contentsOf: wave) == bytes)
+            #expect((try? Data(contentsOf: history)) == (index.isEmpty ? nil : Data(index.utf8)))
+        }
+    }
+
+    @Test("Uma confirmação antiga não remove textos que entraram durante o diálogo")
+    func retentionPlanRevalidates() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let isolated = makeDefaults(limit: 0, audioLimit: 0)
+        defer { isolated.cleanup() }
+        let store = makeStore(in: dir, defaults: isolated.defaults)
+        for _ in 0..<3 { addRecord(to: store, samples: [0.1]) }
+        let proposal = store.retentionImpact(text: 2, audio: 1)
+        #expect(proposal.textIDs.count == 1)
+        #expect(proposal.audioNames.count == 2)
+        #expect(store.records.count == 3)
+        addRecord(to: store)
+        #expect(!store.confirmRetention(proposal))
+        #expect(store.records.count == 4)
+        #expect(store.confirmRetention(store.retentionImpact(text: 2, audio: 1)))
+        #expect(store.records.count == 2)
+        #expect(store.records.compactMap(\.audioFileName).count == 1)
+        _ = makeStore(in: dir, defaults: isolated.defaults)
+    }
+
+    @Test("O arquivo local e seus derivados não geram entradas ou exclusões na conta")
+    func filePrivacySurvivesReload() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let isolated = makeDefaults()
+        defer { isolated.cleanup() }
+        let store = makeStore(in: dir, defaults: isolated.defaults)
+        let id = store.addRecord(text: "local", modelName: "Teste", duration: 1,
+                                 targetAppName: nil, samples: nil, localOnly: true)
+        _ = store.addRecord(text: "novo", modelName: "Teste", duration: 1,
+                            targetAppName: nil, samples: nil, sourceRecordID: id)
+        let copy = makeStore(in: dir, defaults: isolated.defaults)
+        #expect(copy.records.count == 2)
+        #expect(copy.syncableRecords().isEmpty)
+        for record in copy.records { copy.deleteRecord(record) }
+        #expect(copy.syncableRecords().isEmpty)
+        _ = makeStore(in: dir, defaults: isolated.defaults)
+    }
+
+    @Test("O limite preserva textos, WAVs e exclusões ainda não confirmados mesmo após reiniciar")
+    func pendingChangesSurvivePruning() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let isolated = makeDefaults(limit: 1, audioLimit: 1)
+        defer { isolated.cleanup() }
+        let store = makeStore(in: dir, defaults: isolated.defaults)
+        store.trackPendingUploads = true
+        addRecord(to: store, text: "a", samples: [0.2])
+        let original = try #require(store.records.first)
+        let ancient = store.syncableRecords()
+        addRecord(to: store, text: "b", samples: [0.3])
+        #expect(store.records.count == 2)
+        #expect(store.audioURL(for: original) != nil)
+        let afterRestart = makeStore(in: dir, defaults: isolated.defaults)
+        afterRestart.trackPendingUploads = true
+        #expect(afterRestart.records.count == 2)
+        #expect(afterRestart.audioURL(for: original) != nil)
+        afterRestart.deleteRecord(original)
+        #expect(afterRestart.compactDeletedTombstones(referenceDate: Date().addingTimeInterval(3_000_000)) == 0)
+        _ = afterRestart.applyRemoteRecords(ancient)
+        #expect(afterRestart.recordsByID[original.id] == nil)
+        let deletion = afterRestart.syncableRecords().filter { $0.deletedAt != nil }
+        #expect(deletion.count == 1)
+        afterRestart.confirmUploaded(deletion)
+        #expect(afterRestart.compactDeletedTombstones(referenceDate: Date().addingTimeInterval(3_000_000)) == 1)
+        _ = makeStore(in: dir, defaults: isolated.defaults)
+    }
+
+    @Test("Limite remoto só remove itens após revisão neste computador")
+    func remoteLimitMustBeReviewed() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let isolated = makeDefaults(limit: 0)
+        defer { isolated.cleanup() }
+        let store = makeStore(in: dir, defaults: isolated.defaults)
+        store.records = (0...200).map { i in
+            TranscriptionRecord(id: UUID(), text: String(i), timestamp: Date(), modelName: "Teste",
+                                duration: 1, targetAppName: nil, audioFileName: nil)
+        }
+        store.receiveRemoteRetention(200)
+        #expect(store.pendingRemoteRetention == 200)
+        #expect(store.records.count == 201)
+        #expect(store.retentionLimit == 0)
+        store.dismissRemoteRetention()
+        #expect(store.pendingRemoteRetention == nil)
+        #expect(store.confirmRetention(store.retentionImpact(text: 200)))
+        #expect(store.records.count == 200)
+        _ = makeStore(in: dir, defaults: isolated.defaults)
+    }
+
+    @Test("Falha ao gravar índice não apaga o áudio ao reduzir retenção")
+    func failedWritePreservesAudio() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let isolated = makeDefaults(limit: 1)
+        defer { isolated.cleanup() }
+        let store = makeStore(in: dir, defaults: isolated.defaults)
+        addRecord(to: store, samples: [0.2])
+        let first = try #require(store.records.first)
+        let url = try #require(store.audioURL(for: first))
+        let index = dir.appendingPathComponent("history.json")
+        try FileManager.default.moveItem(at: index, to: dir.appendingPathComponent("original.json"))
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
+        addRecord(to: store, samples: [0.3])
+        #expect(store.audioURL(for: first) == url)
+    }
+
     // MARK: - Testes básicos
 
     @Test("addRecord insere no topo")
@@ -331,6 +463,7 @@ struct TranscriptionStoreTests {
         try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
         let orphanURL = audioDir.appendingPathComponent("\(UUID().uuidString).wav")
         try Data([0x52, 0x49, 0x46, 0x46]).write(to: orphanURL)
+        try Data("[]".utf8).write(to: tmpDir.appendingPathComponent("history.json"))
 
         let store = makeStore(in: tmpDir, defaults: isolated.defaults)
 

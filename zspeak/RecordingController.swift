@@ -43,6 +43,10 @@ final class RecordingController {
     private(set) var recordingIncludesMicrophone = true
     private(set) var isSwitchingAudioSource = false
     private var sourceSelectionRevision = 0
+    var requiresMicrophone: Bool {
+        _ = sourceSelectionRevision
+        return isRecordingOrPreparing ? recordingIncludesMicrophone : (!includesSystemAudio() || includesMicrophone())
+    }
     var recordingSourceLabel: String {
         _ = sourceSelectionRevision
         if isSwitchingAudioSource { return "Trocando fonte…" }
@@ -51,6 +55,7 @@ final class RecordingController {
         return system ? (microphone ? "Computador + microfone" : "Computador") : "Microfone"
     }
     var isModelReady: Bool = false
+    private(set) var modelLoadError: String?
     var lastTranscription: String = ""
     var liveTranscriptionPreview: String = ""
     var lastTranscriptionRecordID: UUID?
@@ -58,6 +63,14 @@ final class RecordingController {
     private(set) var lastCaptureStartLatencyMs: Int?
     /// Latência medida da transcrição ASR no último ditado (ms).
     private(set) var lastTranscriptionLatencyMs: Int?
+    /// Mede o retorno da operação local. O aplicativo de destino não confirma o ⌘V.
+    enum DeliveryPath: String {
+        case pasteEvent = "paste_event"
+        case clipboard
+        case clipboardFallback = "clipboard_fallback"
+    }
+    private(set) var lastDeliveryLatencyMs: Int?
+    private(set) var lastDeliveryPath: DeliveryPath?
     /// Exposto para leitura direta pelo façade — o setter é compartilhado via
     /// `reportError` (`AppState` observa e espelha no `errorMessage` público).
     var errorMessage: String? {
@@ -175,12 +188,19 @@ final class RecordingController {
 
     /// Carrega modelo ASR e deixa o engine em hot window antes de liberar a UI.
     func initialize() async {
+        if let previousError = modelLoadError, errorMessage == previousError {
+            errorMessage = nil
+        }
+        modelLoadError = nil
         do {
             try await transcriber.initialize()
             await warmUpAudioCapture()
             isModelReady = true
         } catch {
-            errorMessage = "Erro ao carregar modelos: \(ErrorMapper.friendlyMessage(for: error))"
+            isModelReady = false
+            let message = "Não foi possível preparar o reconhecimento de voz. \(ErrorMapper.friendlyMessage(for: error))"
+            modelLoadError = message
+            errorMessage = message
         }
     }
 
@@ -354,13 +374,13 @@ final class RecordingController {
         recordingStartedAt = nil
         lastCaptureStartLatencyMs = nil
         errorMessage = nil
-        TextInserter.saveFocusedApp()
+        let tStartRec = CFAbsoluteTimeGetCurrent()
+        PerfSignposter.mark(.hotkey, metadata: ["state": "idle_to_preparing"])
+        TextInserter.captureRecordingTarget()
         liveTranscriptionPreview = ""
         lastLiveText = ""
         let sessionID = UUID()
         recordingSessionID = sessionID
-        let tStartRec = CFAbsoluteTimeGetCurrent()
-        PerfSignposter.mark(.hotkey, metadata: ["state": "idle_to_preparing"])
         logger.info("t=0ms startRecording: estado → preparing")
 
         // Callback @Sendable que faz hop para MainActor e promove preparing → recording.
@@ -420,7 +440,7 @@ final class RecordingController {
                         includesMicrophone: sessionIncludesMicrophone
                     )
                 } catch {
-                    logger.error("startRecording: \(label, privacy: .public) falhou (\(String(describing: error), privacy: .public))\(isLast ? "" : " — tentando próximo candidato", privacy: .public)")
+                    logger.error("startRecording: \(label, privacy: .private) falhou (\(String(describing: error), privacy: .private))\(isLast ? "" : " — tentando próximo candidato", privacy: .public)")
                     if recordingSessionID == sessionID {
                         _ = await audioCapture.stop()
                     }
@@ -441,7 +461,7 @@ final class RecordingController {
                 }
 
                 let elapsed = (CFAbsoluteTimeGetCurrent() - tStartRec) * 1000
-                logger.info("t=\(String(format: "%.0f", elapsed), privacy: .public)ms audioCapture.start OK (\(label, privacy: .public))")
+                logger.info("t=\(String(format: "%.0f", elapsed), privacy: .public)ms audioCapture.start OK (\(label, privacy: .private))")
 
                 // Watchdog: engine subiu, mas o áudio chegou? `onFirstSample`
                 // move .preparing → .recording; sem samples até o prazo, o
@@ -453,7 +473,7 @@ final class RecordingController {
                     return
                 }
                 guard recordingSessionID == sessionID, !Task.isCancelled else { return }
-                logger.error("startRecording: \(label, privacy: .public) iniciou mas não entregou samples em \(Int(Self.firstSampleTimeoutSeconds * 1000), privacy: .public)ms\(isLast ? "" : " — tentando próximo candidato", privacy: .public)")
+                logger.error("startRecording: \(label, privacy: .private) iniciou mas não entregou samples em \(Int(Self.firstSampleTimeoutSeconds * 1000), privacy: .public)ms\(isLast ? "" : " — tentando próximo candidato", privacy: .public)")
                 _ = await audioCapture.stop()
                 await audioCapture.coolDown()
                 if isLast { break }
@@ -521,6 +541,10 @@ final class RecordingController {
     }
 
     private func stopRecording() {
+        let deliveryInterval = PerfSignposter.begin(.stopToDelivery)
+        lastDeliveryLatencyMs = nil
+        lastDeliveryPath = nil
+        lastTranscriptionLatencyMs = nil
         captureMonitoringTask?.cancel()
         captureMonitoringTask = nil
         onRecordingEnded?()
@@ -536,6 +560,10 @@ final class RecordingController {
         state = .processing
 
         Task {
+            var didDeliver = false
+            defer {
+                if !didDeliver { PerfSignposter.discard(deliveryInterval) }
+            }
             do {
                 await taskToStop?.value
                 if recordingSessionID == sessionID {
@@ -588,16 +616,17 @@ final class RecordingController {
                     addBoundaryPadding: true
                 )
 
-                let asrStartedAt = CFAbsoluteTimeGetCurrent()
+                let asrStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 let rawText = try await PerfSignposter.measure(.asrTranscribe, metadata: [
-                    "source": recordingIncludesSystemAudio ? "microphone_and_system" : "microphone",
+                    "source": recordingIncludesSystemAudio ? (recordingIncludesMicrophone ? "microphone_and_system" : "system") : "microphone",
                     "samples_in": "\(samples.count)",
                     "samples_asr": "\(asrSamples.count)",
                     "trimmed_samples": "\(trimResult.removedSampleCount)",
                 ]) {
                     try await transcriber.transcribe(asrSamples, vocabularyScope: vocabularyScope)
                 }
-                lastTranscriptionLatencyMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - asrStartedAt) * 1000).rounded()))
+                let asrNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- asrStartedAt
+                lastTranscriptionLatencyMs = Int((Double(asrNanos) / 1_000_000).rounded())
 
                 // Aplica vocabulário customizado (substituições alias → term) via hook
                 let text = applyVocabularyReplacements?(rawText) ?? rawText
@@ -628,25 +657,39 @@ final class RecordingController {
                     textToDeliver = polished
                 }
 
+                let deliveryPath: DeliveryPath?
                 if shouldDeferInsertion {
-                    // Modo Prompt: não cola a transcrição bruta. Zera o contador
-                    // para o LLM inserir direto o primeiro resultado, sem apagar
-                    // um paste antigo por engano.
-                    TextInserter.resetLastPaste()
+                    deliveryPath = nil
+                    // Só o primeiro resultado do prompt poderá iniciar uma colagem.
+                    TextInserter.deferInitialPaste()
                     logger.info("Modo Prompt ativo: transcrição bruta não será inserida antes da LLM")
                 } else if TextInserter.isClipboardOnlyMode(userDefaults: userDefaults) {
                     // Preferência explícita "Apenas copiar para o clipboard": não simula ⌘V
                     // e não exige permissão de Acessibilidade.
                     textInserter.copyOnly(textToDeliver)
+                    deliveryPath = .clipboard
                 } else if accessibilityGranted {
                     let inserted = await textInserter.insert(textToDeliver)
-                    if !inserted {
+                    if inserted {
+                        deliveryPath = .pasteEvent
+                    } else if textInserter.clipboardChangedDuringPaste {
+                        deliveryPath = nil
+                        errorMessage = "A área de transferência mudou. A transcrição está no histórico."
+                    } else {
+                        deliveryPath = .clipboardFallback
                         textInserter.copyOnly(textToDeliver)
                         errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.pasteFailedCopiedToClipboard)
                     }
                 } else {
                     textInserter.copyOnly(textToDeliver)
+                    deliveryPath = .clipboardFallback
                     errorMessage = "Transcrição copiada para o clipboard. Ative Acessibilidade para colar automaticamente."
+                }
+                if let deliveryPath {
+                    let elapsedMs = PerfSignposter.end(deliveryInterval, metadata: ["path": deliveryPath.rawValue])
+                    didDeliver = true
+                    lastDeliveryPath = deliveryPath
+                    lastDeliveryLatencyMs = Int(elapsedMs.rounded())
                 }
 
                 state = .idle
@@ -709,7 +752,7 @@ final class RecordingController {
                     self.liveAudioPumpTask = pumpTask
                 }
             } catch {
-                logger.error("prepareLiveTranscriptionIfNeeded: streaming ASR indisponível (\(error.localizedDescription, privacy: .public))")
+                logger.error("prepareLiveTranscriptionIfNeeded: streaming ASR indisponível (\(error.localizedDescription, privacy: .private))")
             }
         }
 

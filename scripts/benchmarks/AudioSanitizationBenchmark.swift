@@ -23,6 +23,7 @@ struct AudioSanitizationBenchmark {
                     let sharesBuffer = samples.withUnsafeBufferPointer { input in
                         result.withUnsafeBufferPointer { output in input.baseAddress == output.baseAddress }
                     }
+                    precondition(baseline || sharesBuffer, "PCM válido foi copiado")
                     rows.append([
                         "name": "valid_pcm_sanitization", "audio_seconds": seconds,
                         "baseline": baseline, "trial": trial, "elapsed_ms": elapsed,

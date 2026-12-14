@@ -201,10 +201,9 @@ final class LLMCoordinator {
         )
         let timeoutSeconds = max(0.05, Self.autoPolishTimeoutSeconds)
 
-        let workerTask = Task<String?, Never> { [weak self] in
-            guard let self else { return nil }
+        let workerTask = Task<String?, Never> { [weak self, llmManager] in
             do {
-                let corrected = try await self.llmManager.correct(
+                let corrected = try await llmManager.correct(
                     text: trimmedInput,
                     systemPrompt: effectiveSystemPrompt,
                     maxTokens: maxTokens,
@@ -216,7 +215,7 @@ final class LLMCoordinator {
                     }
                 )
                 if Task.isCancelled { return nil }
-                guard self.llmCorrectionRunID == runID else { return nil }
+                guard let self, self.llmCorrectionRunID == runID else { return nil }
 
                 let finalOutput = self.applyPostProcessing(to: corrected)
                 guard !finalOutput.isEmpty else { return nil }
@@ -244,12 +243,18 @@ final class LLMCoordinator {
             }
         }
 
-        // Propaga cancelamento de `cancelActiveCorrection()` / nova chamada de `applyPromptToLast()`
+        // O cancelamento de uma predição em andamento é cooperativo. Fecha o
+        // canal imediatamente para liberar o ditado mesmo se o modelo demorar.
+        let (stream, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let cancellationHandle = Task<Void, Never> {
             await withTaskCancellationHandler {
-                _ = await workerTask.value
+                if let output = await workerTask.value, !Task.isCancelled {
+                    continuation.yield(output)
+                }
+                continuation.finish()
             } onCancel: {
                 workerTask.cancel()
+                continuation.finish()
             }
         }
         llmCorrectionTask = cancellationHandle
@@ -257,22 +262,23 @@ final class LLMCoordinator {
             try? await Task.sleep(for: .seconds(timeoutSeconds))
             guard !Task.isCancelled else { return }
             guard let self, self.llmCorrectionRunID == runID else { return }
-            workerTask.cancel()
             cancellationHandle.cancel()
             logger.error("autoPolishIfEligible: watchdog disparou após \(timeoutSeconds)s — mantendo texto ASR")
         }
 
-        let polishedOutput = await workerTask.value
+        var iterator = stream.makeAsyncIterator()
+        let polishedOutput = await iterator.next()
+        if Task.isCancelled { cancellationHandle.cancel() }
 
-        if llmCorrectionRunID == runID {
-            isApplyingPrompt = false
-            llmCorrectionRunID = nil
-            llmCorrectionTask = nil
-            llmWatchdogTask?.cancel()
-            llmWatchdogTask = nil
-        }
+        guard llmCorrectionRunID == runID else { return nil }
+        if polishedOutput == nil { lastLLMResult = nil }
+        isApplyingPrompt = false
+        llmCorrectionRunID = nil
+        llmCorrectionTask = nil
+        llmWatchdogTask?.cancel()
+        llmWatchdogTask = nil
 
-        return polishedOutput
+        return Task.isCancelled ? nil : polishedOutput
     }
 
     // MARK: - Aplicação de prompts
@@ -397,6 +403,15 @@ final class LLMCoordinator {
         }
 
         llmCorrectionTask = Task {
+            defer {
+                if llmCorrectionRunID == runID {
+                    isApplyingPrompt = false
+                    llmCorrectionRunID = nil
+                    llmCorrectionTask = nil
+                    llmWatchdogTask?.cancel()
+                    llmWatchdogTask = nil
+                }
+            }
             do {
                 let corrected = try await llmManager.correct(
                     text: originalText,
@@ -417,12 +432,16 @@ final class LLMCoordinator {
                 let trimmed = applyPostProcessing(to: corrected)
                 if !trimmed.isEmpty {
                     let selectedModel = await llmManager.selectedModel
+                    guard !Task.isCancelled, llmCorrectionRunID == runID else { return }
 
                     switch deliveryMode {
                     case .replaceLastPaste:
                         if accessibilityGranted {
                             let replaced = await textInserter.replaceLastPaste(trimmed)
-                            if !replaced {
+                            guard !Task.isCancelled, llmCorrectionRunID == runID else { return }
+                            if !replaced && textInserter.clipboardChangedDuringPaste {
+                                errorMessage = "A área de transferência mudou. A correção está disponível no zspeak."
+                            } else if !replaced {
                                 textInserter.copyToClipboard(trimmed)
                                 errorMessage = "Não foi possível substituir automaticamente no app ativo. Texto corrigido copiado para o clipboard."
                                 logger.warning("applyPromptToLast: replaceLastPaste retornou false — fallback para clipboard")
@@ -456,13 +475,6 @@ final class LLMCoordinator {
                     errorMessage = "Erro ao aplicar prompt: \(friendly)"
                     logger.error("applyPromptToLast falhou: \(error.localizedDescription)")
                 }
-            }
-            if llmCorrectionRunID == runID {
-                isApplyingPrompt = false
-                llmCorrectionRunID = nil
-                llmCorrectionTask = nil
-                llmWatchdogTask?.cancel()
-                llmWatchdogTask = nil
             }
         }
     }

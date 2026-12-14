@@ -459,7 +459,7 @@ actor AudioCapture {
         do {
             try await warmUp(deviceUID: deviceUID)
         } catch {
-            logger.debug("scheduleDebouncedWarmUp: warmUp falhou (\(error.localizedDescription, privacy: .public))")
+            logger.debug("scheduleDebouncedWarmUp: warmUp falhou (\(error.localizedDescription, privacy: .private))")
         }
     }
 
@@ -690,7 +690,7 @@ actor AudioCapture {
                     // NOVO depois do HAL assentar resolve os casos reais
                     // ("mic específico às vezes não capta"); persistindo, o
                     // erro propaga e a orquestração cai para o próximo mic.
-                    logger.error("start: engine falhou (\(String(describing: error), privacy: .public)) — retry único após 250ms")
+                    logger.error("start: engine falhou (\(String(describing: error), privacy: .private)) — retry único após 250ms")
                     engine.stop()
                     engine.removeInputTap()
                     try await Task.sleep(nanoseconds: 250_000_000)
@@ -750,7 +750,7 @@ actor AudioCapture {
         let warmMeta: [String: String] = ["scope": "warmup"]
 
         if let uid = deviceUID {
-            logger.debug("warmUp: trocando default input do HAL para \(uid, privacy: .public)")
+            logger.debug("warmUp: trocando default input do HAL para \(uid, privacy: .private)")
             try overrideSystemDefaultInput(uniqueID: uid, scope: "warmup")
         }
 
@@ -803,7 +803,7 @@ actor AudioCapture {
         hotWindowResolvedDeviceUID = currentResolvedDeviceUID
         lastWarmUpTimestamp = now()
         armIdleCooldownIfNeeded()
-        logger.info("warmUp: hot window ativo para deviceUID=\(deviceUID ?? "system-default", privacy: .public)")
+        logger.info("warmUp: hot window ativo para deviceUID=\(deviceUID ?? "system-default", privacy: .private)")
     }
 
     /// Descarta o engine pré-preparado e restaura o default do sistema.
@@ -853,7 +853,7 @@ actor AudioCapture {
     /// Configura device, instala tap e inicia engine — pode lançar erro
     private func configureAndStartEngine(deviceUID: String?, baseMeta: [String: String] = [:]) throws {
         if let uid = deviceUID {
-            logger.debug("configureAndStartEngine: trocando default input do HAL para \(uid, privacy: .public)")
+            logger.debug("configureAndStartEngine: trocando default input do HAL para \(uid, privacy: .private)")
             try overrideSystemDefaultInput(uniqueID: uid, scope: "start")
         } else {
             logger.debug("configureAndStartEngine: usando system default (deviceUID=nil)")
@@ -907,7 +907,7 @@ actor AudioCapture {
             try engine.setVoiceProcessingEnabled(true)
             logger.info("Voice Processing habilitado no input")
         } catch {
-            logger.error("Voice Processing indisponível: \(error.localizedDescription, privacy: .public)")
+            logger.error("Voice Processing indisponível: \(error.localizedDescription, privacy: .private)")
         }
     }
 
@@ -1235,7 +1235,7 @@ actor AudioCapture {
 
         let deviceID = try findAudioDeviceID(for: uniqueID)
         let current = currentDefaultInputDeviceID()
-        logger.debug("overrideSystemDefaultInput: default atual=\(String(describing: current)) alvo=\(deviceID) uid=\(uniqueID, privacy: .public)")
+        logger.debug("overrideSystemDefaultInput: default atual=\(String(describing: current)) alvo=\(deviceID) uid=\(uniqueID, privacy: .private)")
 
         if let current, current == deviceID {
             // Já é o default — nada a trocar. NÃO limpa `originalDefaultInputDeviceID`:
@@ -1259,7 +1259,7 @@ actor AudioCapture {
             usleep(10_000)
         }
         if currentDefaultInputDeviceID() != deviceID {
-            logger.error("overrideSystemDefaultInput: HAL não refletiu o novo default em 300ms (uid=\(uniqueID, privacy: .public)) — engine pode nascer no device antigo")
+            logger.error("overrideSystemDefaultInput: HAL não refletiu o novo default em 300ms (uid=\(uniqueID, privacy: .private)) — engine pode nascer no device antigo")
         }
 
         logger.debug("overrideSystemDefaultInput: default trocado para deviceID=\(deviceID); original=\(String(describing: current)) salvo para restauração")
@@ -1283,7 +1283,7 @@ actor AudioCapture {
             try setDefaultInputDeviceID(original)
             logger.debug("restoreSystemDefaultInput: restaurado para deviceID=\(original)")
         } catch {
-            logger.error("restoreSystemDefaultInput: falhou restaurar para deviceID=\(original) erro=\(String(describing: error), privacy: .public)")
+            logger.error("restoreSystemDefaultInput: falhou restaurar para deviceID=\(original) erro=\(String(describing: error), privacy: .private)")
         }
     }
 
@@ -1372,7 +1372,7 @@ actor AudioCapture {
 
         // Miss: loga o uid alvo + todos os uids disponíveis no Core Audio
         // para identificar instantaneamente mismatch entre AVFoundation e Core Audio
-        logger.error("findAudioDeviceID: uid alvo '\(uniqueID, privacy: .public)' NÃO encontrado. UIDs do Core Audio: \(allFoundUIDs.joined(separator: ", "), privacy: .public)")
+        logger.error("findAudioDeviceID: uid alvo '\(uniqueID, privacy: .private)' NÃO encontrado. UIDs do Core Audio: \(allFoundUIDs.joined(separator: ", "), privacy: .private)")
         throw AudioCaptureError.coreAudioDeviceNotFound(uid: uniqueID)
     }
 }

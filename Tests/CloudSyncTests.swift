@@ -274,6 +274,8 @@ struct CloudSyncTests {
             targetAppName: "Xcode",
             samples: [0.1, -0.1, 0.2]
         )
+        let privateID = transStore.addRecord(text: "Somente nesta conta e neste Mac", modelName: "Teste",
+            duration: 1, targetAppName: nil, samples: [0.1], localOnly: true)
         let localRecord = try #require(transStore.records.first { $0.id == localID })
         let wavURL = try #require(transStore.audioURL(for: localRecord))
         #expect(FileManager.default.fileExists(atPath: wavURL.path))
@@ -291,6 +293,16 @@ struct CloudSyncTests {
         #expect(transStore.records.isEmpty)
         let pushedB = await mockClient.vocab(for: "tok-mac-b")
         #expect(pushedB.isEmpty)
+
+        await manager.logout()
+        try await manager.login(email: userA.email, password: "Password123")
+        #expect(manager.lastSyncSucceeded)
+        let restored = try #require(transStore.recordsByID[localID])
+        #expect(transStore.audioURL(for: restored) == wavURL)
+        #expect(transStore.recordsByID[privateID]?.localOnly == true)
+        #expect(!transStore.syncableRecords().contains { $0.id == privateID.uuidString.lowercased() })
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(!files.contains { $0.hasPrefix("pending-") })
     }
 
     @Test("Em 401 (sessão expirada), nunca apaga histórico, vocabulário, prompts ou WAVs locais")
@@ -417,6 +429,7 @@ struct CloudSyncTests {
             userDefaults: defaults,
             appSupportDirectory: dir,
             periodicPullInterval: 0,
+            debounceIntervalSeconds: 0.10,
             observeSystemEvents: false
         )
         manager.attach(
@@ -466,6 +479,26 @@ struct CloudSyncTests {
         #expect(pushedTrans.contains { $0.id == firstID.uuidString.lowercased() })
         #expect(pushedTrans.contains { $0.id == secondID.uuidString.lowercased() })
         #expect(await mockClient.getPullCallCount() >= 2)
+
+        await mockClient.setPushDelayMs(0)
+        await mockClient.rejectNextPush()
+        let priorCursor = accountStore.syncCursor
+        let beforeRejection = await mockClient.getPushCallCount()
+        let otherID = transStore.addRecord(text: "Envio automático", modelName: "Teste",
+                                          duration: 1, targetAppName: nil, samples: nil)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await mockClient.getPushCallCount() == beforeRejection && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        while manager.isSyncing && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await mockClient.getPushCallCount() == beforeRejection + 1)
+        #expect(!manager.lastSyncSucceeded)
+        #expect(accountStore.syncCursor == priorCursor)
+        #expect(await manager.syncNow(userInitiated: true))
+        let retried = await mockClient.transcriptions(for: "tok-resync")
+        #expect(retried.contains { $0.id == otherID.uuidString.lowercased() })
     }
 
     @Test("Preferências usam dirty-flag: sobem no 1º registro, não fazem push no boot e sobem só quando alteradas")
@@ -883,6 +916,8 @@ private actor MockMacCloudSyncClient: MacCloudSyncClientProtocol {
     private var emailByToken: [String: String] = [:]
     private var nextPullError: MacCloudAPIError?
     private var pushDelayMs: Int = 0
+    private var rejectPush = false
+    func rejectNextPush() { rejectPush = true }
     private var paginatedPullPages: [MacCloudSyncPullResponse]?
     private var paginatedPullIndex: Int = 0
     private var recordedPullCursors: [String?] = []
@@ -1022,6 +1057,15 @@ private actor MockMacCloudSyncClient: MacCloudSyncClientProtocol {
             try? await Task.sleep(for: .milliseconds(pushDelayMs))
         }
         pushCallCount += 1
+        if rejectPush {
+            rejectPush = false
+            return MacCloudSyncPushResponse(
+                ok: true, serverTime: "2026-11-30T12:00:01.000Z",
+                applied: MacCloudSyncPushApplied(vocabulary: 0, transcriptions: 0, correctionPrompts: 0,
+                                                 preferences: false, skippedCrossTenant: 1),
+                rekeyedVocabularyIds: nil
+            )
+        }
         lastPushedPreferences = payload.preferences
         guard let email = emailByToken[token], var item = accountsByEmail[email] else {
             throw MacCloudAPIError.unauthenticated
@@ -1056,5 +1100,29 @@ private actor MockMacCloudSyncClient: MacCloudSyncClientProtocol {
             ),
             rekeyedVocabularyIds: nil
         )
+    }
+}
+
+@Suite("Envio de alterações do Mac")
+struct MacPushBatchTests {
+    @Test("Limite em bytes, caracteres escapados, ordem, preferências e aceite parcial")
+    func batchBytes() throws {
+        let prompts = (0..<12).map { i in
+            MacCloudPromptDTO(id: String(i), name: "teste", systemPrompt: String(repeating: "ç\"🦀", count: 32),
+                              isActive: true, updatedAt: "2026-01-01T00:00:00Z", deletedAt: nil)
+        }
+        let prefs = MacCloudPreferencesDTO(values: ["test": .int(1)], updatedAt: "2026-01-01T00:00:01Z")
+        let request = MacCloudSyncPushRequest(correctionPrompts: prompts, preferences: prefs)
+        let batches = try request.batches(maxBytes: 1024)
+        #expect(batches.count > 1)
+        #expect(batches.flatMap(\.correctionPrompts) == prompts)
+        #expect(batches.compactMap(\.preferences) == [prefs])
+        for batch in batches { #expect(try JSONEncoder().encode(batch).count <= 1024) }
+        #expect(throws: MacCloudAPIError.self) { try request.batches(maxBytes: 100) }
+        let partial = MacCloudSyncPushResponse(
+            ok: true, serverTime: "", applied: MacCloudSyncPushApplied(
+                vocabulary: 0, transcriptions: 0, correctionPrompts: prompts.count - 1,
+                preferences: true, skippedCrossTenant: 1), rekeyedVocabularyIds: nil)
+        #expect(!request.confirmed(by: partial))
     }
 }

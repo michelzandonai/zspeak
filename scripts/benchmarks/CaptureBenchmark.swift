@@ -86,7 +86,7 @@ struct CaptureBenchmark {
 
     static func mixing(seconds: Int, trial: Int) -> [String: Any] {
         let origin = 10.0
-        let mixer = AudioTimelineMixer(origin: origin)
+        let mixer = AudioTimelineMixer(origin: origin, sourceGain: 1, softClipOnSum: true)
         let emitter = LiveSampleEmitter(chunkSampleCount: 4_000)
         let counter = SampleCounter()
         emitter.reset { counter.add($0) }
@@ -109,8 +109,8 @@ struct CaptureBenchmark {
         emitter.append(final.remainingLiveSamples)
         emitter.flush()
         precondition(final.samples.count == seconds * 16_000 && counter.count == final.samples.count, "Perda/duplicação no áudio final ou ao vivo")
-        precondition(counter.sum == Double(final.samples.count) * 0.25, "Emissão alterou o sinal")
-        precondition(final.samples.allSatisfy { $0 == 0.25 }, "Mistura alterou o sinal")
+        precondition(counter.sum == Double(final.samples.count) * 0.5, "Emissão alterou o sinal")
+        precondition(final.samples.allSatisfy { $0 == 0.5 }, "Mistura alterou o sinal")
         var result = row("mixed_two_sources", trial: trial, start: start, seconds: Double(seconds), timings: timings, samples: final.samples.count)
         result["stop_ms"] = stopMilliseconds
         if CommandLine.arguments.contains("--check") {

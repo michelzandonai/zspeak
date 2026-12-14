@@ -54,18 +54,12 @@ struct HistoryView: View {
         var title: String {
             switch self {
             case .all: return "Todas"
-            case .local: return "Mac (Local)"
+            case .local: return "Computador"
             case .mobile: return "Mobile"
             case .file: return "Arquivos"
             }
         }
     }
-
-    /// Limites de retenção desacoplados — mesmas chaves lidas pelo TranscriptionStore.
-    @AppStorage(TranscriptionStoreRetention.limitKey)
-    private var retentionLimit: Int = TranscriptionStoreRetention.defaultLimit
-    @AppStorage(TranscriptionStoreRetention.audioLimitKey)
-    private var audioRetentionLimit: Int = TranscriptionStoreRetention.defaultAudioLimit
 
     private let pageSize: Int = 50
 
@@ -129,17 +123,9 @@ struct HistoryView: View {
         }
     }
 
-    /// Registros paginados após filtro.
-    private var visibleRecords: [TranscriptionRecord] {
-        let all = filteredRecords
-        let limit = min(visibleCount, all.count)
-        return Array(all.prefix(limit))
-    }
-
-    /// Agrupa os records visíveis nos buckets de data, preservando ordem interna.
-    private var groupedVisibleRecords: [(group: DateGroup, records: [TranscriptionRecord])] {
+    private func groupedVisibleRecords(_ filtered: [TranscriptionRecord]) -> [(group: DateGroup, records: [TranscriptionRecord])] {
         var buckets: [DateGroup: [TranscriptionRecord]] = [:]
-        for r in visibleRecords {
+        for r in filtered.prefix(visibleCount) {
             buckets[DateGroup.classify(r.timestamp), default: []].append(r)
         }
         return DateGroup.allCases.compactMap { g in
@@ -152,7 +138,15 @@ struct HistoryView: View {
 
     var body: some View {
         Form {
-            if store.records.isEmpty {
+            if store.requiresRecovery {
+                Section {
+                    Label("Histórico protegido", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Text("Não foi possível abrir o índice. Os arquivos foram preservados. Novos textos ficam apenas nesta sessão. Copie-os antes de fechar o app e recupere o índice antes de reabrir.")
+                    Button("Abrir pasta do histórico") { NSWorkspace.shared.open(store.historyDirectory) }
+                }
+            }
+            if store.records.isEmpty && !store.requiresRecovery {
                 emptyState
             } else {
                 statsSection
@@ -190,14 +184,15 @@ struct HistoryView: View {
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
 
-                let filteredTotal = filteredRecords.count
+                let filtered = filteredRecords
+                let filteredTotal = filtered.count
 
                 if filteredTotal == 0 {
                     Section {
                         ContentUnavailableView.search(text: searchText)
                     }
                 } else {
-                    ForEach(groupedVisibleRecords, id: \.group.id) { bucket in
+                    ForEach(groupedVisibleRecords(filtered), id: \.group.id) { bucket in
                         Section {
                             ForEach(bucket.records) { record in
                                 recordRow(record)
@@ -216,7 +211,7 @@ struct HistoryView: View {
                 }
             }
 
-            retentionSection
+            HistoryRetentionSection(store: store)
         }
         .formStyle(.grouped)
         .zsAppSurface()
@@ -230,6 +225,7 @@ struct HistoryView: View {
                 visibleCount = max(pageSize, newCount)
             }
         }
+        .onChange(of: originFilter) { _, _ in visibleCount = pageSize }
         .onChange(of: searchText) { _, _ in
             // Reset paginação ao mudar busca; hover e expansão seguem vivos.
             visibleCount = pageSize
@@ -285,41 +281,6 @@ struct HistoryView: View {
                 "Cada transcrição ficará salva aqui com áudio e metadados."
             )
         )
-    }
-
-    // MARK: - Retenção
-
-    /// Seleção do limite de retenção. Reduzir o limite apaga imediatamente os
-    /// registros (e WAVs) mais antigos que excedem o novo valor.
-    @ViewBuilder
-    private var retentionSection: some View {
-        Section {
-            Picker(selection: $retentionLimit) {
-                ForEach(TranscriptionStoreRetention.options, id: \.self) { limit in
-                    Text(TranscriptionStoreRetention.label(for: limit)).tag(limit)
-                }
-            } label: {
-                ZSRowLabel("Manter histórico de texto", systemImage: "internaldrive.fill", color: .gray)
-            }
-            .onChange(of: retentionLimit) { _, _ in
-                store.applyRetentionLimit()
-            }
-
-            Picker(selection: $audioRetentionLimit) {
-                ForEach(TranscriptionStoreRetention.audioOptions, id: \.self) { limit in
-                    Text(TranscriptionStoreRetention.audioLabel(for: limit)).tag(limit)
-                }
-            } label: {
-                ZSRowLabel("Manter áudios WAV", systemImage: "waveform.circle.fill", color: .purple)
-            }
-            .onChange(of: audioRetentionLimit) { _, _ in
-                store.applyRetentionLimit()
-            }
-        } header: {
-            Text("Retenção")
-        } footer: {
-            Text("Os registros de texto permanecem pesquisáveis mesmo depois que os WAVs mais antigos são rotacionados para economizar disco.")
-        }
     }
 
     // MARK: - Resumo
@@ -944,5 +905,71 @@ private struct PromoteToBenchmarkSheet: View {
         .formStyle(.grouped)
         .zsAppSurface()
         .frame(width: 480, height: 420)
+    }
+}
+
+/// Mantém a seleção anterior até haver confirmação dos itens que sairão do Mac.
+struct HistoryRetentionSection: View {
+    let store: TranscriptionStore?
+    var inGeneral = false
+    @AppStorage(TranscriptionStoreRetention.limitKey) private var texts = TranscriptionStoreRetention.defaultLimit
+    @AppStorage(TranscriptionStoreRetention.audioLimitKey) private var audio = TranscriptionStoreRetention.defaultAudioLimit
+    @State private var pending: TranscriptionStore.RetentionChange?
+    @State private var historyChanged = false
+
+    var body: some View {
+        Section {
+            Picker(selection: Binding(get: { texts }, set: { propose(text: $0) })) {
+                ForEach(TranscriptionStoreRetention.options, id: \.self) { value in
+                    Text(TranscriptionStoreRetention.label(for: value)).tag(value)
+                }
+            } label: {
+                ZSRowLabel(inGeneral ? "Histórico de texto" : "Manter histórico de texto",
+                           systemImage: inGeneral ? "text.bubble.fill" : "internaldrive.fill",
+                           color: inGeneral ? .cyan : .gray)
+            }
+            Picker(selection: Binding(get: { audio }, set: { propose(audio: $0) })) {
+                ForEach(TranscriptionStoreRetention.audioOptions, id: \.self) { value in
+                    Text(TranscriptionStoreRetention.audioLabel(for: value)).tag(value)
+                }
+            } label: {
+                ZSRowLabel(inGeneral ? "Áudios WAV salvos" : "Manter áudios WAV",
+                           systemImage: "waveform.circle.fill", color: .purple)
+            }
+            if let limit = store?.pendingRemoteRetention {
+                Text("Outro aparelho alterou o limite para \(limit) textos. O histórico deste Mac foi mantido.")
+                HStack {
+                    Button("Revisar alteração") { propose(text: limit) }
+                    Button("Manter limite atual") { store?.dismissRemoteRetention() }
+                }
+            }
+            if historyChanged {
+                Text("O histórico mudou. Escolha o limite novamente para revisar os itens afetados.")
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text(inGeneral ? "Retenção e armazenamento" : "Retenção")
+        } footer: {
+            Text("Reduzir o histórico de texto também remove os áudios associados. O limite de áudio preserva os textos.")
+        }
+        .disabled(store == nil || store?.requiresRecovery == true)
+        .alert("Reduzir o histórico deste Mac?", isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }
+        ), presenting: pending) { choice in
+            Button("Cancelar", role: .cancel) {}
+            Button("Apagar itens", role: .destructive) {
+                historyChanged = store?.confirmRetention(choice) != true
+            }
+        } message: { choice in
+            Text("Serão removidos \(choice.textIDs.count) registros de texto e \(choice.audioNames.count) arquivos de áudio deste Mac. A remoção não pode ser desfeita.")
+        }
+    }
+
+    private func propose(text: Int? = nil, audio: Int? = nil) {
+        guard let store else { return }
+        historyChanged = false
+        let choice = store.retentionImpact(text: text, audio: audio)
+        if choice.requiresConfirmation { pending = choice }
+        else { store.confirmRetention(choice) }
     }
 }

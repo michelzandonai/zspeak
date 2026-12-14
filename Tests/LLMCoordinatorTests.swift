@@ -99,6 +99,15 @@ struct LLMCoordinatorTests {
         // Como replaceLastPaste retornou false, houve fallback para clipboard + errorMessage visível
         #expect(fakeInserter.copiedTexts == ["Vamos ajustar o zspeak."])
         #expect(coordinator.errorMessage?.contains("clipboard") == true)
+
+        // Se alguém copiou outra coisa durante o ⌘V, preserve essa cópia.
+        fakeInserter.clipboardChangedDuringPaste = true
+        coordinator.applyPromptToLast(prompt)
+        try await waitUntilOnMain { !coordinator.isApplyingPrompt }
+        #expect(fakeInserter.replaceCalls.count == 2)
+        #expect(fakeInserter.copiedTexts.count == 1)
+        #expect(coordinator.errorMessage?.contains("área de transferência mudou") == true)
+        #expect(coordinator.lastLLMResult == "Vamos ajustar o zspeak.")
     }
 
     @Test("llmCorrectionEnabled é desligado por padrão e polimento automático só dispara em ditados longos >= 15s")
@@ -134,6 +143,33 @@ struct LLMCoordinatorTests {
             duration: 18.5
         )
         #expect(longResult == "Texto longo polido.")
+    }
+
+    @Test("O prazo libera o ditado mesmo quando o modelo ignora o cancelamento e termina depois")
+    func autoPolishReleasesEvenWhenTheModelIgnoresCancellation() async throws {
+        let isolated = TestUserDefaults(prefix: "com.zspeak.tests.llmcoord.delayed")
+        let originalTimeout = LLMCoordinator.autoPolishTimeoutSeconds
+        defer {
+            LLMCoordinator.autoPolishTimeoutSeconds = originalTimeout
+            isolated.cleanup()
+        }
+        LLMCoordinator.autoPolishTimeoutSeconds = 0.08
+        let model = StubLLMCorrector(output: "resultado atrasado", ignoresCancellation: true)
+        let coordinator = LLMCoordinator(
+            llmManager: model, textInserter: SpyTextInserter(replaceResult: true), userDefaults: isolated.defaults
+        )
+        coordinator.llmCorrectionEnabled = true
+        coordinator.activePromptProvider = { CorrectionPrompt(name: "Clareza", systemPrompt: "Revisar.", isActive: true) }
+        var persisted: [String] = []
+        coordinator.persistLLMResult = { text, _, _, _ in persisted.append(text) }
+        let start = ContinuousClock.now
+        let output = await coordinator.autoPolishIfEligible(text: "fala de teste", duration: 20)
+        #expect(output == nil)
+        #expect(start.duration(to: .now) < .milliseconds(600))
+        #expect(!coordinator.isApplyingPrompt)
+        try await waitUntil(timeout: .seconds(3)) { await model.didComplete }
+        #expect(persisted.isEmpty)
+        #expect(coordinator.lastLLMResult == nil)
     }
 
     @Test("autoPolishIfEligible respeita timeout do watchdog e cancelamento concorrente via cancelActiveCorrection")
@@ -193,6 +229,7 @@ struct LLMCoordinatorTests {
 
 @MainActor
 private final class SpyTextInserter: TextInserting {
+    var clipboardChangedDuringPaste = false
     let replaceResult: Bool
     var insertedTexts: [String] = []
     var copiedTexts: [String] = []
@@ -224,11 +261,14 @@ private actor StubLLMCorrector: LLMCorrecting {
     var selectedModel: LLMModelOption = .defaultModel
     private let output: String
     private let delay: Duration?
+    private let ignoresCancellation: Bool
+    private(set) var didComplete = false
     private var capturedSystemPrompt: String?
 
-    init(output: String, delay: Duration? = nil) {
+    init(output: String, delay: Duration? = nil, ignoresCancellation: Bool = false) {
         self.output = output
         self.delay = delay
+        self.ignoresCancellation = ignoresCancellation
     }
 
     func lastSystemPrompt() -> String? { capturedSystemPrompt }
@@ -250,10 +290,16 @@ private actor StubLLMCorrector: LLMCorrecting {
         onPartial: (@Sendable (String) -> Void)?
     ) async throws -> String {
         capturedSystemPrompt = systemPrompt
+        if ignoresCancellation {
+            await Task.detached {
+                try? await Task.sleep(for: .seconds(1))
+            }.value
+        }
         if let delay {
             try await Task.sleep(for: delay)
         }
         onPartial?(output)
+        didComplete = true
         return output
     }
 

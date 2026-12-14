@@ -51,6 +51,8 @@ struct BenchmarkView: View {
     // MARK: - Filtros
     @State private var showOnlyHighError = false
     @State private var showOnlyReviewed = false
+    // Editar não deve salvar o texto pela metade nem fazer a linha sumir sob um filtro.
+    @State private var referenceDrafts: [UUID: String] = [:]
 
     init(
         appState: AppState,
@@ -64,27 +66,17 @@ struct BenchmarkView: View {
         _isLoadingFixtures = State(initialValue: initialIsLoadingFixtures)
     }
 
-    /// Fixtures visíveis após aplicar filtros (revisadas e alto erro > 10% WER).
-    private var visibleFixtures: [(offset: Int, element: BenchmarkFixture)] {
-        let all = Array(store.fixtures.enumerated())
-        return all
-            .filter { _, fixture in
-                if showOnlyReviewed && !store.isReviewed(fixture) {
-                    return false
-                }
-                if showOnlyHighError {
-                    guard let result = fixture.lastResult else { return false }
-                    let errorRate = result.wordErrorRate ?? (1 - result.accuracyScore)
-                    return errorRate > 0.1
-                }
-                return true
-            }
-            .map { ($0.offset, $0.element) }
+    private var visibleFixtures: [BenchmarkFixture] {
+        store.visibleFixtures(onlyReviewed: showOnlyReviewed, highErrorOnly: showOnlyHighError)
     }
 
-    /// Métricas agregadas sobre fixtures com `lastResult` não-nil.
+    private var runnableFixtures: [BenchmarkFixture] {
+        visibleFixtures.filter { referenceDrafts[$0.id] == nil }
+    }
+
     private var aggregateMetrics: AggregateMetrics? {
-        let evaluated = store.fixtures.compactMap { $0.lastResult }
+        let scored = store.scoredFixtures(in: visibleFixtures, editing: Set(referenceDrafts.keys))
+        let evaluated = scored.compactMap(\.lastResult)
         guard !evaluated.isEmpty else { return nil }
 
         let avgAcc = evaluated.map(\.accuracyScore).reduce(0, +) / Double(evaluated.count)
@@ -100,7 +92,7 @@ struct BenchmarkView: View {
         let p95Latency = percentile(sortedLatencies, percentile: 0.95)
         let maxLatency = sortedLatencies.last ?? 0
 
-        let realtimeFactors = store.fixtures.compactMap { fixture -> Double? in
+        let realtimeFactors = scored.compactMap { fixture -> Double? in
             guard let result = fixture.lastResult, fixture.duration > 0 else { return nil }
             return result.latency / fixture.duration
         }
@@ -108,7 +100,7 @@ struct BenchmarkView: View {
             ? nil
             : realtimeFactors.reduce(0, +) / Double(realtimeFactors.count)
 
-        let slowCount = store.fixtures.filter { fixture in
+        let slowCount = scored.filter { fixture in
             guard let result = fixture.lastResult else { return false }
             return isSlowResult(result, duration: fixture.duration)
         }.count
@@ -166,7 +158,7 @@ struct BenchmarkView: View {
             } else {
                 Section {
                     HStack(alignment: .center, spacing: 10) {
-                        Text("Importações do histórico entram como Pendente até você revisar o texto esperado (gabarito humano).")
+                        Text("O resumo usa apenas os textos revisados que aparecem na lista. Você pode transcrever os pendentes para conferir o resultado.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -232,9 +224,9 @@ struct BenchmarkView: View {
                             .listRowBackground(Color.clear)
                     } header: {
                         HStack {
-                            Text("Resumo agregado")
+                            Text("Resumo das referências revisadas")
                             Spacer()
-                            Text("\(metrics.count) \(metrics.count == 1 ? "fixture avaliada" : "fixtures avaliadas") · \(store.reviewedFixtures.count) revisada\(store.reviewedFixtures.count == 1 ? "" : "s")")
+                            Text("\(metrics.count) \(metrics.count == 1 ? "amostra avaliada" : "amostras avaliadas")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -251,7 +243,7 @@ struct BenchmarkView: View {
                 // Filtros
                 Section {
                     Toggle("Mostrar só fixtures revisadas (\(store.reviewedFixtures.count)/\(store.fixtures.count))", isOn: $showOnlyReviewed)
-                    if aggregateMetrics != nil {
+                    if showOnlyHighError || store.fixtures.contains(where: { $0.lastResult != nil }) {
                         Toggle("Mostrar só fixtures com erro > 10%", isOn: $showOnlyHighError)
                     }
                 }
@@ -259,19 +251,19 @@ struct BenchmarkView: View {
                 if visibleFixtures.isEmpty {
                     Section {
                         ContentUnavailableView(
-                            showOnlyReviewed ? "Nenhuma fixture revisada" : "Nenhuma fixture com erro alto",
+                            showOnlyHighError ? "Nenhum resultado com erro alto" : "Nenhuma referência revisada",
                             systemImage: "checkmark.seal.fill",
                             description: Text(
-                                showOnlyReviewed
-                                    ? "Revise o texto esperado e clique em \"Marcar como revisado\" para validar um gabarito."
-                                    : "Todas as fixtures avaliadas têm WER ≤ 10%."
+                                showOnlyHighError
+                                    ? "Nenhum resultado selecionado tem mais de 10% de erro. Desative o filtro para ver as demais amostras."
+                                    : "Desative o filtro e confira o texto esperado antes de marcar a referência como revisada."
                             )
                         )
                     }
                 } else {
-                    ForEach(visibleFixtures, id: \.element.id) { index, fixture in
+                    ForEach(visibleFixtures) { fixture in
                         Section {
-                            fixtureRow(fixture, index: index)
+                            fixtureRow(fixture)
                         } header: {
                             fixtureHeader(fixture)
                         }
@@ -343,12 +335,12 @@ struct BenchmarkView: View {
                     if isRunning {
                         Label("Parar", systemImage: "stop.fill")
                     } else {
-                        Label("Transcrever todas", systemImage: "play.fill")
+                        Label("Transcrever visíveis", systemImage: "play.fill")
                     }
                 }
-                .help(isRunning ? "Parar transcrição em lote" : "Transcrever todas as fixtures")
+                .help(isRunning ? "Parar transcrição em lote" : "Transcrever as amostras visíveis, exceto as que estão em edição")
                 .keyboardShortcut(isRunning ? .cancelAction : .defaultAction)
-                .disabled(!isRunning && store.fixtures.isEmpty)
+                .disabled(!isRunning && runnableFixtures.isEmpty)
 
                 Button {
                     runRecentHistory(limit: 20)
@@ -367,6 +359,7 @@ struct BenchmarkView: View {
             Button("Apagar", role: .destructive) {
                 if let fixture = fixtureToDelete {
                     store.deleteFixture(fixture)
+                    referenceDrafts.removeValue(forKey: fixture.id)
                     errorsById.removeValue(forKey: fixture.id)
                     fixtureToDelete = nil
                 }
@@ -492,7 +485,8 @@ struct BenchmarkView: View {
     /// último resultado + resumo compacto à direita.
     @ViewBuilder
     private func fixtureHeader(_ fixture: BenchmarkFixture) -> some View {
-        let reviewed = store.isReviewed(fixture)
+        let editing = referenceDrafts[fixture.id] != nil
+        let reviewed = !editing && store.isReviewed(fixture)
         HStack(spacing: 6) {
             Circle()
                 .fill(fixtureStatusColor(fixture))
@@ -503,15 +497,17 @@ struct BenchmarkView: View {
                 .truncationMode(.tail)
 
             ZSStatusChip(
-                text: reviewed ? "Revisado" : "Pendente",
+                text: editing ? "Em edição" : (reviewed ? "Revisado" : "Pendente"),
                 tone: reviewed ? .success : .warning,
                 systemImage: reviewed ? "checkmark.seal.fill" : "clock"
             )
 
             Spacer()
 
-            if let result = fixture.lastResult {
-                Text(String(format: "Acc %.0f%% · %.0fms", result.accuracyScore * 100, result.latency * 1000))
+            if let result = fixture.lastResult, !editing {
+                Text(reviewed
+                    ? String(format: "Acc %.0f%% · %.0fms", result.accuracyScore * 100, result.latency * 1000)
+                    : String(format: "%.0fms · fora do resumo", result.latency * 1000))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             } else {
@@ -524,64 +520,56 @@ struct BenchmarkView: View {
 
     /// Verde/amarelo/vermelho pelo erro do último resultado; cinza sem resultado.
     private func fixtureStatusColor(_ fixture: BenchmarkFixture) -> Color {
-        guard let result = fixture.lastResult else { return Color(nsColor: .tertiaryLabelColor) }
+        guard referenceDrafts[fixture.id] == nil, store.isReviewed(fixture),
+              let result = fixture.lastResult else { return Color(nsColor: .tertiaryLabelColor) }
         let errorRate = result.wordErrorRate ?? (1 - result.accuracyScore)
         return errorRateColor(errorRate)
     }
 
+    private func confirmReference(_ fixture: BenchmarkFixture) {
+        let text = referenceDrafts[fixture.id] ?? fixture.expectedText
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        store.markReviewed(fixtureID: fixture.id, expectedText: text)
+        referenceDrafts.removeValue(forKey: fixture.id)
+        maintenanceFeedback = text != fixture.expectedText && fixture.lastResult != nil
+            ? "Referência atualizada. Transcreva novamente para calcular a nova pontuação."
+            : "Referência revisada e salva."
+    }
+
     @ViewBuilder
-    private func fixtureRow(_ fixture: BenchmarkFixture, index: Int) -> some View {
-        // O nome da fixture vive no header da section (fixtureHeader) — aqui
-        // só o conteúdo editável e os resultados.
+    private func fixtureRow(_ fixture: BenchmarkFixture) -> some View {
+        let reviewed = store.isReviewed(fixture)
+        let editing = referenceDrafts[fixture.id] != nil
+        let reference = Binding<String>(
+            get: { referenceDrafts[fixture.id] ?? fixture.expectedText },
+            set: { text in referenceDrafts[fixture.id] = text == fixture.expectedText ? nil : text }
+        )
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("Texto esperado (gabarito)", text: reference, axis: .vertical)
+                .lineLimit(1...4)
+                .onSubmit { confirmReference(fixture) }
 
-        // Texto esperado editável + ação explícita de revisão/persistência do gabarito.
-        if index < store.fixtures.count {
-            let reviewed = store.isReviewed(fixture)
-            VStack(alignment: .leading, spacing: 6) {
-                TextField("Texto esperado (gabarito)", text: $store.fixtures[index].expectedText, axis: .vertical)
-                    .lineLimit(1...4)
-                    .onSubmit {
-                        store.markReviewed(
-                            fixtureID: fixture.id,
-                            expectedText: store.fixtures[index].expectedText
-                        )
+            HStack(spacing: 8) {
+                if !reviewed || editing {
+                    Button {
+                        confirmReference(fixture)
+                    } label: {
+                        Label(reviewed ? "Salvar gabarito" : "Marcar como revisado", systemImage: "checkmark.seal.fill")
                     }
-
-                HStack(spacing: 8) {
-                    if reviewed {
-                        Button {
-                            store.markReviewed(
-                                fixtureID: fixture.id,
-                                expectedText: store.fixtures[index].expectedText
-                            )
-                            maintenanceFeedback = "Gabarito salvo e confirmado como revisado."
-                        } label: {
-                            Label("Salvar gabarito", systemImage: "checkmark.circle")
-                        }
-                        .controlSize(.small)
-
-                        Button("Marcar pendente") {
-                            store.setReviewed(false, for: fixture.id)
-                        }
-                        .controlSize(.small)
-                        .foregroundStyle(.secondary)
-                    } else {
-                        Button {
-                            store.markReviewed(
-                                fixtureID: fixture.id,
-                                expectedText: store.fixtures[index].expectedText
-                            )
-                            maintenanceFeedback = "Fixture marcada como revisada."
-                        } label: {
-                            Label("Marcar como revisado", systemImage: "checkmark.seal.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                    Spacer()
+                    .buttonStyle(.borderedProminent)
+                    .disabled(reference.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                if editing {
+                    Button("Descartar edição") { referenceDrafts.removeValue(forKey: fixture.id) }
+                } else if reviewed {
+                    Button("Marcar pendente") { store.setReviewed(false, for: fixture.id) }
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
             }
+            .controlSize(.small)
         }
+        .disabled(isRunning)
 
         // Metadados
         HStack(spacing: 12) {
@@ -594,8 +582,8 @@ struct BenchmarkView: View {
         .foregroundStyle(.secondary)
 
         // Último resultado
-        if let result = fixture.lastResult {
-            resultSection(result, duration: fixture.duration)
+        if let result = fixture.lastResult, !editing {
+            resultSection(result, duration: fixture.duration, reviewed: reviewed)
         }
 
         // Mensagem de erro (se runBenchmark falhou)
@@ -639,10 +627,10 @@ struct BenchmarkView: View {
                     ProgressView()
                         .controlSize(.small)
                 } else {
-                    Label("Transcrever e comparar", systemImage: "waveform.badge.magnifyingglass")
+                    Label(reviewed ? "Transcrever e comparar" : "Transcrever para revisar", systemImage: "waveform.badge.magnifyingglass")
                 }
             }
-            .disabled(isRunning)
+            .disabled(isRunning || editing)
 
             Spacer()
 
@@ -659,7 +647,7 @@ struct BenchmarkView: View {
     // MARK: - Resultado
 
     @ViewBuilder
-    private func resultSection(_ result: BenchmarkResult, duration: TimeInterval) -> some View {
+    private func resultSection(_ result: BenchmarkResult, duration: TimeInterval, reviewed: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(result.transcribedText)
                 .lineLimit(3)
@@ -675,13 +663,15 @@ struct BenchmarkView: View {
                     Label("Lento", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                 }
-                Label(String(format: "Acc %.0f%%", result.accuracyScore * 100), systemImage: "checkmark.seal")
-                    .foregroundStyle(accuracyColor(result.accuracyScore))
-                if let wer = result.wordErrorRate {
+                if reviewed {
+                    Label(String(format: "Acc %.0f%%", result.accuracyScore * 100), systemImage: "checkmark.seal")
+                        .foregroundStyle(accuracyColor(result.accuracyScore))
+                }
+                if reviewed, let wer = result.wordErrorRate {
                     Label(String(format: "WER %.0f%%", wer * 100), systemImage: "textformat.abc")
                         .foregroundStyle(errorRateColor(wer))
                 }
-                if let cer = result.characterErrorRate {
+                if reviewed, let cer = result.characterErrorRate {
                     Label(String(format: "CER %.0f%%", cer * 100), systemImage: "character.cursor.ibeam")
                         .foregroundStyle(errorRateColor(cer))
                 }
@@ -820,7 +810,7 @@ struct BenchmarkView: View {
     }
 
     private func runAll() {
-        runFixtures(store.fixtures)
+        runFixtures(runnableFixtures)
     }
 
     private func importRecentHistory(limit: Int) {
@@ -838,10 +828,14 @@ struct BenchmarkView: View {
         )
         importRecentHistory(limit: limit)
 
-        let fixturesSnapshot = store.fixtures.filter {
+        let fixturesSnapshot = runnableFixtures.filter {
             recentAudioFileNames.contains($0.audioFileName)
         }
-        runFixtures(fixturesSnapshot)
+        if fixturesSnapshot.isEmpty {
+            maintenanceFeedback = "Nenhuma das últimas amostras está disponível com os filtros atuais."
+        } else {
+            runFixtures(fixturesSnapshot)
+        }
     }
 
     private func runFixtures(_ fixturesSnapshot: [BenchmarkFixture]) {
@@ -901,7 +895,8 @@ struct BenchmarkView: View {
                     audioFileName: fileName,
                     // Duração derivada dos samples — com 0, o RTF nunca era
                     // calculado para WAV importado manualmente.
-                    duration: Double(samples.count) / 16_000.0
+                    duration: Double(samples.count) / 16_000.0,
+                    isReviewed: false
                 )
             } catch {
                 importError = error.localizedDescription

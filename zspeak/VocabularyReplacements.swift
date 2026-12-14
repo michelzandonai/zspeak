@@ -25,11 +25,114 @@ struct VocabularyReplacements {
         let allowsInlinePunctuation: Bool
     }
 
+    private typealias Match = (range: NSRange, replacement: ResolvedMatch?)
+
+    /// Para o alfabeto latino comum o índice de prefixos evita avaliar toda a
+    /// lista em cada palavra. Cada byte representa uma unidade UTF-16 do texto
+    /// original. Se isso não for possível, o plano ICU preserva a semântica Unicode.
+    private struct LatinIndex {
+        private struct Node {
+            var children: [UInt8: Int] = [:]
+            var replacement: ResolvedMatch?
+        }
+        private var nodes = [Node()]
+
+        static func bytes(_ text: String, ignoringAccents: Bool) -> [UInt8]? {
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(text.utf8.count)
+            for scalar in text.unicodeScalars {
+                switch scalar.value {
+                case 65...90: bytes.append(UInt8(scalar.value) + 32)
+                case 0...127: bytes.append(UInt8(scalar.value))
+                default:
+                    guard ignoringAccents else { return nil }
+                    switch scalar {
+                    case "à", "á", "â", "ã", "ä", "å", "À", "Á", "Â", "Ã", "Ä", "Å": bytes.append(97)
+                    case "è", "é", "ê", "ë", "È", "É", "Ê", "Ë": bytes.append(101)
+                    case "ì", "í", "î", "ï", "Ì", "Í", "Î", "Ï": bytes.append(105)
+                    case "ò", "ó", "ô", "õ", "ö", "Ò", "Ó", "Ô", "Õ", "Ö": bytes.append(111)
+                    case "ù", "ú", "û", "ü", "Ù", "Ú", "Û", "Ü": bytes.append(117)
+                    case "ç", "Ç": bytes.append(99)
+                    case "ñ", "Ñ": bytes.append(110)
+                    case "ý", "ÿ", "Ý", "Ÿ": bytes.append(121)
+                    default: return nil
+                    }
+                }
+            }
+            return bytes
+        }
+
+        mutating func insert(_ bytes: [UInt8], term: String, plural: Bool, punctuation: Bool) {
+            var node = 0
+            for byte in bytes {
+                if let child = nodes[node].children[byte] {
+                    node = child
+                } else {
+                    let child = nodes.count
+                    nodes[node].children[byte] = child
+                    nodes.append(Node())
+                    node = child
+                }
+            }
+            // A ordem é a mesma da expressão regular, inclusive no empate
+            // entre um plural explícito e o sufixo opcional de um singular.
+            guard nodes[node].replacement == nil else { return }
+            nodes[node].replacement = ResolvedMatch(outputText: term, allowsInlinePunctuation: punctuation)
+            if plural { insert(bytes + [115], term: term + "s", plural: false, punctuation: punctuation) }
+        }
+
+        func matches(_ bytes: [UInt8]) -> [Match] {
+            func word(_ b: UInt8) -> Bool { (97...122).contains(b) || (48...57).contains(b) || b == 95 }
+            var result: [Match] = []
+            var start = 0
+            while start < bytes.count {
+                if start > 0, word(bytes[start - 1]) { start += 1; continue }
+                var node = 0
+                var end = start
+                var best: Match?
+                while end < bytes.count, let child = nodes[node].children[bytes[end]] {
+                    node = child
+                    end += 1
+                    if let value = nodes[node].replacement, end == bytes.count || !word(bytes[end]) {
+                        best = (NSRange(location: start, length: end - start), value)
+                    }
+                }
+                if let best {
+                    result.append(best)
+                    start = NSMaxRange(best.range)
+                } else {
+                    start += 1
+                }
+            }
+            return result
+        }
+    }
+
+    /// A compilação do plano Unicode pode custar centenas de ms para mil
+    /// aliases. Só paga esse custo uma vez, quando o texto realmente o exige.
+    private final class UnicodeFallback {
+        private let lock = NSLock()
+        private var cached: VocabularyReplacements?
+        private let make: () -> VocabularyReplacements
+
+        init(make: @escaping () -> VocabularyReplacements) { self.make = make }
+
+        func plan() -> VocabularyReplacements {
+            lock.withLock {
+                if let cached { return cached }
+                let plan = make()
+                cached = plan
+                return plan
+            }
+        }
+    }
+
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let inlinePunctuationCharacters = CharacterSet(charactersIn: "-/.")
 
     private let diacriticInsensitive: Bool
     private let matchPluralSuffix: Bool
+    private let indexedPlan: (index: LatinIndex, fallback: UnicodeFallback)?
     private let regex: NSRegularExpression?
     private let termsByAlias: [String: Replacement]
     private let unicodeRules: [(regex: NSRegularExpression, replacement: Replacement)]
@@ -39,7 +142,8 @@ struct VocabularyReplacements {
         entries: [VocabularyEntry],
         categories: Set<VocabularyEntryContext> = Set(VocabularyEntryContext.allCases),
         diacriticInsensitive: Bool = true,
-        matchPluralSuffix: Bool = true
+        matchPluralSuffix: Bool = true,
+        useLatinIndex: Bool = true
     ) {
         self.diacriticInsensitive = diacriticInsensitive
         self.matchPluralSuffix = matchPluralSuffix
@@ -57,6 +161,35 @@ struct VocabularyReplacements {
         // Na mesma posição vence o alias mais longo; em empate, a ordem da
         // lista. A varredura continua após o match sem reprocessar seu resultado.
         pairs.sort { $0.length == $1.length ? $0.order < $1.order : $0.length > $1.length }
+        if useLatinIndex, !pairs.isEmpty {
+            var index = LatinIndex()
+            var supported = true
+            for pair in pairs {
+                guard let bytes = LatinIndex.bytes(pair.alias, ignoringAccents: diacriticInsensitive) else {
+                    supported = false
+                    break
+                }
+                index.insert(
+                    bytes, term: pair.term,
+                    plural: matchPluralSuffix && Self.canTakePluralSuffix(alias: pair.alias, term: pair.term),
+                    punctuation: pair.alias.rangeOfCharacter(from: Self.inlinePunctuationCharacters) != nil
+                )
+            }
+            if supported {
+                indexedPlan = (index, UnicodeFallback {
+                    VocabularyReplacements(
+                        entries: entries, categories: categories, diacriticInsensitive: diacriticInsensitive,
+                        matchPluralSuffix: matchPluralSuffix, useLatinIndex: false
+                    )
+                })
+                regex = nil
+                termsByAlias = [:]
+                unicodeRules = []
+                fallbackPatterns = []
+                return
+            }
+        }
+        indexedPlan = nil
         var replacements: [String: Replacement] = [:]
         var alternatives: [String] = []
         var seenPatterns: Set<Data> = []
@@ -111,11 +244,20 @@ struct VocabularyReplacements {
     }
 
     func applyWithMetadata(to text: String) -> ReplacementOutcome {
-        guard !text.isEmpty, let regex else {
+        guard !text.isEmpty else {
             return ReplacementOutcome(text: text, replacedRanges: [], replacedTerms: [])
         }
         let original = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: original.length))
+        let matches: [Match]
+        if let indexedPlan {
+            guard let bytes = LatinIndex.bytes(text, ignoringAccents: diacriticInsensitive) else {
+                return indexedPlan.fallback.plan().applyWithMetadata(to: text)
+            }
+            matches = indexedPlan.index.matches(bytes)
+        } else {
+            matches = regex?.matches(in: text, range: NSRange(location: 0, length: original.length))
+                .map { ($0.range, nil) } ?? []
+        }
         guard !matches.isEmpty else {
             return ReplacementOutcome(text: text, replacedRanges: [], replacedTerms: [])
         }
@@ -142,8 +284,7 @@ struct VocabularyReplacements {
                 continue
             }
 
-            let alias = original.substring(with: match.range)
-            guard let resolved = resolveReplacement(for: alias) else { continue }
+            guard let resolved = match.replacement ?? resolveReplacement(for: original.substring(with: match.range)) else { continue }
 
             // 2. Para compostos com hífen/barra/ponto fora de literais estritos
             // (ex.: `z-speak`, `anti-gravity`, `ci/cd`), só permite quando o alias

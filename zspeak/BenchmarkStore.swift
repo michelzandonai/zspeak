@@ -129,12 +129,33 @@ final class BenchmarkStore {
         fixtures.filter { !reviewedFixtureIDs.contains($0.id) }
     }
 
+    /// A lista, o lote e o resumo usam exatamente a mesma seleção.
+    func visibleFixtures(onlyReviewed: Bool, highErrorOnly: Bool) -> [BenchmarkFixture] {
+        fixtures.filter { fixture in
+            if onlyReviewed && !reviewedFixtureIDs.contains(fixture.id) { return false }
+            guard highErrorOnly else { return true }
+            guard let result = fixture.lastResult else { return false }
+            return (result.wordErrorRate ?? (1 - result.accuracyScore)) > 0.1
+        }
+    }
+
+    /// Os resultados individuais de referências pendentes continuam disponíveis
+    /// para inspeção. Só uma referência confirmada participa das médias.
+    func scoredFixtures(in visible: [BenchmarkFixture], editing: Set<UUID> = []) -> [BenchmarkFixture] {
+        visible.filter {
+            $0.lastResult != nil && reviewedFixtureIDs.contains($0.id) && !editing.contains($0.id)
+        }
+    }
+
     /// Marca uma fixture como revisada (opcionalmente atualizando seu `expectedText`) e persiste.
     func markReviewed(fixtureID: UUID, expectedText: String? = nil) {
         ensureFixturesLoaded()
         guard let idx = fixtures.firstIndex(where: { $0.id == fixtureID }) else { return }
-        if let expectedText {
-            fixtures[idx].expectedText = expectedText
+        let reference = expectedText ?? fixtures[idx].expectedText
+        guard !reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if reference != fixtures[idx].expectedText {
+            fixtures[idx].expectedText = reference
+            fixtures[idx].lastResult = nil
         }
         reviewedFixtureIDs.insert(fixtureID)
         saveJSON()
@@ -143,13 +164,11 @@ final class BenchmarkStore {
     /// Atualiza explicitamente o status de revisão de uma fixture.
     func setReviewed(_ reviewed: Bool, for fixtureID: UUID) {
         ensureFixturesLoaded()
-        guard fixtures.contains(where: { $0.id == fixtureID }) else { return }
         if reviewed {
-            reviewedFixtureIDs.insert(fixtureID)
-        } else {
-            reviewedFixtureIDs.remove(fixtureID)
+            markReviewed(fixtureID: fixtureID)
+        } else if reviewedFixtureIDs.remove(fixtureID) != nil {
+            saveJSON()
         }
-        saveJSON()
     }
 
     // MARK: - Higiene de WAVs órfãos
@@ -230,7 +249,7 @@ final class BenchmarkStore {
             lastResult: nil
         )
         fixtures.append(fixture)
-        if isReviewed {
+        if isReviewed && !expectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             reviewedFixtureIDs.insert(id)
         }
         saveJSON()
@@ -379,7 +398,9 @@ final class BenchmarkStore {
             characterErrorRate: characterErrorRate
         )
 
-        if let index = fixtures.firstIndex(where: { $0.id == fixture.id }) {
+        // A referência pode ter sido corrigida enquanto o ASR estava rodando.
+        if let index = fixtures.firstIndex(where: { $0.id == fixture.id }),
+           fixtures[index].expectedText == fixture.expectedText {
             fixtures[index].lastResult = result
             saveJSON()
         }
@@ -388,7 +409,7 @@ final class BenchmarkStore {
     /// Executa benchmarks sequencialmente. Quando `onlyReviewed == true`, ignora
     /// fixtures não revisadas (texto ASR cru sem validação humana).
     func runAll(
-        onlyReviewed: Bool = false,
+        onlyReviewed: Bool = true,
         transcribe: ([Float]) async throws -> String
     ) async {
         ensureFixturesLoaded()
@@ -409,12 +430,23 @@ final class BenchmarkStore {
     /// Avalia um perfil sem sobrescrever `lastResult` das fixtures.
     func evaluateProfile(
         name: String,
-        onlyReviewed: Bool = false,
+        onlyReviewed: Bool = true,
         transcribe: ([Float]) async throws -> String
     ) async -> BenchmarkProfileSummary {
         ensureFixturesLoaded()
-        let targetFixtures = onlyReviewed ? reviewedFixtures : fixtures
-        await warmUpTranscriber(transcribe)
+        return await evaluateProfile(
+            name: name,
+            references: onlyReviewed ? reviewedFixtures : fixtures,
+            transcribe: transcribe
+        )
+    }
+
+    private func evaluateProfile(
+        name: String,
+        references targetFixtures: [BenchmarkFixture],
+        transcribe: ([Float]) async throws -> String
+    ) async -> BenchmarkProfileSummary {
+        if !targetFixtures.isEmpty { await warmUpTranscriber(transcribe) }
 
         var wordErrorRates: [Double] = []
         var characterErrorRates: [Double] = []
@@ -443,16 +475,18 @@ final class BenchmarkStore {
         )
     }
 
-    /// Compara dois perfis sobre o mesmo conjunto de fixtures.
+    /// Os dois perfis recebem exatamente as mesmas referências humanas, mesmo
+    /// que a lista seja alterada enquanto a primeira avaliação estiver rodando.
     func compareProfiles(
         baselineName: String,
         baseline: ([Float]) async throws -> String,
         candidateName: String,
-        candidate: ([Float]) async throws -> String,
-        onlyReviewed: Bool = false
+        candidate: ([Float]) async throws -> String
     ) async -> BenchmarkProfileComparison {
-        let baselineSummary = await evaluateProfile(name: baselineName, onlyReviewed: onlyReviewed, transcribe: baseline)
-        let candidateSummary = await evaluateProfile(name: candidateName, onlyReviewed: onlyReviewed, transcribe: candidate)
+        ensureFixturesLoaded()
+        let references = reviewedFixtures
+        let baselineSummary = await evaluateProfile(name: baselineName, references: references, transcribe: baseline)
+        let candidateSummary = await evaluateProfile(name: candidateName, references: references, transcribe: candidate)
         return BenchmarkProfileComparison(
             baseline: baselineSummary,
             candidate: candidateSummary
@@ -469,19 +503,18 @@ final class BenchmarkStore {
         name: String? = nil
     ) -> BenchmarkFixture? {
         ensureFixturesLoaded()
-        guard let sourceURL = historyStore.audioURL(for: record) else { return nil }
+        let trimmedExpected = reviewedExpectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedExpected.isEmpty, let sourceURL = historyStore.audioURL(for: record) else { return nil }
 
         let fileName = sourceURL.lastPathComponent
         let destURL = audioDir.appendingPathComponent(fileName)
         let fm = FileManager.default
 
         if let existingIndex = fixtures.firstIndex(where: { $0.audioFileName == fileName }) {
-            fixtures[existingIndex].expectedText = reviewedExpectedText
             if let name, !name.isEmpty {
                 fixtures[existingIndex].name = name
             }
-            reviewedFixtureIDs.insert(fixtures[existingIndex].id)
-            saveJSON()
+            markReviewed(fixtureID: fixtures[existingIndex].id, expectedText: trimmedExpected)
             return fixtures[existingIndex]
         }
 
@@ -493,7 +526,6 @@ final class BenchmarkStore {
             }
         }
 
-        let trimmedExpected = reviewedExpectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let fixtureName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? String(trimmedExpected.prefix(60))
         let fixture = BenchmarkFixture(
@@ -567,7 +599,7 @@ final class BenchmarkStore {
             )
             fixtures.append(fixture)
             existingAudioNames.insert(fileName)
-            if markAsReviewed {
+            if markAsReviewed && !record.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 reviewedFixtureIDs.insert(id)
             }
             importedCount += 1
@@ -688,7 +720,9 @@ fileprivate func decodeFixturesFile(at file: URL) -> DecodedFixturesPayload {
 
     if let envelope = try? decoder.decode(BenchmarkStore.Envelope.self, from: data) {
         if envelope.schemaVersion == BenchmarkStoreSchema.currentVersion {
-            let validIDs = Set(envelope.fixtures.map(\.id))
+            let validIDs = Set(envelope.fixtures.compactMap { fixture in
+                fixture.expectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : fixture.id
+            })
             let reviewed = Set(envelope.reviewedFixtureIDs ?? []).intersection(validIDs)
             return DecodedFixturesPayload(fixtures: envelope.fixtures, reviewedIDs: reviewed)
         }

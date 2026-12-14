@@ -13,6 +13,143 @@ private final class PhasesBox {
 @MainActor
 struct AudioFileTranscriberTests {
 
+    @Test("Reunião preserva falas boas e indica erros e trechos vazios na exportação")
+    func meetingReportsMissingIntervals() async throws {
+        let segments = (0..<4).map { i in
+            SpeakerSegment(speakerId: "A", startTimeSeconds: Double(i), endTimeSeconds: Double(i + 1))
+        }
+        var index = 0
+        let transcriber = AudioFileTranscriber(transcribe: { _ in
+            defer { index += 1 }
+            switch index {
+            case 0: return "começo"
+            case 1: throw AudioFileTranscriber.TranscriberError.emptyAudio
+            case 2: return " "
+            default: return "fim"
+            }
+        }, diarizer: nil)
+        let raw = try await transcriber.transcribeMeetingSegments(
+            segments, samples: Array(repeating: 0.1, count: 64_000), sourceFileName: "reuniao.wav"
+        ) { _ in }
+        let result = FileTranscriptionCoordinator.postProcessResult(raw, applyReplacements: nil, normalizeText: false)
+        #expect(result.segments?.map(\.text) == ["começo", "fim"])
+        #expect(result.failedSegments == [1.0...2.0, 2.0...3.0])
+        #expect(result.text.contains("Transcrição parcial"))
+        #expect(result.text.contains("[00:01] a [00:02]"))
+        #expect(result.text.contains("[00:02] a [00:03]"))
+        let named = result.exportedText(speakerNames: ["A": "Ana"])
+        #expect(named.contains("Transcrição parcial"))
+        #expect(named.contains("Ana: começo") && named.contains("Ana: fim"))
+    }
+
+    @Test("Recuperação pula diarização, preserva o texto pronto e repete apenas falhas remanescentes")
+    func retriesOnlyMissingSegments() async throws {
+        let audio = [Float](repeating: 0.1, count: 48_000)
+        let source = URL(fileURLWithPath: "/reuniao.wav")
+        let turns = (0..<3).map { index in
+            SpeakerSegment(speakerId: "V\(index)", startTimeSeconds: Double(index), endTimeSeconds: Double(index + 1))
+        }
+        var answers = ["", "meio", "", "início", "", "fim"]
+        let worker = AudioFileTranscriber(transcribe: { _ in
+            guard !answers.isEmpty else {
+                Issue.record("Tentou refazer um trecho preservado")
+                return ""
+            }
+            return answers.removeFirst()
+        }, diarizer: nil, loadSamples: { _ in audio })
+        let raw = try await worker.transcribeMeetingSegments(turns, samples: audio, sourceFileName: "reuniao.wav") { _ in }
+        let first = FileTranscriptionCoordinator.postProcessResult(
+            raw, applyReplacements: { "pronto: " + $0 }, normalizeText: false
+        )
+        let recovery = try #require(first.meetingRecovery)
+        #expect(recovery.missing.map(\.speakerId) == ["V0", "V2"])
+        let secondRaw = try await worker.transcribe(url: source, mode: .meeting, retryMeeting: recovery) { _ in }
+        let second = FileTranscriptionCoordinator.postProcessResult(
+            secondRaw, applyReplacements: { "pronto: " + $0 }, normalizeText: false,
+            preservedSegmentIDs: Set(recovery.recognized.map(\.id))
+        )
+        #expect(second.failedSegments == [2.0...3.0])
+        #expect(second.segments?.map(\.text) == ["pronto: início", "pronto: meio"])
+        #expect(second.text.contains("Transcrição parcial"))
+        let last = try #require(second.meetingRecovery)
+        #expect(last.missing.map(\.speakerId) == ["V2"])
+        let final = try await worker.transcribe(url: source, mode: .meeting, retryMeeting: last) { _ in }
+        #expect(final.meetingRecovery == nil && final.failedSegments.isEmpty)
+        #expect(final.segments?.map(\.speakerId) == ["V0", "V1", "V2"])
+        #expect(!final.text.contains("Transcrição parcial"))
+        #expect(answers.isEmpty)
+
+        let replaced = AudioFileTranscriber(transcribe: { _ in
+            Issue.record("A transcrição de um áudio substituído deve ser bloqueada")
+            return "indevido"
+        }, diarizer: nil, loadSamples: { _ in Array(repeating: 0.2, count: 48_000) })
+        await #expect(throws: AudioFileTranscriber.TranscriberError.self) {
+            _ = try await replaced.transcribe(url: source, mode: .meeting, retryMeeting: recovery) { _ in }
+        }
+        let cancelled = AudioFileTranscriber(transcribe: { _ in throw CancellationError() },
+                                             diarizer: nil, loadSamples: { _ in audio })
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelled.transcribe(url: source, mode: .meeting, retryMeeting: recovery) { _ in }
+        }
+    }
+
+    @Test("Reunião sem falas recuperáveis não conclui com sucesso")
+    func meetingFailsWhenNoSpeechWasRecovered() async {
+        let transcriber = AudioFileTranscriber(transcribe: { _ in " " }, diarizer: nil)
+        await #expect(throws: AudioFileTranscriber.TranscriberError.self) {
+            _ = try await transcriber.transcribeMeetingSegments(
+                [SpeakerSegment(speakerId: "A", startTimeSeconds: 0, endTimeSeconds: 1)],
+                samples: Array(repeating: 0.1, count: 16_000), sourceFileName: "reuniao.wav"
+            ) { _ in }
+        }
+    }
+
+    @Test("Uma marcação fora do arquivo não repete a fala vizinha por causa do padding")
+    func meetingRejectsOutOfRangeSegments() async throws {
+        let transcriber = AudioFileTranscriber(transcribe: { _ in "fala válida" }, diarizer: nil)
+        let result = try await transcriber.transcribeMeetingSegments(
+            [
+                SpeakerSegment(speakerId: "A", startTimeSeconds: 0, endTimeSeconds: 1),
+                SpeakerSegment(speakerId: "B", startTimeSeconds: 1.05, endTimeSeconds: 1.1),
+                SpeakerSegment(speakerId: "C", startTimeSeconds: .nan, endTimeSeconds: .infinity)
+            ], samples: Array(repeating: 0.1, count: 16_000), sourceFileName: "reuniao.wav"
+        ) { _ in }
+        #expect(result.segments?.map(\.speakerId) == ["A"])
+        #expect(result.failedSegments.count == 2)
+    }
+
+    @Test("Arquivo sem texto reconhecido não é declarado concluído")
+    func emptyPlainTranscriptFails() async {
+        let transcriber = AudioFileTranscriber(
+            transcribe: { _ in "  \n" }, diarizer: nil,
+            loadSamples: { _ in Array(repeating: 0.1, count: 16_000) }
+        )
+        await #expect(throws: AudioFileTranscriber.TranscriberError.self) {
+            _ = try await transcriber.transcribe(url: URL(fileURLWithPath: "/sem-fala.wav"), mode: .plain) { _ in }
+        }
+    }
+
+    @Test("Arquivo privado só usa o histórico local, mesmo sem callback cadastrado")
+    func localFileNeverFallsBackToSyncedHistory() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/pt-short.wav")
+        let coordinator = FileTranscriptionCoordinator(transcribe: { _ in "texto" }, textInserter: TextInserter())
+        var synced = 0
+        var local = 0
+        coordinator.persistTranscription = { _, _, _, _, _ in synced += 1; return UUID() }
+        let skipped = try await coordinator.transcribeFile(
+            url: fixture, mode: .plain, copyToClipboard: false, localOnly: true
+        ) { _ in }
+        #expect(skipped.recordID == nil && synced == 0)
+        coordinator.persistLocalTranscription = { _, _, _, _, _ in local += 1; return UUID() }
+        let saved = try await coordinator.transcribeFile(
+            url: fixture, mode: .plain, copyToClipboard: false, localOnly: true
+        ) { _ in }
+        #expect(saved.recordID != nil && synced == 0 && local == 1)
+        _ = try await coordinator.transcribeFile(url: fixture, mode: .plain, copyToClipboard: false) { _ in }
+        #expect(synced == 1 && local == 1)
+    }
+
     // MARK: - Helpers
 
     private func makeTmpDir() throws -> URL {
@@ -631,6 +768,37 @@ struct AudioFileTranscriberTests {
         #expect(throws: AudioFileTranscriber.TranscriberError.self) {
             try AudioFileTranscriber.validateWAVHeaderBounds(sampleCount: 16_000, sampleRate: 0)
         }
+    }
+
+    @Test("WAV temporário em blocos mantém cada amostra, inclusive a cauda incompleta")
+    func writesDiskBackedPCMInBoundedBlocks() throws {
+        var samples = (0..<(65_536 + 13)).map { Float(($0 % 211) - 105) / 100 }
+        samples[32_767] = .nan
+        samples[32_768] = .infinity
+        samples[65_536] = -.infinity
+        let file = try AudioFileTranscriber.writeTemporaryWAV(samples: samples)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let data = try Data(contentsOf: file)
+        #expect(data.count == 44 + 2 * samples.count)
+        #expect(String(decoding: data.prefix(4), as: UTF8.self) == "RIFF")
+        let reference: [Int16] = samples.map { value in
+            let clamped: Float = value.isFinite ? max(-1, min(1, value)) : 0
+            return Int16((clamped * 32_767).rounded()).littleEndian
+        }
+        let identical = reference.withUnsafeBytes { data.dropFirst(44).elementsEqual($0) }
+        #expect(identical)
+    }
+
+    @Test("Preparo pelo disco não devolve uma cópia integral do sinal condicionado")
+    func diskBackedPreparationReleasesConditionedSamples() async throws {
+        let artifact = try await AudioFileTranscriber.preparePlainAudioOffMainActor(
+            samples: [Float](repeating: 0.12, count: 31 * 16_000),
+            writeDiskBackedWAV: true
+        )
+        let file = try #require(artifact.tempWAV)
+        defer { try? FileManager.default.removeItem(at: file) }
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        #expect(artifact.samples.isEmpty)
     }
 
     @Test("FileTranscriptionCoordinator protege termos customizados lowercase/mixed-case no início de frase e segmento")

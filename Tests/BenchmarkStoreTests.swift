@@ -338,6 +338,109 @@ struct BenchmarkStoreTests {
         #expect(store.fixtures.allSatisfy { $0.lastResult == nil })
     }
 
+    @Test("A comparação usa as mesmas referências revisadas nos dois perfis")
+    func testComparisonFreezesReviewedReferences() async throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = makeStore(in: dir)
+        try placeWAV(in: dir, fileName: "revisada.wav")
+        try placeWAV(in: dir, fileName: "pendente.wav")
+        store.addFixture(name: "Confirmada", expectedText: "correta", audioFileName: "revisada.wav", duration: 1)
+        store.addFixture(name: "Pendente", expectedText: "sem revisão", audioFileName: "pendente.wav", duration: 1, isReviewed: false)
+        let pending = try #require(store.unreviewedFixtures.first)
+        let original = try #require(store.reviewedFixtures.first)
+        let summary = await store.evaluateProfile(name: "Padrão") { _ in "correta" }
+        #expect(summary.fixtureCount == 1)
+        #expect(summary.averageWordErrorRate == 0)
+        let comparison = await store.compareProfiles(
+            baselineName: "A",
+            baseline: { samples in
+                if samples.count != 16_000 {
+                    store.markReviewed(fixtureID: pending.id)
+                    store.markReviewed(fixtureID: original.id, expectedText: "outra referência")
+                }
+                return "correta"
+            },
+            candidateName: "B",
+            candidate: { _ in "correta" }
+        )
+        #expect(comparison.baseline.fixtureCount == 1)
+        #expect(comparison.candidate.fixtureCount == 1)
+        #expect(comparison.wordErrorRateDelta == 0)
+        #expect(store.reviewedFixtures.count == 2)
+        #expect(store.fixtures.allSatisfy { $0.lastResult == nil })
+        _ = makeStore(in: dir)
+    }
+
+    @Test("Referência vazia permanece pendente e não inicia uma comparação sem amostras")
+    func testEmptyReferencesAreNotReviewed() async throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = makeStore(in: dir)
+        store.addFixture(name: "Importada", expectedText: " \n\t", audioFileName: "vazia.wav", duration: 1)
+        let fixture = try #require(store.fixtures.first)
+        store.markReviewed(fixtureID: fixture.id)
+        store.setReviewed(true, for: fixture.id)
+        #expect(!store.isReviewed(fixture))
+        var invocations = 0
+        let summary = await store.evaluateProfile(name: "Sem revisão") { _ in
+            invocations += 1
+            return "nenhum"
+        }
+        #expect(invocations == 0)
+        #expect(summary.fixtureCount == 0)
+        #expect(summary.averageWordErrorRate == nil)
+        #expect(makeStore(in: dir).reviewedFixtures.isEmpty)
+    }
+
+    @Test("A alteração do gabarito invalida a pontuação mesmo com uma inferência em andamento")
+    func testReferenceChangeInvalidatesScore() async throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = makeStore(in: dir)
+        try placeWAV(in: dir, fileName: "amostra.wav")
+        store.addFixture(name: "Amostra", expectedText: "antes", audioFileName: "amostra.wav", duration: 1)
+        let fixture = try #require(store.fixtures.first)
+        try await store.runBenchmark(fixture: fixture) { _ in "antes" }
+        store.setReviewed(false, for: fixture.id)
+        #expect(store.fixtures.first?.lastResult?.transcribedText == "antes")
+        #expect(store.scoredFixtures(in: store.fixtures).isEmpty)
+        store.markReviewed(fixtureID: fixture.id, expectedText: "antes")
+        #expect(store.fixtures.first?.lastResult?.wordErrorRate == 0)
+        try await store.runBenchmark(fixture: fixture) { _ in
+            store.markReviewed(fixtureID: fixture.id, expectedText: "depois")
+            return "antes"
+        }
+        #expect(store.fixtures.first?.lastResult == nil)
+        let reloaded = makeStore(in: dir)
+        #expect(reloaded.reviewedFixtures.first?.expectedText == "depois")
+        #expect(reloaded.fixtures.first?.lastResult == nil)
+    }
+
+    @Test("O resumo respeita os filtros e exclui amostras pendentes ou em edição")
+    func testFilteringAndReviewedAggregate() async throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = makeStore(in: dir)
+        for name in ["correta", "erro", "pendente"] {
+            let file = name + ".wav"
+            try placeWAV(in: dir, fileName: file)
+            store.addFixture(name: name, expectedText: "texto", audioFileName: file, duration: 1, isReviewed: name != "pendente")
+            let sample = try #require(store.fixtures.last)
+            try await store.runBenchmark(fixture: sample) { _ in name == "correta" ? "texto" : "outro" }
+        }
+        let all = store.visibleFixtures(onlyReviewed: false, highErrorOnly: false)
+        let errors = store.visibleFixtures(onlyReviewed: false, highErrorOnly: true)
+        #expect(all.count == 3)
+        #expect(store.scoredFixtures(in: all).count == 2)
+        #expect(errors.map(\.name) == ["erro", "pendente"])
+        #expect(store.scoredFixtures(in: errors).map(\.name) == ["erro"])
+        #expect(store.visibleFixtures(onlyReviewed: true, highErrorOnly: true).map(\.name) == ["erro"])
+        let editing = try #require(errors.first?.id)
+        #expect(store.scoredFixtures(in: errors, editing: [editing]).isEmpty)
+        #expect(makeStore(in: dir).unreviewedFixtures.first?.lastResult?.transcribedText == "outro")
+    }
+
     @Test("Persistência JSON round-trip")
     func testJSONPersistenceRoundTrip() throws {
         let tmpDir = try makeTmpDir()

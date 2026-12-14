@@ -14,7 +14,31 @@ final class TranscriptionStore {
 
     var onLocalMutation: (@MainActor () -> Void)?
 
+    /// Um índice ilegível não é um histórico vazio. O arquivo original e os
+    /// áudios ficam intocados até a recuperação e a próxima abertura.
+    private(set) var requiresRecovery = false
+    var historyDirectory: URL { appSupportDir }
+    private(set) var pendingRemoteRetention: Int?
+
     private var deletedTombstones: [TranscriptionRecord] = []
+    var trackPendingUploads = false
+    private var pendingUploads: Set<UUID> = []
+    private var deferredAudioRemoval: [URL] = []
+
+    func protectPending(_ items: [MacCloudTranscriptionDTO]) {
+        pendingUploads.formUnion(items.compactMap { UUID(uuidString: $0.id) })
+    }
+
+    /// Uma edição feita durante o envio continua protegida até a sua própria confirmação.
+    func confirmUploaded(_ sent: [MacCloudTranscriptionDTO]) {
+        guard !pendingUploads.isEmpty, !sent.isEmpty else { return }
+        let before = pendingUploads.count
+        let byID = Dictionary(sent.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        for current in syncableRecords() where byID[current.id] == current {
+            if let id = UUID(uuidString: current.id) { pendingUploads.remove(id) }
+        }
+        if before != pendingUploads.count { saveJSON() }
+    }
 
     /// Nomes de arquivos WAV preservados explicitamente durante troca de conta / logout (`401`).
     /// `cleanupOrphanAudioFiles()` nunca apaga arquivos listados aqui, respeitando a garantia
@@ -68,13 +92,13 @@ final class TranscriptionStore {
         persistQueue = StorePersistQueue.shared(forFileAt: historyFile)
         try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
         records = loadRecords()
-        if applyMaintenanceOnLoad {
+        if applyMaintenanceOnLoad && !requiresRecovery {
             let compacted = compactDeletedTombstones()
+            cleanupOrphanAudioFiles()
             let pruned = applyRetentionLimitReturningChanged()
             if compacted > 0 && !pruned {
                 saveJSON()
             }
-            cleanupOrphanAudioFiles()
         }
     }
 
@@ -88,12 +112,13 @@ final class TranscriptionStore {
         try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
 
         records = loadRecords()
+        guard !requiresRecovery else { return }
         let compacted = compactDeletedTombstones()
+        cleanupOrphanAudioFiles()
         let pruned = applyRetentionLimitReturningChanged()
         if compacted > 0 && !pruned {
             saveJSON()
         }
-        cleanupOrphanAudioFiles()
     }
 
     // MARK: - API pública
@@ -110,17 +135,23 @@ final class TranscriptionStore {
         sourceRecordID: UUID? = nil,
         origin: TranscriptionOrigin = .local,
         deviceName: String? = nil,
-        devicePlatform: String? = nil
+        devicePlatform: String? = nil,
+        localOnly: Bool = false
     ) -> UUID {
         let id = UUID()
         var audioFileName: String? = nil
 
-        if let samples, !samples.isEmpty {
+        if !requiresRecovery, let samples, !samples.isEmpty {
             let fileName = "\(id.uuidString).wav"
             enqueueSaveWAV(samples: samples, fileName: fileName)
             audioFileName = fileName
         }
 
+        // A transcrição derivada herda a privacidade da original, mesmo se
+        // o registro de origem já saiu da lista durante uma operação longa.
+        let keepLocal = localOnly || requiresRecovery || (sourceRecordID.map { source in
+            recordsByID[source]?.localOnly ?? true
+        } ?? false)
         let now = Date()
         let record = TranscriptionRecord(
             id: id,
@@ -136,14 +167,17 @@ final class TranscriptionStore {
             deviceName: deviceName ?? (origin == .local ? Host.current().localizedName : nil),
             devicePlatform: devicePlatform ?? (origin == .local ? "macos" : nil),
             updatedAt: now,
-            deletedAt: nil
+            deletedAt: nil,
+            localOnly: keepLocal
         )
 
         records.insert(record, at: 0)
+        if trackPendingUploads && !keepLocal { pendingUploads.insert(id) }
+        guard !requiresRecovery else { return id }
         _ = pruneExcessRecords()
         _ = pruneExcessAudioFiles()
         saveJSON()
-        onLocalMutation?()
+        if !keepLocal { onLocalMutation?() }
         return id
     }
 
@@ -167,6 +201,60 @@ final class TranscriptionStore {
         return userDefaults.integer(forKey: TranscriptionStoreRetention.audioLimitKey)
     }
 
+    struct RetentionChange: Equatable {
+        let textLimit: Int
+        let audioLimit: Int
+        let textIDs: [UUID]
+        let audioNames: [String]
+        var requiresConfirmation: Bool { !textIDs.isEmpty || !audioNames.isEmpty }
+    }
+
+    func retentionImpact(text: Int? = nil, audio: Int? = nil) -> RetentionChange {
+        let texts = text ?? retentionLimit
+        let sounds = audio ?? audioRetentionLimit
+        let kept = texts == 0 ? records.count : max(0, min(texts, records.count))
+        let removed = records.dropFirst(kept).filter { !pendingUploads.contains($0.id) }
+        let removedIDs = Set(removed.map(\.id))
+        let remainingAudio = records.filter { !removedIDs.contains($0.id) && $0.audioFileName != nil }
+        let excessAudio = sounds > 0 ? remainingAudio.dropFirst(sounds).compactMap {
+            pendingUploads.contains($0.id) ? nil : $0.audioFileName
+        } : []
+        return RetentionChange(
+            textLimit: texts, audioLimit: sounds,
+            textIDs: removed.map(\.id),
+            audioNames: removed.compactMap(\.audioFileName) + excessAudio
+        )
+    }
+
+    /// Revalida os itens afetados caso o histórico mude com o diálogo aberto.
+    @discardableResult
+    func confirmRetention(_ choice: RetentionChange) -> Bool {
+        guard !requiresRecovery, choice.textLimit >= 0, choice.audioLimit >= 0,
+              retentionImpact(text: choice.textLimit, audio: choice.audioLimit) == choice else { return false }
+        if choice.textLimit != retentionLimit {
+            userDefaults.set(choice.textLimit, forKey: TranscriptionStoreRetention.limitKey)
+            pendingRemoteRetention = nil
+        }
+        if choice.audioLimit != audioRetentionLimit {
+            userDefaults.set(choice.audioLimit, forKey: TranscriptionStoreRetention.audioLimitKey)
+        }
+        applyRetentionLimit()
+        return true
+    }
+
+    func receiveRemoteRetention(_ limit: Int) {
+        guard !requiresRecovery, TranscriptionStoreRetention.options.contains(limit) else { return }
+        let impact = retentionImpact(text: limit)
+        if impact.requiresConfirmation {
+            pendingRemoteRetention = limit
+        } else {
+            pendingRemoteRetention = nil
+            confirmRetention(impact)
+        }
+    }
+
+    func dismissRemoteRetention() { pendingRemoteRetention = nil }
+
     /// Aplica os limites de retenção (texto + áudio) imediatamente e persiste se algo mudou.
     func applyRetentionLimit() {
         _ = applyRetentionLimitReturningChanged()
@@ -174,6 +262,7 @@ final class TranscriptionStore {
 
     @discardableResult
     private func applyRetentionLimitReturningChanged() -> Bool {
+        guard !requiresRecovery else { return false }
         let textPruned = pruneExcessRecords()
         let audioPruned = pruneExcessAudioFiles()
         if textPruned || audioPruned {
@@ -189,17 +278,11 @@ final class TranscriptionStore {
         let limit = retentionLimit
         guard limit > 0, records.count > limit else { return false }
 
-        let excess = Array(records[limit...])
-        records.removeSubrange(limit...)
-
-        let urls = excess.compactMap(\.audioFileName).map { audioDir.appendingPathComponent($0) }
-        if !urls.isEmpty {
-            persistQueue.async {
-                for url in urls {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-        }
+        let excess = records.dropFirst(limit).filter { !pendingUploads.contains($0.id) }
+        guard !excess.isEmpty else { return false }
+        let removed = Set(excess.map(\.id))
+        records.removeAll { removed.contains($0.id) }
+        deferredAudioRemoval += excess.compactMap(\.audioFileName).map { audioDir.appendingPathComponent($0) }
         return true
     }
 
@@ -219,19 +302,14 @@ final class TranscriptionStore {
             if keptAudioCount < limit {
                 keptAudioCount += 1
             } else {
+                guard !pendingUploads.contains(records[idx].id) else { continue }
                 urlsToRemove.append(audioDir.appendingPathComponent(fileName))
                 records[idx].audioFileName = nil
                 mutated = true
             }
         }
 
-        if !urlsToRemove.isEmpty {
-            persistQueue.async {
-                for url in urlsToRemove {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-        }
+        deferredAudioRemoval += urlsToRemove
         return mutated
     }
 
@@ -242,7 +320,7 @@ final class TranscriptionStore {
         let before = deletedTombstones.count
         deletedTombstones.removeAll { tombstone in
             let timestamp = tombstone.deletedAt ?? tombstone.updatedAt
-            return timestamp < cutoff
+            return timestamp < cutoff && !pendingUploads.contains(tombstone.id)
         }
         return before - deletedTombstones.count
     }
@@ -266,36 +344,43 @@ final class TranscriptionStore {
         guard let idx = records.firstIndex(where: { $0.id == recordID }) else { return }
         records[idx].speakerNames = names
         records[idx].updatedAt = Date()
+        if trackPendingUploads && !records[idx].localOnly { pendingUploads.insert(recordID) }
         saveJSON()
-        onLocalMutation?()
+        if !records[idx].localOnly { onLocalMutation?() }
     }
 
     /// Remove um registro e seu arquivo de áudio.
     func deleteRecord(_ record: TranscriptionRecord) {
+        guard !requiresRecovery, recordsByID[record.id] != nil else { return }
         let now = Date()
         var tombstone = record
         tombstone.updatedAt = now
         tombstone.deletedAt = now
         deletedTombstones.removeAll { $0.id == record.id }
-        deletedTombstones.append(tombstone)
+        if !record.localOnly {
+            deletedTombstones.append(tombstone)
+            if trackPendingUploads { pendingUploads.insert(record.id) }
+        }
         _ = compactDeletedTombstones(referenceDate: now)
 
         records.removeAll { $0.id == record.id }
 
         if let fileName = record.audioFileName {
             preservedAudioFileNames.remove(fileName)
-            let fileURL = audioDir.appendingPathComponent(fileName)
-            try? FileManager.default.removeItem(at: fileURL)
+            deferredAudioRemoval.append(audioDir.appendingPathComponent(fileName))
         }
 
         saveJSON()
-        onLocalMutation?()
+        if record.audioFileName != nil { persistQueue.sync { } }
+        if !record.localOnly { onLocalMutation?() }
     }
 
     func syncableRecords(since: Date? = nil) -> [MacCloudTranscriptionDTO] {
+        guard !requiresRecovery else { return [] }
         let combined = records + deletedTombstones
         return combined
             .filter { record in
+                guard !record.localOnly else { return false }
                 guard let since else { return true }
                 return record.updatedAt >= since
             }
@@ -321,22 +406,31 @@ final class TranscriptionStore {
 
     @discardableResult
     func applyRemoteRecords(_ remoteItems: [MacCloudTranscriptionDTO]) -> Bool {
-        guard !remoteItems.isEmpty else { return false }
+        guard !requiresRecovery, !remoteItems.isEmpty else { return false }
         var changed = false
 
+        let localIDs = Set(records.lazy.filter(\.localOnly).map(\.id))
         for remote in remoteItems {
             guard let remoteID = UUID(uuidString: remote.id) else { continue }
-            let recordedAt = CloudISO8601.parse(remote.recordedAt) ?? Date()
-            let updatedAt = CloudISO8601.parse(remote.updatedAt) ?? recordedAt
+            guard let recordedAt = CloudISO8601.parse(remote.recordedAt),
+                  let updatedAt = CloudISO8601.parse(remote.updatedAt),
+                  !localIDs.contains(remoteID) else { continue }
             let deletedAt = remote.deletedAt.flatMap(CloudISO8601.parse)
 
+            // Uma versão ativa antiga não pode desfazer a exclusão local
+            // ainda não enviada. Em empate, a exclusão também prevalece.
+            if deletedAt == nil {
+                guard remote.deletedAt == nil else { continue }
+                if let tomb = deletedTombstones.first(where: { $0.id == remoteID }),
+                   updatedAt <= tomb.updatedAt { continue }
+            }
             if let deletedAt {
                 if let existingIdx = records.firstIndex(where: { $0.id == remoteID }) {
                     if updatedAt >= records[existingIdx].updatedAt {
                         let existing = records.remove(at: existingIdx)
                         if let fileName = existing.audioFileName {
                             preservedAudioFileNames.remove(fileName)
-                            try? FileManager.default.removeItem(at: audioDir.appendingPathComponent(fileName))
+                            deferredAudioRemoval.append(audioDir.appendingPathComponent(fileName))
                         }
                         changed = true
                     } else {
@@ -442,6 +536,27 @@ final class TranscriptionStore {
         return changed
     }
 
+    /// Reassocia os arquivos privados somente ao reabrir a conta de origem.
+    func restorePrivateRecords(_ saved: [TranscriptionRecord]) throws {
+        guard !saved.isEmpty else { return }
+        guard !requiresRecovery, Self.validRecords(saved), saved.allSatisfy(\.localOnly) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var known = Set(records.map(\.id))
+        for record in saved where known.insert(record.id).inserted {
+            if let name = record.audioFileName { preservedAudioFileNames.remove(name) }
+            records.append(record)
+        }
+        records.sort { $0.timestamp > $1.timestamp }
+        saveJSON()
+        persistQueue.sync { }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let reloaded = try decoder.decode(Envelope.self, from: Data(contentsOf: historyFile))
+        let privateIDs = Set(reloaded.records.lazy.filter(\.localOnly).map(\.id))
+        guard saved.allSatisfy({ privateIDs.contains($0.id) }) else { throw CocoaError(.fileWriteUnknown) }
+    }
+
     /// Limpa o histórico em memória/JSON na troca de conta ou logout/`401`.
     ///
     /// Por padrão (`preserveAudioFiles: true`), preserva todos os WAVs locais em `audio/`
@@ -449,6 +564,8 @@ final class TranscriptionStore {
     /// `cleanupOrphanAudioFiles()` em reinicializações futuras apaguem arquivos de áudio locais
     /// (respeitando `AccountPage.swift:64`).
     func resetForAccountSwitch(preserveAudioFiles: Bool = true) {
+        pendingRemoteRetention = nil
+        guard !requiresRecovery else { records.removeAll(); return }
         if preserveAudioFiles {
             // Drena gravações de WAV pendentes para catalogar todos os arquivos existentes
             persistQueue.sync { }
@@ -477,6 +594,8 @@ final class TranscriptionStore {
 
         records.removeAll()
         deletedTombstones.removeAll()
+        pendingUploads.removeAll()
+        trackPendingUploads = false
         saveJSON()
     }
 
@@ -496,13 +615,18 @@ final class TranscriptionStore {
         let records: [TranscriptionRecord]
         let tombstones: [TranscriptionRecord]?
         let preservedAudioFiles: [String]?
+        let pendingUploads: [UUID]?
     }
 
     /// Captura snapshot no main e enfileira encode+write no background.
     private func saveJSON() {
+        guard !requiresRecovery else { return }
         let snapshot = records
         let tombstoneSnapshot = deletedTombstones
         let preservedSnapshot = preservedAudioFileNames.sorted()
+        let pending = Array(pendingUploads)
+        let removals = deferredAudioRemoval
+        deferredAudioRemoval.removeAll()
         let file = historyFile
 
         persistQueue.async {
@@ -514,49 +638,66 @@ final class TranscriptionStore {
                 schemaVersion: TranscriptionStoreSchema.currentVersion,
                 records: snapshot,
                 tombstones: tombstoneSnapshot.isEmpty ? nil : tombstoneSnapshot,
-                preservedAudioFiles: preservedSnapshot.isEmpty ? nil : preservedSnapshot
+                preservedAudioFiles: preservedSnapshot.isEmpty ? nil : preservedSnapshot,
+                pendingUploads: pending.isEmpty ? nil : pending
             )
 
-            guard let data = try? encoder.encode(envelope) else { return }
-            try? data.write(to: file, options: .atomic)
+            do {
+                let data = try encoder.encode(envelope)
+                try data.write(to: file, options: .atomic)
+                for url in removals { try? FileManager.default.removeItem(at: url) }
+            } catch {
+                StoreLog.shared.log("Falha ao gravar o histórico. Áudios preservados.")
+                Task { @MainActor [weak self] in self?.requiresRecovery = true }
+            }
         }
     }
 
     private func loadRecords() -> [TranscriptionRecord] {
         persistQueue.sync { }
 
-        guard FileManager.default.fileExists(atPath: historyFile.path) else {
-            return []
-        }
-
+        let fm = FileManager.default
         let data: Data
         do {
             data = try Data(contentsOf: historyFile)
         } catch {
-            StoreLog.shared.log("TranscriptionStore: falha ao ler \(historyFile.lastPathComponent): \(error)")
-            return []
+            // Só é uma instalação nova se não há índice nem áudio anterior.
+            if (error as? CocoaError)?.code == .fileReadNoSuchFile,
+               let names = try? fm.contentsOfDirectory(atPath: audioDir.path),
+               !names.contains(where: { $0.lowercased().hasSuffix(".wav") }) {
+                return []
+            }
+            return protectHistory()
         }
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-
         if let envelope = try? decoder.decode(Envelope.self, from: data) {
-            if envelope.schemaVersion == TranscriptionStoreSchema.currentVersion {
-                deletedTombstones = envelope.tombstones ?? []
-                preservedAudioFileNames = Set(envelope.preservedAudioFiles ?? [])
-                return envelope.records.filter { $0.deletedAt == nil }.sorted { $0.timestamp > $1.timestamp }
-            }
-            StoreLog.shared.log("TranscriptionStore: schemaVersion desconhecida \(envelope.schemaVersion); fazendo backup e começando vazio")
-            StoreLog.shared.backup(fileURL: historyFile)
-            return []
+            guard envelope.schemaVersion == TranscriptionStoreSchema.currentVersion,
+                  Self.validRecords(envelope.records) else { return protectHistory() }
+            deletedTombstones = envelope.tombstones ?? []
+            pendingUploads = Set(envelope.pendingUploads ?? [])
+            preservedAudioFileNames = Set(envelope.preservedAudioFiles ?? [])
+            return envelope.records.filter { $0.deletedAt == nil }.sorted { $0.timestamp > $1.timestamp }
         }
-
-        if let legacy = try? decoder.decode([TranscriptionRecord].self, from: data) {
+        if let legacy = try? decoder.decode([TranscriptionRecord].self, from: data), Self.validRecords(legacy) {
             return legacy.sorted { $0.timestamp > $1.timestamp }
         }
+        return protectHistory()
+    }
 
-        StoreLog.shared.log("TranscriptionStore: JSON malformado em \(historyFile.lastPathComponent); fazendo backup")
-        StoreLog.shared.backup(fileURL: historyFile)
+    private static func validRecords(_ records: [TranscriptionRecord]) -> Bool {
+        var ids = Set<UUID>()
+        return records.allSatisfy { record in
+            guard ids.insert(record.id).inserted else { return false }
+            guard let name = record.audioFileName else { return true }
+            return !name.contains("/") && name.lowercased().hasSuffix(".wav")
+        }
+    }
+
+    private func protectHistory() -> [TranscriptionRecord] {
+        requiresRecovery = true
+        StoreLog.shared.log("Histórico indisponível. Gravação do índice e limpeza de áudio suspensas.")
         return []
     }
 

@@ -29,6 +29,7 @@ struct TranscriptionRecord: Identifiable, Codable {
     let devicePlatform: String?
     var updatedAt: Date
     var deletedAt: Date?
+    let localOnly: Bool
 
     init(
         id: UUID,
@@ -45,7 +46,8 @@ struct TranscriptionRecord: Identifiable, Codable {
         deviceName: String? = nil,
         devicePlatform: String? = nil,
         updatedAt: Date? = nil,
-        deletedAt: Date? = nil
+        deletedAt: Date? = nil,
+        localOnly: Bool = false
     ) {
         self.id = id
         self.text = text
@@ -62,6 +64,7 @@ struct TranscriptionRecord: Identifiable, Codable {
         self.devicePlatform = devicePlatform
         self.updatedAt = updatedAt ?? timestamp
         self.deletedAt = deletedAt
+        self.localOnly = localOnly
     }
 
     // Decodable backward-compat: arquivos antigos não têm campos de origem/dispositivo/sync
@@ -82,6 +85,7 @@ struct TranscriptionRecord: Identifiable, Codable {
         self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
         self.devicePlatform = try c.decodeIfPresent(String.self, forKey: .devicePlatform)
         self.updatedAt = c.decodeCloudDateIfPresent(forKey: .updatedAt) ?? ts
+        self.localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false
         self.deletedAt = c.decodeCloudDateIfPresent(forKey: .deletedAt)
     }
 
