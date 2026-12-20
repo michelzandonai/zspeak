@@ -1,10 +1,12 @@
 # zspeak
 
-Transcrição por voz local para devs, nativa no macOS e no Windows.
+Transcrição por voz com ASR 100% local para devs, nativa no macOS e Windows, com apps complementares para iOS e Android.
 
-O zspeak captura o microfone, transcreve com o Parakeet e insere o
-texto no aplicativo que estava em foco. Áudio, texto, configurações e histórico
-permanecem na máquina: não há cloud, API key, login ou telemetria.
+O zspeak captura o microfone, transcreve localmente com o Parakeet e insere o
+texto no aplicativo que estava em foco. O reconhecimento de fala não usa API keys
+nem telemetria; **Cloud Sync é opcional** e, quando ativado pelo usuário,
+sincroniza apenas vocabulário, histórico de textos e preferências via backend
+`cloud/` (arquivos de áudio/WAV permanecem locais).
 
 ## Plataformas
 
@@ -19,6 +21,10 @@ permanecem na máquina: não há cloud, API key, login ou telemetria.
 
 - [Guia do macOS](#macos)
 - [Guia do Windows](windows/README.md)
+- [Guia do iPhone](docs/iphone-setup.md)
+- [Guia do Android](docs/android-setup.md)
+- [Cloud Sync, VPS HTTPS e OTA](docs/remote-security-vps.md)
+- [Deploy na VPS](deploy/vps/README.md)
 - [Estado técnico do port Windows](docs/HANDOFF-WINDOWS.md)
 - [Prompt pronto para sincronizar no Mac](docs/PROMPT-MAC.md)
 - [Site oficial](https://michelzandonai.github.io/zspeak/)
@@ -194,23 +200,28 @@ Os testes confirmaram PT-BR e os termos `pipeline`, `deploy`, `Kubernetes`,
 
 ```text
 zspeak/
-├── zspeak/                 # aplicativo macOS existente
-├── windows/                # aplicativo Windows independente
-├── Tests/                  # testes e fixtures do macOS
-├── docs/                   # decisões, handoffs e guias
+├── zspeak/                 # aplicativo macOS (SwiftUI)
+├── ios/                    # app e teclado customizado iOS
+├── android/                # app e teclado IME Android
+├── windows/                # aplicativo Windows independente (C#/.NET 8, WPF)
+├── cloud/                  # API Node/PostgreSQL de auth e Cloud Sync opcional
 ├── site/                   # site React e API de acesso aos downloads
-├── scripts/                # empacotamento macOS
+├── deploy/                 # templates de proxy edge HTTPS da VPS
+├── Tests/                  # testes e fixtures do macOS
+├── docs/                   # decisões, handoffs, versionamento e guias
+├── scripts/                # empacotamento macOS, publicação OTA e benchmarks
 ├── Package.swift
-└── AGENTS.md
+├── AGENTS.md
+└── CLAUDE.md
 ```
 
 ## Privacidade
 
-- nenhuma cloud, API key, conta ou telemetria;
-- nenhum upload de áudio ou texto;
-- áudio de gravação mantido somente em memória no fluxo Windows;
-- modelo, preferências e histórico armazenados localmente;
-- funcionamento offline depois do primeiro download do modelo.
+- ASR 100% local e offline após o primeiro download do modelo, sem API keys nem telemetria;
+- **Cloud Sync opcional** (`cloud/`): desativado por padrão; quando você cria conta e ativa, sincroniza apenas vocabulário, histórico de textos e preferências (áudio/WAVs nunca são enviados);
+- áudio de gravação mantido somente em memória no fluxo Windows (e salvo localmente no macOS apenas quando o usuário habilita histórico de áudio);
+- modelo, preferências e histórico armazenados localmente em cada plataforma;
+- Remote Bridge opcional para ditar de iOS/Android via Mac/VPS (veja [`docs/remote-security-vps.md`](docs/remote-security-vps.md)).
 
 As dependências e licenças do Windows estão documentadas em
 [`windows/THIRD-PARTY-NOTICES.md`](windows/THIRD-PARTY-NOTICES.md).

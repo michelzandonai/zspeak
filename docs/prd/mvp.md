@@ -4,7 +4,7 @@
 
 **zspeak** é um app de ditado por voz para macOS que transcreve fala em texto e insere automaticamente no app ativo. Focado em desenvolvedores brasileiros que falam português com termos técnicos em inglês.
 
-Diferencial: 100% local, sem cloud, sem API keys, sem assinatura. Roda no Apple Silicon usando o mesmo motor de transcrição do Spokenly.
+Diferencial: ASR 100% local (sem API keys nem assinatura obrigatória), com **Cloud Sync opcional** para vocabulário, histórico de textos e preferências (áudio/WAVs permanecem locais). Roda no Apple Silicon usando o mesmo motor de transcrição do Spokenly.
 
 ---
 
@@ -42,8 +42,8 @@ App de menubar que:
 ### 5.1 Transcrição por voz (P0 — Must Have)
 
 - Transcrever fala em português brasileiro com termos técnicos em inglês
-- Modelo Parakeet TDT 0.6B V3 via CoreML/Apple Neural Engine
-- 100% local, sem internet
+- Modelo Parakeet Ultra no macOS (~630 MB, via Core ML/Apple Neural Engine); histórico original do MVP usava Parakeet TDT 0.6B V3 (~496 MB, hoje mantido no Windows)
+- ASR 100% local, offline após o primeiro download
 - Não gerar texto quando há silêncio (zero alucinação)
 - Reconhecer termos: GitHub, git pull, deploy, branch, merge, API, endpoint, TypeScript, Docker, Kubernetes, CI/CD, pull request, commit, etc.
 
@@ -125,15 +125,15 @@ App de menubar que:
 
 - Transcrição completa em < 1 segundo após fim da fala
 - Startup do app em < 3 segundos (modelo já baixado)
-- Primeiro uso: download do modelo em < 2 minutos (496 MB)
+- Primeiro uso: download do modelo em < 2 minutos (~630 MB no macOS)
 - Idle: < 50 MB RAM, < 1% CPU
 
 ### 6.2 Privacidade
 
-- Zero dados enviados para internet
+- Zero dados de áudio enviados para internet na transcrição local
 - Zero telemetria
-- Áudio processado em memória, nunca salvo em disco (exceto se o usuário ativar histórico)
-- Sem conta, sem login, sem API keys
+- Áudio processado em memória, nunca salvo em disco (exceto localmente se o usuário habilitar histórico com áudio)
+- ASR sem conta, login ou API keys; **Cloud Sync opcional** (`cloud/`) sincroniza apenas vocabulário, histórico de textos e preferências quando o usuário cria conta e ativa o recurso
 
 ### 6.3 Compatibilidade
 
@@ -154,7 +154,7 @@ App de menubar que:
 ### Primeiro uso
 
 1. Abrir zspeak pela primeira vez
-2. Modelo Parakeet TDT baixa automaticamente (~496 MB, ~1-2 min)
+2. Modelo Parakeet Ultra baixa automaticamente (~630 MB, ~1-2 min)
 3. App solicita permissão de microfone → usuário autoriza
 4. App solicita permissão de acessibilidade → usuário autoriza nas Configurações do Sistema
 5. Ícone cinza aparece no menu bar → pronto para usar
@@ -206,7 +206,7 @@ App de menubar que:
 - Gravação de áudio do sistema
 - Batch transcription de múltiplos arquivos simultaneamente
 
-> **Nota:** "Pós-processamento com LLM" foi implementado no Prompt Mode. "Speaker Diarization" e "Transcrição de arquivos de áudio" foram movidos para seção 5.9 via TASK-002. "Transcrição de arquivos de vídeo" foi movida para a seção 5.9 via TASK-014.
+> **Nota:** "Pós-processamento com LLM" foi implementado no Prompt Mode (local via `mlx-swift-lm`). "Speaker Diarization" e "Transcrição de arquivos de áudio" foram movidos para seção 5.9 via TASK-002. "Transcrição de arquivos de vídeo" foi movida para a seção 5.9 via TASK-014. Pós-MVP, o repositório passou a incluir apps **Windows** (`windows/`), **iOS** (`ios/`), **Android** (`android/`), **captura de áudio do sistema**, **transcrição em lote**, **site** (`site/`) e **Cloud Sync opcional** (`cloud/` + `deploy/`).
 
 ---
 

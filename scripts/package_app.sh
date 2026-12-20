@@ -11,6 +11,11 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Uso: $0 [--dmg]"
       echo "  --dmg  Gera instalador DMG em build/dist/ (mantendo apenas o último DMG)"
+      echo
+      echo "Variáveis para o ffmpeg embutido (quando não há cache em ~/.cache/zspeak/ffmpeg-arm64/ffmpeg):"
+      echo "  FFMPEG_BIN     Caminho de um binário ffmpeg pré-instalado (ex.: /opt/homebrew/bin/ffmpeg)"
+      echo "  FFMPEG_URL     URL HTTPS versionada do zip do ffmpeg (sem /redirect/latest/)"
+      echo "  FFMPEG_SHA256  SHA-256 (64 hex) obrigatório do zip indicado em FFMPEG_URL"
       exit 0
       ;;
     *)
@@ -35,10 +40,13 @@ APP_RESOURCES_DIR="$ROOT_DIR/Resources"
 LOCAL_SIGNING_IDENTITY_NAME="zspeak Local Code Signing"
 ALLOW_MISSING_MLX_METALLIB="${ALLOW_MISSING_MLX_METALLIB:-0}"
 
-# ffmpeg arm64 — baixa de martin-riedl.de e cacheia localmente
-FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"
+# ffmpeg arm64 — usa cache local, FFMPEG_BIN explícito ou download HTTPS versionado com SHA-256 obrigatório
+FFMPEG_URL="${FFMPEG_URL:-}"
+FFMPEG_SHA256="${FFMPEG_SHA256:-}"
+FFMPEG_BIN="${FFMPEG_BIN:-}"
 FFMPEG_CACHE_DIR="$HOME/.cache/zspeak/ffmpeg-arm64"
 FFMPEG_CACHE_BINARY="$FFMPEG_CACHE_DIR/ffmpeg"
+FFMPEG_SOURCE_BINARY="$FFMPEG_CACHE_BINARY"
 
 detect_identity() {
   security find-identity -v -p codesigning \
@@ -178,25 +186,67 @@ fi
 # <<< bloco-identidade
 
 download_ffmpeg() {
+  if [[ -n "$FFMPEG_BIN" ]]; then
+    if [[ ! -f "$FFMPEG_BIN" ]] || [[ ! -x "$FFMPEG_BIN" ]]; then
+      echo "  ERRO: FFMPEG_BIN inválido ou não executável: $FFMPEG_BIN" >&2
+      return 1
+    fi
+    FFMPEG_SOURCE_BINARY="$FFMPEG_BIN"
+    echo "  Usando ffmpeg pré-instalado de FFMPEG_BIN: $FFMPEG_SOURCE_BINARY"
+    if ! file "$FFMPEG_SOURCE_BINARY" | grep -q "arm64"; then
+      echo "  AVISO: ffmpeg em FFMPEG_BIN não é arm64 nativo — verifique."
+    fi
+    return 0
+  fi
+
   if [[ -f "$FFMPEG_CACHE_BINARY" ]] && [[ -x "$FFMPEG_CACHE_BINARY" ]]; then
+    FFMPEG_SOURCE_BINARY="$FFMPEG_CACHE_BINARY"
     echo "  ffmpeg cache hit ($(du -h "$FFMPEG_CACHE_BINARY" | cut -f1))"
     return 0
+  fi
+
+  if [[ -z "$FFMPEG_URL" ]] || [[ -z "$FFMPEG_SHA256" ]]; then
+    echo "  ERRO: ffmpeg não está em cache e FFMPEG_URL/FFMPEG_SHA256 não foram definidos." >&2
+    echo "        Defina FFMPEG_BIN=/caminho/para/ffmpeg OU informe uma URL HTTPS versionada + SHA-256:" >&2
+    echo "        FFMPEG_URL=\"https://.../ffmpeg-<versao>.zip\" FFMPEG_SHA256=\"<sha256-64-hex>\" $0" >&2
+    return 1
+  fi
+
+  if [[ "$FFMPEG_URL" != https://* ]] || [[ "$FFMPEG_URL" == *"/redirect/latest/"* ]]; then
+    echo "  ERRO: FFMPEG_URL deve usar HTTPS e apontar para artefato versionado (não /redirect/latest/)." >&2
+    return 1
+  fi
+
+  local expected_sha256="${FFMPEG_SHA256:l}"
+  if [[ ! "$expected_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "  ERRO: FFMPEG_SHA256 inválido (esperado 64 caracteres hexadecimais)." >&2
+    return 1
   fi
 
   mkdir -p "$FFMPEG_CACHE_DIR"
   local tmp_zip="$(mktemp -t ffmpeg-XXXXXX.zip)"
 
-  echo "  Baixando ffmpeg arm64 de martin-riedl.de..."
-  if ! curl -fsSL -o "$tmp_zip" "$FFMPEG_URL"; then
+  echo "  Baixando ffmpeg arm64 de URL versionada..."
+  if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp_zip" "$FFMPEG_URL"; then
     rm -f "$tmp_zip"
-    echo "  ERRO: download do ffmpeg falhou. Verifique conexão com a internet."
+    echo "  ERRO: download do ffmpeg falhou. Verifique URL e conexão com a internet." >&2
+    return 1
+  fi
+
+  if ! printf '%s  %s\n' "$expected_sha256" "$tmp_zip" | shasum -a 256 -c - >/dev/null 2>&1; then
+    local actual_sha256
+    actual_sha256="$(shasum -a 256 "$tmp_zip" | awk '{print $1}')"
+    rm -f "$tmp_zip"
+    echo "  ERRO: checksum SHA-256 do ffmpeg não confere." >&2
+    echo "        esperado: $expected_sha256" >&2
+    echo "        obtido:   $actual_sha256" >&2
     return 1
   fi
 
   local tmp_extract="$(mktemp -d)"
   if ! unzip -q "$tmp_zip" -d "$tmp_extract"; then
     rm -rf "$tmp_extract" "$tmp_zip"
-    echo "  ERRO: extração do ffmpeg.zip falhou."
+    echo "  ERRO: extração do ffmpeg.zip falhou." >&2
     return 1
   fi
 
@@ -207,20 +257,21 @@ download_ffmpeg() {
   fi
   if [[ -z "$extracted_binary" ]]; then
     rm -rf "$tmp_extract" "$tmp_zip"
-    echo "  ERRO: binário ffmpeg não encontrado no zip baixado."
+    echo "  ERRO: binário ffmpeg não encontrado no zip baixado." >&2
     return 1
   fi
 
   cp "$extracted_binary" "$FFMPEG_CACHE_BINARY"
   chmod +x "$FFMPEG_CACHE_BINARY"
   rm -rf "$tmp_extract" "$tmp_zip"
+  FFMPEG_SOURCE_BINARY="$FFMPEG_CACHE_BINARY"
 
   # Valida que é um executável arm64
   if ! file "$FFMPEG_CACHE_BINARY" | grep -q "arm64"; then
     echo "  AVISO: ffmpeg baixado não é arm64 nativo — verifique."
   fi
 
-  echo "  ffmpeg baixado e cacheado ($(du -h "$FFMPEG_CACHE_BINARY" | cut -f1))"
+  echo "  ffmpeg baixado, verificado (SHA-256) e cacheado ($(du -h "$FFMPEG_CACHE_BINARY" | cut -f1))"
 }
 
 echo "==> Buildando binário"
@@ -260,12 +311,12 @@ if (( ${#resource_bundles} > 0 )); then
 fi
 
 # Copia ffmpeg para dentro do bundle
-if [[ -f "$FFMPEG_CACHE_BINARY" ]]; then
-  cp "$FFMPEG_CACHE_BINARY" "$MACOS_DIR/ffmpeg"
+if [[ -f "$FFMPEG_SOURCE_BINARY" ]]; then
+  cp "$FFMPEG_SOURCE_BINARY" "$MACOS_DIR/ffmpeg"
   chmod +x "$MACOS_DIR/ffmpeg"
   echo "  ffmpeg copiado para $MACOS_DIR/ffmpeg"
 else
-  echo "  AVISO: ffmpeg não está no cache — feature de transcrição de arquivos não-nativos ficará indisponível"
+  echo "  AVISO: ffmpeg não disponível — feature de transcrição de arquivos não-nativos ficará indisponível"
 fi
 
 echo "==> Compilando Metal shaders do MLX"
