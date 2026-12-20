@@ -526,20 +526,31 @@ export async function createApp(options = {}) {
           return sendJson(response, proxied.status, proxied.payload, proxied.headers);
         }
 
-        const body = await readJson(request);
-        const validation = validateLogin(body);
-        const emailKey = validation.value.email || 'invalid';
         const address = clientAddress(request, trustProxy);
         const ipAttempt = rateLimiter.consume(`login-ip:${address}`);
-        const accountAttempt = rateLimiter.consume(`login-account:${address}:${emailKey}`);
-        if (!ipAttempt.allowed || !accountAttempt.allowed) {
-          const retryAfterSeconds = Math.max(ipAttempt.retryAfterSeconds, accountAttempt.retryAfterSeconds);
+        if (!ipAttempt.allowed) {
           return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
-            'Retry-After': retryAfterSeconds,
+            'Retry-After': ipAttempt.retryAfterSeconds,
           });
         }
 
+        const body = await readJson(request);
+        const validation = validateLogin(body);
         if (!validation.valid) return sendJson(response, 401, { error: 'E-mail ou senha inválidos' });
+
+        // Limite por e-mail sem IP impede bypass por rotação de IPs e evita chaves inválidas.
+        const emailAttempt = rateLimiter.consume(`login-email:${validation.value.email}`);
+        if (!emailAttempt.allowed) {
+          return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
+            'Retry-After': emailAttempt.retryAfterSeconds,
+          });
+        }
+        const accountAttempt = rateLimiter.consume(`login-account:${address}:${validation.value.email}`);
+        if (!accountAttempt.allowed) {
+          return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
+            'Retry-After': accountAttempt.retryAfterSeconds,
+          });
+        }
 
         if (authBackend === 'cloud-postgres') {
           const userRow = await cloudRepo.findUserByEmail(validation.value.email);

@@ -179,6 +179,9 @@ export async function createCloudApp(options = {}) {
   const pool = options.pool;
   const repo = options.repo ?? new CloudRepository(pool);
   const rateLimiter = options.rateLimiter ?? new FixedWindowRateLimiter(options.rateLimit);
+  const syncPushRateLimiter = options.syncPushRateLimiter ?? new FixedWindowRateLimiter(
+    options.syncPushRateLimit ?? { limit: 60, windowMs: 60 * 1000 },
+  );
   const production = options.production ?? process.env.NODE_ENV === 'production';
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === 'true';
   const allowPublicRegistration = options.allowPublicRegistration
@@ -317,20 +320,32 @@ export async function createCloudApp(options = {}) {
       }
 
       if (method === 'POST' && url.pathname === '/api/auth/login') {
-        const body = await readJson(request);
-        const validation = validateLogin(body);
         const address = clientAddress(request, trustProxy);
         const ipAttempt = rateLimiter.consume(`login-ip:${address}`);
-        const accountAttempt = rateLimiter.consume(`login-account:${address}:${validation.value.email || 'invalid'}`);
-        if (!ipAttempt.allowed || !accountAttempt.allowed) {
-          const retryAfterSeconds = Math.max(ipAttempt.retryAfterSeconds, accountAttempt.retryAfterSeconds);
+        if (!ipAttempt.allowed) {
           return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
-            'Retry-After': retryAfterSeconds,
+            'Retry-After': ipAttempt.retryAfterSeconds,
           });
         }
 
+        const body = await readJson(request);
+        const validation = validateLogin(body);
         if (!validation.valid) {
           return sendJson(response, 401, { error: 'E-mail ou senha inválidos' });
+        }
+
+        // Limite por e-mail sem IP impede bypass por rotação de IPs e evita chaves inválidas.
+        const emailAttempt = rateLimiter.consume(`login-email:${validation.value.email}`);
+        if (!emailAttempt.allowed) {
+          return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
+            'Retry-After': emailAttempt.retryAfterSeconds,
+          });
+        }
+        const accountAttempt = rateLimiter.consume(`login-account:${address}:${validation.value.email}`);
+        if (!accountAttempt.allowed) {
+          return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
+            'Retry-After': accountAttempt.retryAfterSeconds,
+          });
         }
 
         const userRow = await repo.findUserByEmail(validation.value.email);
@@ -479,6 +494,13 @@ export async function createCloudApp(options = {}) {
       if (method === 'POST' && url.pathname === '/api/sync/push') {
         const auth = await authenticateRequest(request);
         if (!auth) return sendJson(response, 401, { error: 'Autenticação necessária' });
+
+        const attempt = syncPushRateLimiter.consume(`sync-push:${auth.user.id}`);
+        if (!attempt.allowed) {
+          return sendJson(response, 429, { error: 'Muitas sincronizações em sequência. Tente novamente mais tarde.' }, {
+            'Retry-After': attempt.retryAfterSeconds,
+          });
+        }
 
         const body = await readJson(request, SYNC_MAX_BODY_BYTES);
         const result = await repo.pushSync(auth.user.id, body);

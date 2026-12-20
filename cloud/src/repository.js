@@ -9,7 +9,160 @@ const VALID_ORIGINS = new Set(['local', 'mobile', 'file']);
 export const DEFAULT_SYNC_LIMIT = 200;
 export const MAX_SYNC_LIMIT = 500;
 export const DEFAULT_TOMBSTONE_RETENTION_DAYS = 30;
+export const SYNC_LIMITS = Object.freeze({
+  maxTotalItems: 500,
+  maxVocabularyItems: 500,
+  maxTranscriptionItems: 500,
+  maxPromptItems: 200,
+  maxTermLength: 200,
+  maxAliasesPerItem: 50,
+  maxAliasLength: 120,
+  maxTranscriptionTextLength: 200_000,
+  maxSpeakerNameEntries: 50,
+  maxSpeakerKeyLength: 64,
+  maxSpeakerValueLength: 120,
+  maxPromptNameLength: 120,
+  maxSystemPromptLength: 20_000,
+  maxPreferencesDepth: 4,
+  maxPreferencesKeys: 100,
+  maxPreferencesBytes: 64 * 1024,
+});
 const CURSOR_PREFIX = 'v1.';
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function createBadRequestError(message) {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+}
+
+function validateJsonDepthAndKeys(value, maxDepth, maxKeys) {
+  let keys = 0;
+  const visit = (node, depth) => {
+    if (node === null || typeof node !== 'object') return;
+    if (depth > maxDepth) {
+      throw createBadRequestError('Preferências excedem a profundidade máxima permitida');
+    }
+    if (Array.isArray(node)) {
+      keys += node.length;
+      if (keys > maxKeys) {
+        throw createBadRequestError('Preferências excedem o limite máximo de itens');
+      }
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    const entries = Object.entries(node);
+    keys += entries.length;
+    if (keys > maxKeys) {
+      throw createBadRequestError('Preferências excedem o limite máximo de chaves');
+    }
+    for (const [, child] of entries) visit(child, depth + 1);
+  };
+  visit(value, 1);
+}
+
+function ensureOptionalArray(value, fieldName, maxLength) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw createBadRequestError(`Campo ${fieldName} deve ser uma lista`);
+  }
+  if (value.length > maxLength) {
+    throw createBadRequestError(`Campo ${fieldName} excede o limite de ${maxLength} itens`);
+  }
+  return value;
+}
+
+export function validateSyncPushPayload(payload) {
+  if (!isPlainObject(payload)) {
+    throw createBadRequestError('Payload de sincronização inválido');
+  }
+
+  const vocabulary = ensureOptionalArray(payload.vocabulary, 'vocabulary', SYNC_LIMITS.maxVocabularyItems);
+  const transcriptions = ensureOptionalArray(payload.transcriptions, 'transcriptions', SYNC_LIMITS.maxTranscriptionItems);
+  const correctionPrompts = ensureOptionalArray(payload.correctionPrompts, 'correctionPrompts', SYNC_LIMITS.maxPromptItems);
+
+  const totalItems = vocabulary.length + transcriptions.length + correctionPrompts.length;
+  if (totalItems > SYNC_LIMITS.maxTotalItems) {
+    throw createBadRequestError(`Sincronização excede o limite total de ${SYNC_LIMITS.maxTotalItems} itens`);
+  }
+
+  for (const item of vocabulary) {
+    if (!isPlainObject(item)) throw createBadRequestError('Item inválido em vocabulary');
+    if (item.term !== undefined && item.term !== null) {
+      if (typeof item.term !== 'string' || item.term.length > SYNC_LIMITS.maxTermLength) {
+        throw createBadRequestError(`Campo term excede o limite de ${SYNC_LIMITS.maxTermLength} caracteres`);
+      }
+    }
+    if (item.aliases !== undefined && item.aliases !== null) {
+      if (!Array.isArray(item.aliases) || item.aliases.length > SYNC_LIMITS.maxAliasesPerItem) {
+        throw createBadRequestError(`Campo aliases excede o limite de ${SYNC_LIMITS.maxAliasesPerItem} itens`);
+      }
+      for (const alias of item.aliases) {
+        if (typeof alias !== 'string' || alias.length > SYNC_LIMITS.maxAliasLength) {
+          throw createBadRequestError(`Alias inválido ou acima de ${SYNC_LIMITS.maxAliasLength} caracteres`);
+        }
+      }
+    }
+  }
+
+  for (const item of transcriptions) {
+    if (!isPlainObject(item)) throw createBadRequestError('Item inválido em transcriptions');
+    if (item.text !== undefined && item.text !== null) {
+      if (typeof item.text !== 'string' || item.text.length > SYNC_LIMITS.maxTranscriptionTextLength) {
+        throw createBadRequestError(`Campo text excede o limite de ${SYNC_LIMITS.maxTranscriptionTextLength} caracteres`);
+      }
+    }
+    if (item.speakerNames !== undefined && item.speakerNames !== null) {
+      if (!isPlainObject(item.speakerNames)) {
+        throw createBadRequestError('Campo speakerNames deve ser um objeto');
+      }
+      const entries = Object.entries(item.speakerNames);
+      if (entries.length > SYNC_LIMITS.maxSpeakerNameEntries) {
+        throw createBadRequestError(`Campo speakerNames excede o limite de ${SYNC_LIMITS.maxSpeakerNameEntries} entradas`);
+      }
+      for (const [key, value] of entries) {
+        if (key.length > SYNC_LIMITS.maxSpeakerKeyLength || typeof value !== 'string' || value.length > SYNC_LIMITS.maxSpeakerValueLength) {
+          throw createBadRequestError('Entrada inválida em speakerNames');
+        }
+      }
+    }
+  }
+
+  for (const item of correctionPrompts) {
+    if (!isPlainObject(item)) throw createBadRequestError('Item inválido em correctionPrompts');
+    if (item.name !== undefined && item.name !== null) {
+      if (typeof item.name !== 'string' || item.name.length > SYNC_LIMITS.maxPromptNameLength) {
+        throw createBadRequestError(`Campo name do prompt excede o limite de ${SYNC_LIMITS.maxPromptNameLength} caracteres`);
+      }
+    }
+    if (item.systemPrompt !== undefined && item.systemPrompt !== null) {
+      if (typeof item.systemPrompt !== 'string' || item.systemPrompt.length > SYNC_LIMITS.maxSystemPromptLength) {
+        throw createBadRequestError(`Campo systemPrompt excede o limite de ${SYNC_LIMITS.maxSystemPromptLength} caracteres`);
+      }
+    }
+  }
+
+  if (payload.preferences !== undefined && payload.preferences !== null) {
+    if (!isPlainObject(payload.preferences)) {
+      throw createBadRequestError('Campo preferences deve ser um objeto');
+    }
+    if (payload.preferences.values !== undefined && payload.preferences.values !== null && !isPlainObject(payload.preferences.values)) {
+      throw createBadRequestError('Campo preferences.values deve ser um objeto');
+    }
+    const rawValues = isPlainObject(payload.preferences.values)
+      ? payload.preferences.values
+      : (payload.preferences.values === undefined ? payload.preferences : null);
+    if (rawValues) {
+      validateJsonDepthAndKeys(rawValues, SYNC_LIMITS.maxPreferencesDepth, SYNC_LIMITS.maxPreferencesKeys);
+      if (Buffer.byteLength(JSON.stringify(rawValues), 'utf8') > SYNC_LIMITS.maxPreferencesBytes) {
+        throw createBadRequestError(`Preferências excedem o limite de ${SYNC_LIMITS.maxPreferencesBytes} bytes`);
+      }
+    }
+  }
+}
 
 export function normalizeEmail(value) {
   return String(value ?? '').trim().toLocaleLowerCase('en-US');
@@ -620,6 +773,7 @@ export class CloudRepository {
   }
 
   async pushSync(userId, payload = {}) {
+    validateSyncPushPayload(payload);
     const client = await this.#pool.connect();
     const serverNow = new Date();
     const rekeyedVocabularyIds = {};

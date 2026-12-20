@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, test } from 'node:test';
 import { createCloudApp } from '../../cloud/src/app.js';
 import { createApp } from './app.js';
+import { createConcurrencyLimiter, getScryptConcurrencyStats, hashPassword, verifyPassword } from './password.js';
 import { FixedWindowRateLimiter } from './rate-limiter.js';
 import { JsonStore, hashSessionToken, normalizeEmail } from './store.js';
 
@@ -502,12 +503,113 @@ test('rate limit por IP não é contornado alternando e-mails', async () => {
   assert.equal(blocked.status, 429);
 });
 
-test('rate limiter limita memória e falha fechado quando saturado', () => {
-  const limiter = new FixedWindowRateLimiter({ limit: 3, windowMs: 60_000, maxEntries: 2 });
+test('rate limit por email bloqueia mesmo com IPs rotativos (X-Forwarded-For)', async () => {
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  server = await createApp({
+    dataFile: path.join(temporaryDirectory, 'data-email-limit.json'),
+    allowPublicRegistration: true,
+    trustProxy: true,
+    rateLimit: { limit: 3, windowMs: 60_000 },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  origin = baseUrl;
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const response = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        Origin: origin,
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': `203.0.113.${attempt}`,
+      },
+      body: JSON.stringify({ email: 'alvo@example.com', password: 'SenhaErrada1234' }),
+    });
+    assert.equal(response.status, 401);
+  }
+
+  const blocked = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: {
+      Origin: origin,
+      'Content-Type': 'application/json',
+      'X-Forwarded-For': '203.0.113.99',
+    },
+    body: JSON.stringify({ email: 'ALVO@example.com', password: 'SenhaErrada1234' }),
+  });
+  assert.equal(blocked.status, 429);
+  assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
+});
+
+test('rate limiter limita memória com evicção LRU sem lockout global', () => {
+  const limiter = new FixedWindowRateLimiter({ limit: 2, windowMs: 60_000, maxEntries: 2 });
   assert.equal(limiter.consume('primeira').allowed, true);
   assert.equal(limiter.consume('segunda').allowed, true);
-  assert.equal(limiter.consume('terceira').allowed, false);
   assert.equal(limiter.consume('primeira').allowed, true);
+  assert.equal(limiter.consume('terceira').allowed, true);
+  assert.equal(limiter.consume('primeira').allowed, false);
+  assert.equal(limiter.consume('segunda').allowed, true);
+});
+
+test('ipAttempt bloqueia antes de criar chaves login-email/login-account e scrypt é serializado', async () => {
+  const consumedKeys = [];
+  const baseLimiter = new FixedWindowRateLimiter({ limit: 2, windowMs: 60_000 });
+  const spyServer = await createApp({
+    dataFile: path.join(temporaryDirectory, 'data-spy.json'),
+    allowPublicRegistration: true,
+    trustProxy: true,
+    rateLimiter: {
+      consume(key) {
+        consumedKeys.push(key);
+        return baseLimiter.consume(key);
+      },
+    },
+  });
+  await new Promise((resolve) => spyServer.listen(0, '127.0.0.1', resolve));
+  const spyUrl = `http://127.0.0.1:${spyServer.address().port}`;
+  try {
+    const invalid = await fetch(`${spyUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: spyUrl, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.20' },
+      body: JSON.stringify({ email: 'invalido', password: '' }),
+    });
+    assert.equal(invalid.status, 401);
+    assert.deepEqual(consumedKeys, ['login-ip:198.51.100.20']);
+
+    const fail2 = await fetch(`${spyUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: spyUrl, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.20' },
+      body: JSON.stringify({ email: 'user@example.com', password: 'WrongPassword1' }),
+    });
+    assert.equal(fail2.status, 401);
+
+    consumedKeys.length = 0;
+    const blocked = await fetch(`${spyUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: spyUrl, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.20' },
+      body: JSON.stringify({ email: 'other@example.com', password: 'WrongPassword1' }),
+    });
+    assert.equal(blocked.status, 429);
+    assert.deepEqual(consumedKeys, ['login-ip:198.51.100.20']);
+  } finally {
+    await new Promise((resolve) => spyServer.close(resolve));
+  }
+
+  const gate = createConcurrencyLimiter(1, 0);
+  let release;
+  const hold = new Promise((resolve) => { release = resolve; });
+  const pending = gate.run(() => hold);
+  await assert.rejects(() => gate.run(async () => 'x'), (error) => error.status === 503);
+  release();
+  await pending;
+
+  const hash = await hashPassword('SenhaLocal123');
+  const results = await Promise.all([
+    verifyPassword('SenhaLocal123', hash),
+    verifyPassword('Errada1234', hash),
+  ]);
+  assert.deepEqual(results, [true, false]);
+  assert.ok(getScryptConcurrencyStats().peakActive <= 1);
 });
 
 test('download com URI malformada responde 404 sem expor erro interno', async () => {
