@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -111,23 +112,29 @@ actor FFmpegTranscoder {
         ]
 
         let stderrPipe = Pipe()
-        let stdoutPipe = Pipe()
         process.standardError = stderrPipe
-        process.standardOutput = stdoutPipe
+        // stdout nunca é lido: descartar em /dev/null evita deadlock por pipe cheio.
+        process.standardOutput = FileHandle.nullDevice
 
-        // Buffer com últimas linhas de stderr (para mensagem de erro se falhar)
+        // Buffer limitado com decodificação UTF-8 incremental por linha e parse O(1).
         let stderrBuffer = StderrBuffer()
+        let terminationWaiter = ProcessTerminationWaiter()
 
-        // Handler de leitura assíncrona do stderr — parseia progresso e acumula linhas
+        // Instala o handler antes de `process.run()` para não perder término imediato.
+        process.terminationHandler = { proc in
+            terminationWaiter.markTerminated(status: proc.terminationStatus)
+        }
+
+        // Handler de leitura assíncrona do stderr — parseia progresso e acumula linhas de erro.
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty else {
+                stderrBuffer.finish()
                 handle.readabilityHandler = nil
                 return
             }
-            guard let chunk = String(data: data, encoding: .utf8) else { return }
 
-            stderrBuffer.append(chunk)
+            stderrBuffer.append(data)
 
             if let onProgress {
                 let (progress, durationDetected) = stderrBuffer.parseProgress()
@@ -140,33 +147,31 @@ actor FFmpegTranscoder {
         do {
             try process.run()
         } catch {
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            try? FileManager.default.removeItem(at: outputURL)
             throw FFmpegError.launchFailed(error.localizedDescription)
         }
 
-        // Aguarda o process com timeout. Cancelamento da Task envolvente mata o
-        // ffmpeg imediatamente — sem isso, o TaskGroup ficava preso aguardando a
-        // continuation do terminationHandler até o ffmpeg terminar sozinho.
+        let clampedTimeoutMs = Int64(min(max(0, timeout), 86_400) * 1_000)
+
+        // Aguarda o process com timeout. Em timeout ou cancelamento envia SIGTERM
+        // e escala para SIGKILL após curta carência caso o ffmpeg ignore SIGTERM.
         let exitStatus: Int32
         do {
             exitStatus = try await withTaskCancellationHandler {
                 try await withThrowingTaskGroup(of: Int32.self) { group in
                     group.addTask {
-                        await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
-                            process.terminationHandler = { proc in
-                                cont.resume(returning: proc.terminationStatus)
-                            }
-                        }
+                        await terminationWaiter.wait()
                     }
 
                     group.addTask {
-                        try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                        if process.isRunning {
-                            process.terminate()
-                        }
+                        try await Task.sleep(for: .milliseconds(clampedTimeoutMs))
+                        Self.terminateProcessWithEscalation(process, waiter: terminationWaiter)
                         throw FFmpegError.timeout
                     }
 
-                    // Pega o primeiro que completar (sucesso do process) e cancela o timer
+                    // Pega o primeiro que completar (sucesso do process) e cancela o timer.
                     guard let result = try await group.next() else {
                         throw FFmpegError.transcodeFailed("Nenhum resultado do processo")
                     }
@@ -174,20 +179,18 @@ actor FFmpegTranscoder {
                     return result
                 }
             } onCancel: {
-                // Roda fora do actor; Process é thread-safe para terminate()
-                if process.isRunning {
-                    process.terminate()
-                }
+                Self.terminateProcessWithEscalation(process, waiter: terminationWaiter)
             }
         } catch {
-            // Timeout ou cancelamento: não deixa WAV parcial órfão no tmp
+            // Timeout ou cancelamento: não deixa handler ativo nem WAV parcial órfão no tmp.
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             try? FileManager.default.removeItem(at: outputURL)
             throw error
         }
 
-        // Limpa o handler antes de ler restante
+        // Limpa o handler e descarrega eventual linha final sem terminador.
         stderrPipe.fileHandleForReading.readabilityHandler = nil
+        stderrBuffer.finish()
 
         // Task cancelada: o terminate acima encerrou o ffmpeg (ou ele completou
         // na corrida) — o output é descartado e o cancelamento propagado, em vez
@@ -215,6 +218,27 @@ actor FFmpegTranscoder {
 
         Self.logger.info("ffmpeg ok: \(inputURL.lastPathComponent, privacy: .public) → WAV")
         return outputURL
+    }
+
+    // MARK: - Encerramento com escalonamento
+
+    static let defaultTerminationGracePeriod: DispatchTimeInterval = .milliseconds(500)
+
+    private nonisolated static func terminateProcessWithEscalation(
+        _ process: Process,
+        waiter: ProcessTerminationWaiter,
+        gracePeriod: DispatchTimeInterval = defaultTerminationGracePeriod
+    ) {
+        guard waiter.beginTerminationIfNeeded() else { return }
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        process.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + gracePeriod) {
+            // Só envia SIGKILL enquanto `terminationHandler` não rodou,
+            // evitando atingir um PID já reaproveitado pelo sistema.
+            guard !waiter.hasTerminated, pid > 0, process.isRunning else { return }
+            kill(pid, SIGKILL)
+        }
     }
 
     // MARK: - Parsers (funções puras testáveis)
@@ -252,66 +276,166 @@ actor FFmpegTranscoder {
     }
 }
 
-/// Buffer thread-safe que acumula linhas de stderr do ffmpeg e parseia progresso incremental
-private final class StderrBuffer: @unchecked Sendable {
+/// Coordena o término do `Process` sem corrida entre `process.run()`, `wait()` e `SIGKILL`.
+private final class ProcessTerminationWaiter: @unchecked Sendable {
     private let lock = NSLock()
-    private var pendingText: String = ""
-    private var allLines: [String] = []
-    private var totalDurationSeconds: Double?
+    private var status: Int32?
+    private var continuation: CheckedContinuation<Int32, Never>?
+    private var didStartTermination = false
 
-    func append(_ chunk: String) {
+    var hasTerminated: Bool {
+        lock.withLock { status != nil }
+    }
+
+    func beginTerminationIfNeeded() -> Bool {
+        lock.withLock {
+            guard status == nil, !didStartTermination else { return false }
+            didStartTermination = true
+            return true
+        }
+    }
+
+    func markTerminated(status exitStatus: Int32) {
+        let cont: CheckedContinuation<Int32, Never>? = lock.withLock {
+            guard status == nil else { return nil }
+            status = exitStatus
+            let pending = continuation
+            continuation = nil
+            return pending
+        }
+        cont?.resume(returning: exitStatus)
+    }
+
+    func wait() async -> Int32 {
+        await withCheckedContinuation { cont in
+            let immediate: Int32? = lock.withLock {
+                if let status {
+                    return status
+                }
+                continuation = cont
+                return nil
+            }
+            if let immediate {
+                cont.resume(returning: immediate)
+            }
+        }
+    }
+}
+
+/// Buffer thread-safe com ring buffer limitado, enquadramento de linhas em bytes
+/// (decodificação UTF-8 sem perder caracteres multibyte partidos entre chunks) e
+/// parsing incremental O(1) de `Duration:` e `out_time_us=`.
+final class StderrBuffer: @unchecked Sendable {
+    static let maxNonProgressLines = 64
+    static let maxPendingLineBytes = 16 * 1024
+
+    private let lock = NSLock()
+    private var pendingBytes = Data()
+    private var nonProgressRing: [String]
+    private var ringWriteIndex = 0
+    private var ringCount = 0
+    private var totalDurationSeconds: Double?
+    private var lastOutTimeMicros: Int64?
+    private var pendingDurationDetected = false
+    private var pendingProgressUpdate = false
+
+    init() {
+        self.nonProgressRing = [String](repeating: "", count: Self.maxNonProgressLines)
+    }
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
-        pendingText += chunk
 
-        // Quebra em linhas completas (preserva incompletas em pendingText)
-        while let newlineIdx = pendingText.firstIndex(of: "\n") {
-            let line = String(pendingText[..<newlineIdx])
-            allLines.append(line)
-            pendingText = String(pendingText[pendingText.index(after: newlineIdx)...])
+        pendingBytes.append(data)
+        drainCompleteLinesLocked()
+
+        // Protege contra linhas gigantes sem `\n` ou `\r` em stderr corrompido.
+        if pendingBytes.count > Self.maxPendingLineBytes {
+            let line = String(decoding: pendingBytes, as: UTF8.self)
+            processLineLocked(line)
+            pendingBytes.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Processa eventual linha final sem terminador ao fechar o pipe.
+    func finish() {
+        lock.lock()
+        defer { lock.unlock() }
+        drainCompleteLinesLocked()
+        guard !pendingBytes.isEmpty else { return }
+        let line = String(decoding: pendingBytes, as: UTF8.self)
+        pendingBytes.removeAll(keepingCapacity: false)
+        processLineLocked(line)
+    }
+
+    private func drainCompleteLinesLocked() {
+        var lineStart = pendingBytes.startIndex
+        let end = pendingBytes.endIndex
+        var cursor = lineStart
+
+        while cursor < end {
+            let byte = pendingBytes[cursor]
+            if byte == 0x0A || byte == 0x0D {
+                if cursor > lineStart {
+                    let lineData = pendingBytes[lineStart..<cursor]
+                    processLineLocked(String(decoding: lineData, as: UTF8.self))
+                }
+                cursor = pendingBytes.index(after: cursor)
+                // Ignora o `\n` de um par `\r\n`.
+                if byte == 0x0D, cursor < end, pendingBytes[cursor] == 0x0A {
+                    cursor = pendingBytes.index(after: cursor)
+                }
+                lineStart = cursor
+            } else {
+                cursor = pendingBytes.index(after: cursor)
+            }
         }
 
-        // Processa também o conteúdo separado por \r (ffmpeg progress usa \r às vezes)
-        if !pendingText.isEmpty {
-            let parts = pendingText.split(separator: "\r", omittingEmptySubsequences: false)
-            if parts.count > 1 {
-                for part in parts.dropLast() {
-                    allLines.append(String(part))
-                }
-                pendingText = String(parts.last ?? "")
+        if lineStart > pendingBytes.startIndex {
+            pendingBytes.removeSubrange(pendingBytes.startIndex..<lineStart)
+        }
+    }
+
+    private func processLineLocked(_ line: String) {
+        // Parse O(1) de duração apenas enquanto ainda desconhecida (sem re-varrer histórico).
+        if totalDurationSeconds == nil,
+           line.contains("Duration:"),
+           let dur = FFmpegTranscoder.parseDuration(line) {
+            totalDurationSeconds = dur
+            pendingDurationDetected = true
+        }
+
+        if line.contains("out_time_us="),
+           let micros = FFmpegTranscoder.parseOutTimeMicros(line) {
+            lastOutTimeMicros = micros
+            pendingProgressUpdate = true
+        }
+
+        if !line.isEmpty && (!line.contains("=") || line.localizedCaseInsensitiveContains("error")) {
+            nonProgressRing[ringWriteIndex] = line
+            ringWriteIndex = (ringWriteIndex + 1) % Self.maxNonProgressLines
+            if ringCount < Self.maxNonProgressLines {
+                ringCount += 1
             }
         }
     }
 
-    /// Parseia as últimas linhas para extrair progresso atual
-    /// Retorna (progress, durationDetected). progress = nil se duration ainda desconhecida.
-    /// durationDetected = true se a duração foi encontrada nesta chamada (notifica caller pra UI).
+    /// Retorna o progresso incremental mais recente (O(1)).
+    /// `durationDetected = true` somente na primeira chamada após detectar `Duration:`.
     func parseProgress() -> (progress: Double?, durationDetected: Bool) {
         lock.lock()
         defer { lock.unlock() }
 
-        var detectedDuration = false
+        let detectedDuration = pendingDurationDetected
+        pendingDurationDetected = false
+        let hasProgressUpdate = pendingProgressUpdate
+        pendingProgressUpdate = false
 
-        // Procura Duration nas linhas se ainda não tem
-        if totalDurationSeconds == nil {
-            for line in allLines.reversed() {
-                if let dur = FFmpegTranscoder.parseDuration(line) {
-                    totalDurationSeconds = dur
-                    detectedDuration = true
-                    break
-                }
-            }
+        guard detectedDuration || hasProgressUpdate else {
+            return (nil, false)
         }
-
-        // Procura out_time_us mais recente
-        var lastOutTimeMicros: Int64?
-        for line in allLines.reversed() {
-            if let micros = FFmpegTranscoder.parseOutTimeMicros(line) {
-                lastOutTimeMicros = micros
-                break
-            }
-        }
-
         guard let total = totalDurationSeconds, total > 0,
               let micros = lastOutTimeMicros else {
             return (nil, detectedDuration)
@@ -322,17 +446,26 @@ private final class StderrBuffer: @unchecked Sendable {
         return (progress, detectedDuration)
     }
 
-    /// Retorna últimas linhas que NÃO são de progresso (key=value) para usar em mensagem de erro
+    /// Retorna as últimas linhas não-progresso armazenadas no ring buffer para mensagem de erro.
     func lastNonProgressLines() -> String? {
         lock.lock()
         defer { lock.unlock() }
 
-        let nonProgress = allLines.filter { line in
-            !line.contains("=") || line.contains("error") || line.contains("Error")
+        guard ringCount > 0 else { return nil }
+        let takeCount = min(5, ringCount)
+        var result: [String] = []
+        result.reserveCapacity(takeCount)
+        for offset in stride(from: takeCount, through: 1, by: -1) {
+            let idx = (ringWriteIndex - offset + Self.maxNonProgressLines) % Self.maxNonProgressLines
+            result.append(nonProgressRing[idx])
         }
-        guard !nonProgress.isEmpty else { return nil }
-        let last = nonProgress.suffix(5).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return last.isEmpty ? nil : last
+        let joined = result.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
+    /// Exposto apenas para verificação de limite de memória em testes.
+    var bufferedNonProgressCount: Int {
+        lock.withLock { ringCount }
     }
 }
 

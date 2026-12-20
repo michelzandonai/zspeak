@@ -314,11 +314,27 @@ actor AudioCapture {
     private static let liveChunkSampleCount = targetSampleRate / 4
 
     /// Chave em UserDefaults para cool-down automático do hot-window por inatividade
-    /// (em segundos). `0` mantém o hot-window sempre ativo (padrão); valores > 0
-    /// encerram o HAL após o tempo ocioso para preservar perfil A2DP em fones Bluetooth.
+    /// (em segundos). `0` mantém o hot-window sempre ativo no microfone padrão;
+    /// valores > 0 encerram o HAL após o tempo ocioso para preservar perfil A2DP em fones Bluetooth.
     static let hotWindowIdleCooldownSecondsKey = "hotWindowIdleCooldownSeconds"
     /// Valor recomendado para presets de UI quando o usuário utiliza headset Bluetooth.
     static let recommendedBluetoothIdleCooldownSeconds: TimeInterval = 60
+    /// Teto automático de cool-down quando um `warmUp` direto sobrescreveu o
+    /// microfone padrão global do macOS e o usuário deixou o cool-down em `0`.
+    static let defaultOverriddenInputCooldownSeconds: TimeInterval = 30
+
+    /// Costura injetável para leitura/escrita do default input no Core Audio.
+    struct SystemDefaultInputAccessor: Sendable {
+        let findDeviceID: @Sendable (String) throws -> AudioDeviceID
+        let currentID: @Sendable () -> AudioDeviceID?
+        let setID: @Sendable (AudioDeviceID) throws -> Void
+
+        static let live = SystemDefaultInputAccessor(
+            findDeviceID: { try AudioCapture.findCoreAudioDeviceID(for: $0) },
+            currentID: { AudioCapture.currentCoreAudioDefaultInputDeviceID() },
+            setID: { try AudioCapture.setCoreAudioDefaultInputDeviceID($0) }
+        )
+    }
 
     static func idleCooldownSeconds(defaults: UserDefaults = .standard) -> TimeInterval {
         guard defaults.object(forKey: hotWindowIdleCooldownSecondsKey) != nil else { return 0 }
@@ -333,6 +349,7 @@ actor AudioCapture {
     private let now: @Sendable () -> CFAbsoluteTime
     private let idleCooldownProvider: @Sendable () -> TimeInterval
     private let rewarmDebounce: Duration
+    private let defaultInputAccessor: SystemDefaultInputAccessor
     private var onHotWindowInvalidated: (@Sendable () -> Void)?
     private var idleCooldownTask: Task<Void, Never>?
     private var rewarmTask: Task<Void, Never>?
@@ -340,6 +357,7 @@ actor AudioCapture {
     private var idleCooldownGeneration: UInt64 = 0
     private var rewarmGeneration: UInt64 = 0
     private var hotWindowInvalidationGeneration: UInt64 = 0
+    private var defaultInputOverrideGeneration: UInt64 = 0
     private var engineGeneration = UUID()
     private let samplesBuffer = SynchronizedBuffer()
     /// Ring buffer alimentado pelo tap enquanto o engine está aberto em hot window.
@@ -417,6 +435,7 @@ actor AudioCapture {
         now: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() },
         idleCooldownProvider: @escaping @Sendable () -> TimeInterval = { AudioCapture.idleCooldownSeconds() },
         rewarmDebounce: Duration = .milliseconds(500),
+        defaultInputAccessor: SystemDefaultInputAccessor = .live,
         onHotWindowInvalidated: (@Sendable () -> Void)? = nil
     ) {
         self.engineFactory = engineFactory
@@ -424,6 +443,7 @@ actor AudioCapture {
         self.now = now
         self.idleCooldownProvider = idleCooldownProvider
         self.rewarmDebounce = rewarmDebounce
+        self.defaultInputAccessor = defaultInputAccessor
         self.onHotWindowInvalidated = onHotWindowInvalidated
         self.engine = engineFactory()
     }
@@ -479,7 +499,15 @@ actor AudioCapture {
         idleCooldownGeneration &+= 1
         idleCooldownTask?.cancel()
         idleCooldownTask = nil
-        let seconds = idleCooldownProvider()
+        let configured = idleCooldownProvider()
+        let seconds: TimeInterval
+        if configured > 0 {
+            seconds = configured
+        } else if overriddenDefaultInputDeviceID != nil {
+            seconds = Self.defaultOverriddenInputCooldownSeconds
+        } else {
+            seconds = 0
+        }
         guard seconds > 0, isHotWindowActive, !isRecordingToMain.current else { return }
         let generation = idleCooldownGeneration
         idleCooldownTask = Task { [weak self] in
@@ -682,7 +710,9 @@ actor AudioCapture {
                 isRecordingToMain.set(true)
                 replaceEngine()
                 do {
-                    try startEngine(deviceUID: deviceUID, baseMeta: baseMeta)
+                    try await startEngine(deviceUID: deviceUID, baseMeta: baseMeta)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     // -10868 intermitente: logo após trocar o default do HAL o
                     // device ainda está reconfigurando e o AUGraph inicializa
@@ -695,7 +725,7 @@ actor AudioCapture {
                     engine.removeInputTap()
                     try await Task.sleep(nanoseconds: 250_000_000)
                     replaceEngine()
-                    try startEngine(deviceUID: deviceUID, baseMeta: baseMeta)
+                    try await startEngine(deviceUID: deviceUID, baseMeta: baseMeta)
                 }
                 let tEngineStart = engineStartTimestamp ?? CFAbsoluteTimeGetCurrent()
                 logger.info("start: cold path \(String(format: "%.1f", (tEngineStart - callTime) * 1000), privacy: .public)ms")
@@ -751,7 +781,7 @@ actor AudioCapture {
 
         if let uid = deviceUID {
             logger.debug("warmUp: trocando default input do HAL para \(uid, privacy: .private)")
-            try overrideSystemDefaultInput(uniqueID: uid, scope: "warmup")
+            try await overrideSystemDefaultInput(uniqueID: uid, scope: "warmup")
         }
 
         replaceEngine()
@@ -846,15 +876,15 @@ actor AudioCapture {
     /// Configura e inicia o engine (usado no start e na reconexão)
     /// Sem fallback silencioso: qualquer erro propaga para o chamador decidir.
     /// A camada de orquestração (AppState) é responsável por tentar system default.
-    private func startEngine(deviceUID: String?, baseMeta: [String: String] = [:]) throws {
-        try configureAndStartEngine(deviceUID: deviceUID, baseMeta: baseMeta)
+    private func startEngine(deviceUID: String?, baseMeta: [String: String] = [:]) async throws {
+        try await configureAndStartEngine(deviceUID: deviceUID, baseMeta: baseMeta)
     }
 
     /// Configura device, instala tap e inicia engine — pode lançar erro
-    private func configureAndStartEngine(deviceUID: String?, baseMeta: [String: String] = [:]) throws {
+    private func configureAndStartEngine(deviceUID: String?, baseMeta: [String: String] = [:]) async throws {
         if let uid = deviceUID {
             logger.debug("configureAndStartEngine: trocando default input do HAL para \(uid, privacy: .private)")
-            try overrideSystemDefaultInput(uniqueID: uid, scope: "start")
+            try await overrideSystemDefaultInput(uniqueID: uid, scope: "start")
         } else {
             logger.debug("configureAndStartEngine: usando system default (deviceUID=nil)")
         }
@@ -1083,15 +1113,16 @@ actor AudioCapture {
         liveSampleEmitter.flush()
         liveSampleEmitter.deactivate()
         preRollBuffer.clear()
-        isHotWindowActive = true
-        hotWindowDeviceUID = currentDeviceUID
-        hotWindowResolvedDeviceUID = currentResolvedDeviceUID
-        lastWarmUpTimestamp = now()
-        if timedSamplesHandler != nil {
-            // O tap combinado aponta para a mistura da sessão encerrada; ele
-            // não pode ser reutilizado como tap de uma gravação só de microfone.
+        if timedSamplesHandler != nil || overriddenDefaultInputDeviceID != nil {
+            // O tap combinado aponta para a mistura da sessão encerrada; já quando
+            // sobrescrevemos o default input global do macOS, desmontamos o hot window
+            // para restaurar imediatamente o microfone padrão do sistema.
             tearDownHotWindow()
         } else {
+            isHotWindowActive = true
+            hotWindowDeviceUID = currentDeviceUID
+            hotWindowResolvedDeviceUID = currentResolvedDeviceUID
+            lastWarmUpTimestamp = now()
             armIdleCooldownIfNeeded()
         }
         return result
@@ -1226,15 +1257,15 @@ actor AudioCapture {
     /// anterior) e o HAL recém-trocado, mesmo com `AudioUnitUninitialize`/`Initialize`.
     /// Trocar o default do sistema e deixar o `AVAudioEngine` nascer já com o device
     /// correto evita o mismatch.
-    private func overrideSystemDefaultInput(uniqueID: String, scope: String) throws {
+    private func overrideSystemDefaultInput(uniqueID: String, scope: String) async throws {
         let meta: [String: String] = ["scope": scope]
         let interval = PerfSignposter.begin(.overrideDefaultInput, metadata: meta)
         defer {
             PerfSignposter.end(interval, metadata: meta)
         }
 
-        let deviceID = try findAudioDeviceID(for: uniqueID)
-        let current = currentDefaultInputDeviceID()
+        let deviceID = try defaultInputAccessor.findDeviceID(uniqueID)
+        let current = defaultInputAccessor.currentID()
         logger.debug("overrideSystemDefaultInput: default atual=\(String(describing: current)) alvo=\(deviceID) uid=\(uniqueID, privacy: .private)")
 
         if let current, current == deviceID {
@@ -1244,7 +1275,9 @@ actor AudioCapture {
             return
         }
 
-        try setDefaultInputDeviceID(deviceID)
+        try defaultInputAccessor.setID(deviceID)
+        defaultInputOverrideGeneration &+= 1
+        let generation = defaultInputOverrideGeneration
         if originalDefaultInputDeviceID == nil || current != overriddenDefaultInputDeviceID {
             originalDefaultInputDeviceID = current
         }
@@ -1252,13 +1285,27 @@ actor AudioCapture {
 
         // A troca do default propaga ASSÍNCRONO no HAL. Criar o AVAudioEngine
         // antes dela assentar liga o inputNode no device ANTIGO — a gravação
-        // "funciona" mas capta o mic errado (ou silêncio). Espera curta até o
-        // HAL refletir o novo default (tipicamente < 30 ms; teto de 300 ms).
+        // "funciona" mas capta o mic errado (ou silêncio). Espera cooperativa curta
+        // até o HAL refletir o novo default (tipicamente < 30 ms; teto de 300 ms).
         let deadline = CFAbsoluteTimeGetCurrent() + 0.3
-        while currentDefaultInputDeviceID() != deviceID, CFAbsoluteTimeGetCurrent() < deadline {
-            usleep(10_000)
+        while defaultInputAccessor.currentID() != deviceID,
+              CFAbsoluteTimeGetCurrent() < deadline,
+              generation == defaultInputOverrideGeneration,
+              !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                break
+            }
         }
-        if currentDefaultInputDeviceID() != deviceID {
+        if Task.isCancelled {
+            if generation == defaultInputOverrideGeneration {
+                restoreSystemDefaultInput()
+            }
+            throw CancellationError()
+        }
+        guard generation == defaultInputOverrideGeneration else { return }
+        if defaultInputAccessor.currentID() != deviceID {
             logger.error("overrideSystemDefaultInput: HAL não refletiu o novo default em 300ms (uid=\(uniqueID, privacy: .private)) — engine pode nascer no device antigo")
         }
 
@@ -1268,6 +1315,7 @@ actor AudioCapture {
     /// Restaura o default input device ao valor salvo em `originalDefaultInputDeviceID`.
     /// Idempotente — no-op se nada foi salvo.
     private func restoreSystemDefaultInput() {
+        defaultInputOverrideGeneration &+= 1
         defer {
             originalDefaultInputDeviceID = nil
             overriddenDefaultInputDeviceID = nil
@@ -1277,10 +1325,10 @@ actor AudioCapture {
         guard let original = Self.restorationDeviceID(
             original: originalDefaultInputDeviceID,
             overridden: overriddenDefaultInputDeviceID,
-            current: currentDefaultInputDeviceID()
+            current: defaultInputAccessor.currentID()
         ) else { return }
         do {
-            try setDefaultInputDeviceID(original)
+            try defaultInputAccessor.setID(original)
             logger.debug("restoreSystemDefaultInput: restaurado para deviceID=\(original)")
         } catch {
             logger.error("restoreSystemDefaultInput: falhou restaurar para deviceID=\(original) erro=\(String(describing: error), privacy: .private)")
@@ -1296,7 +1344,7 @@ actor AudioCapture {
         return original
     }
 
-    private func currentDefaultInputDeviceID() -> AudioDeviceID? {
+    private nonisolated static func currentCoreAudioDefaultInputDeviceID() -> AudioDeviceID? {
         var deviceID: AudioDeviceID = 0
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
@@ -1311,7 +1359,7 @@ actor AudioCapture {
         return status == noErr ? deviceID : nil
     }
 
-    private func setDefaultInputDeviceID(_ deviceID: AudioDeviceID) throws {
+    private nonisolated static func setCoreAudioDefaultInputDeviceID(_ deviceID: AudioDeviceID) throws {
         var target = deviceID
         let size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
@@ -1330,7 +1378,7 @@ actor AudioCapture {
     }
 
     /// Busca o AudioDeviceID do CoreAudio pelo uniqueID do AVCaptureDevice
-    private func findAudioDeviceID(for uniqueID: String) throws -> AudioDeviceID {
+    private nonisolated static func findCoreAudioDeviceID(for uniqueID: String) throws -> AudioDeviceID {
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,

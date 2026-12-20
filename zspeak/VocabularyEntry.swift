@@ -197,12 +197,9 @@ enum PTBRVocabularyGuard {
             .filter { !$0.isEmpty }
         guard !words.isEmpty else { return true }
 
-        if words.count == 1 {
-            let norm = normalized(words[0])
-            return commonPTBRCollisionWords.contains(norm)
-        }
-        // Para spans multi-palavra, bloqueia apenas se TODAS as palavras forem stopwords PT-BR.
-        return words.allSatisfy { ptbrStopwords.contains(normalized($0)) }
+        // Protege palavra isolada ou span multi-palavra que contenha qualquer
+        // stopword ou palavra comum de colisão em PT-BR (ex.: "a parte", "na pasta", "esta pronto").
+        return words.contains { commonPTBRCollisionWords.contains(normalized($0)) }
     }
 
     /// Avalia risco de colisão de um termo `.global` com palavras comuns em PT-BR.
