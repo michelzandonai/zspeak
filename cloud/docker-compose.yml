@@ -33,7 +33,11 @@ services:
       HOST: 0.0.0.0
       PORT: 4174
       TRUST_PROXY: "true"
-      DATABASE_URL: postgres://${POSTGRES_USER:-zspeak}:${POSTGRES_PASSWORD}@zspeak-db:5432/${POSTGRES_DB:-zspeak}
+      PGHOST: zspeak-db
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-zspeak}
+      PGUSER: ${POSTGRES_USER:-zspeak}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
       ZSPEAK_OTA_LATEST_FILE: /opt/zspeak/ota/latest.json
       ZSPEAK_ALLOW_PUBLIC_REGISTRATION: ${ZSPEAK_ALLOW_PUBLIC_REGISTRATION:-false}
       ZSPEAK_REGISTER_INVITE_CODE: ${ZSPEAK_REGISTER_INVITE_CODE:-}
@@ -44,8 +48,21 @@ services:
       - /opt/zspeak/ota:/opt/zspeak/ota:ro
     networks:
       - zspeak-internal
-    mem_limit: 192m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    mem_limit: 256m
     cpus: 0.50
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4174/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
 networks:
   zspeak-internal:
