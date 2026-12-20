@@ -186,6 +186,9 @@ struct TextInserter {
 
     // MARK: - Validação de Campo Editável via Accessibility
 
+    /// Timeout das chamadas AX IPC para evitar travar a `@MainActor` em apps congelados.
+    static let axMessagingTimeout: Float = 0.15
+
     /// Verifica via Accessibility API se o elemento atualmente focado no app alvo
     /// aceita edição de texto. Retorna `false` quando não há campo editável detectado,
     /// preservando a transcrição no clipboard como fallback seguro.
@@ -198,16 +201,23 @@ struct TextInserter {
         let element: AXUIElement?
         if let app {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
-            element = copyFocusedElement(from: appElement) ?? copyFocusedElement(from: AXUIElementCreateSystemWide())
+            AXUIElementSetMessagingTimeout(appElement, axMessagingTimeout)
+            let systemElement = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(systemElement, axMessagingTimeout)
+            element = copyFocusedElement(from: appElement) ?? copyFocusedElement(from: systemElement)
         } else {
-            element = copyFocusedElement(from: AXUIElementCreateSystemWide())
+            let systemElement = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(systemElement, axMessagingTimeout)
+            element = copyFocusedElement(from: systemElement)
         }
 
         guard let element else { return false }
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeout)
         return isAXElementEditable(element)
     }
 
     private static func copyFocusedElement(from root: AXUIElement) -> AXUIElement? {
+        AXUIElementSetMessagingTimeout(root, axMessagingTimeout)
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(
             root,
@@ -216,7 +226,9 @@ struct TextInserter {
         )
         guard error == .success, let value else { return nil }
         guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return unsafeBitCast(value, to: AXUIElement.self)
+        let element = unsafeBitCast(value, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeout)
+        return element
     }
 
     private static func isAXElementEditable(_ element: AXUIElement) -> Bool {
@@ -394,9 +406,9 @@ struct TextInserter {
 
     private static func focusedEditor(pid: pid_t) -> AXUIElement? {
         let root = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(root, 0.15)
+        AXUIElementSetMessagingTimeout(root, axMessagingTimeout)
         guard let element = copyFocusedElement(from: root) else { return nil }
-        AXUIElementSetMessagingTimeout(element, 0.15)
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeout)
         var actual: pid_t = 0
         guard AXUIElementGetPid(element, &actual) == .success, actual == pid else { return nil }
         return element

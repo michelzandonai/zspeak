@@ -353,12 +353,19 @@ struct ZSpeakApp: App {
             accessibilityManager.requestPermission()
         }
 
+        // Desacopla erros da tradução de seleção do `AppState.errorMessage` para evitar
+        // que iniciar/dispensar uma tradução limpe alertas de ditado (ou vice-versa).
+        state.selectionTranslationCoordinator.onErrorMessageChange = nil
+
         // Injeta PromptModeManager e providers de contexto no HotkeyManager
         hotkeyManager.promptModeManager = promptMode
         hotkeyManager.isRecordingProvider = { state.isRecordingOrPreparing }
         hotkeyManager.recordingDurationProvider = { state.currentRecordingDuration }
         hotkeyManager.hasDismissibleOverlayProvider = {
-            state.isSelectionTranslationVisible || state.transientNotice != nil
+            HotkeyManager.shouldConsumeEscapeForOverlay(
+                isSelectionTranslationVisible: state.isSelectionTranslationVisible,
+                transientNoticeKind: state.transientNotice?.kind
+            )
         }
         hotkeyManager.onEscapeConfirmationChanged = { awaiting in
             state.isAwaitingEscapeConfirmation = awaiting
@@ -377,7 +384,8 @@ struct ZSpeakApp: App {
             onCancelRecording: {
                 if state.isRecordingOrPreparing {
                     state.cancelRecording()
-                } else if !state.dismissSelectionTranslation() {
+                } else if !state.dismissSelectionTranslation(),
+                          state.transientNotice?.kind == .error {
                     state.dismissTransientNotice()
                 }
             },

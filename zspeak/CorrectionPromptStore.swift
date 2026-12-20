@@ -11,6 +11,14 @@ final class CorrectionPromptStore {
 
     var onLocalMutation: (@MainActor () -> Void)?
 
+    /// Último erro de persistência (observável para UI e testes).
+    private(set) var lastSaveError: String?
+
+    private static let seedFlagNames: [String] = [
+        ".correction_prompts_defaults_seeded",
+        ".correction_prompts_defaults_seeded_v2",
+    ]
+
     private var deletedTombstones: [CorrectionPrompt] = []
     private var lastKnownPromptsByID: [UUID: CorrectionPrompt] = [:]
     private let baseDirectory: URL
@@ -30,13 +38,14 @@ final class CorrectionPromptStore {
         promptsFile = appDir.appendingPathComponent("correction-prompts.json")
         persistQueue = StorePersistQueue.shared(forFileAt: promptsFile)
         let promptsFileExists = FileManager.default.fileExists(atPath: promptsFile.path)
-        try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        } catch {
+            StoreLog.shared.log("CorrectionPromptStore: falha ao criar diretório \(appDir.lastPathComponent): \(error)")
+        }
         prompts = loadPrompts()
         let compacted = compactDeletedTombstones()
-        seedDefaultsIfNeeded(in: appDir, promptsFileExists: promptsFileExists)
-        if compacted > 0 {
-            saveJSON()
-        }
+        seedDefaultsIfNeeded(in: appDir, promptsFileExists: promptsFileExists, forceSave: compacted > 0)
         captureSyncSnapshot()
     }
 
@@ -46,13 +55,14 @@ final class CorrectionPromptStore {
         promptsFile = baseDirectory.appendingPathComponent("correction-prompts.json")
         persistQueue = StorePersistQueue.shared(forFileAt: promptsFile)
         let promptsFileExists = FileManager.default.fileExists(atPath: promptsFile.path)
-        try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        } catch {
+            StoreLog.shared.log("CorrectionPromptStore: falha ao criar diretório \(baseDirectory.lastPathComponent): \(error)")
+        }
         prompts = loadPrompts()
         let compacted = compactDeletedTombstones()
-        seedDefaultsIfNeeded(in: baseDirectory, promptsFileExists: promptsFileExists)
-        if compacted > 0 {
-            saveJSON()
-        }
+        seedDefaultsIfNeeded(in: baseDirectory, promptsFileExists: promptsFileExists, forceSave: compacted > 0)
         captureSyncSnapshot()
     }
 
@@ -330,10 +340,8 @@ final class CorrectionPromptStore {
 
         if changed {
             ensureSingleActivePrompt()
-            markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded", in: baseDirectory)
-            markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded_v2", in: baseDirectory)
             captureSyncSnapshot()
-            saveJSON()
+            saveJSON(completionMarkers: seedFlagURLs())
         }
         return changed
     }
@@ -353,10 +361,16 @@ final class CorrectionPromptStore {
     func resetForAccountSwitch() {
         prompts.removeAll()
         deletedTombstones.removeAll()
-        markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded", in: baseDirectory)
-        markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded_v2", in: baseDirectory)
         captureSyncSnapshot()
-        saveJSON()
+        saveJSON(completionMarkers: seedFlagURLs())
+    }
+
+    func waitForPendingSaves() {
+        persistQueue.sync { }
+    }
+
+    private func seedFlagURLs() -> [URL] {
+        Self.seedFlagNames.map { baseDirectory.appendingPathComponent($0) }
     }
 
     // MARK: - Persistência JSON
@@ -368,24 +382,66 @@ final class CorrectionPromptStore {
         let tombstones: [CorrectionPrompt]?
     }
 
-    /// Captura snapshot no main e enfileira encode+write no background.
-    private func saveJSON() {
-        let snapshot = prompts
-        let tombstoneSnapshot = deletedTombstones
+    /// Grava o envelope de forma atômica e, somente após sucesso, grava os marcadores de seed.
+    nonisolated private static func persistEnvelope(
+        _ envelope: Envelope,
+        to file: URL,
+        completionMarkers: [URL]
+    ) -> String? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+
+        let data: Data
+        do {
+            data = try encoder.encode(envelope)
+        } catch {
+            StoreLog.shared.log("CorrectionPromptStore: falha ao codificar \(file.lastPathComponent): \(error)")
+            return "Não foi possível salvar os prompts."
+        }
+
+        do {
+            try data.write(to: file, options: .atomic)
+        } catch {
+            StoreLog.shared.log("CorrectionPromptStore: falha ao gravar \(file.lastPathComponent): \(error)")
+            return "Não foi possível salvar os prompts."
+        }
+
+        writeCompletionMarkers(completionMarkers)
+        return nil
+    }
+
+    nonisolated private static func writeCompletionMarkers(_ markers: [URL]) {
+        let fm = FileManager.default
+        for marker in markers where !fm.fileExists(atPath: marker.path) {
+            do {
+                try Data().write(to: marker, options: .atomic)
+            } catch {
+                StoreLog.shared.log("CorrectionPromptStore: falha ao gravar flag \(marker.lastPathComponent): \(error)")
+            }
+        }
+    }
+
+    /// Captura snapshot no main e enfileira encode+write no background (ou síncrono em seeds).
+    private func saveJSON(completionMarkers: [URL] = [], synchronous: Bool = false) {
+        let envelope = Envelope(
+            schemaVersion: CorrectionPromptStoreSchema.currentVersion,
+            prompts: prompts,
+            tombstones: deletedTombstones.isEmpty ? nil : deletedTombstones
+        )
         let file = promptsFile
-        persistQueue.async {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-            let envelope = Envelope(
-                schemaVersion: CorrectionPromptStoreSchema.currentVersion,
-                prompts: snapshot,
-                tombstones: tombstoneSnapshot.isEmpty ? nil : tombstoneSnapshot
-            )
-
-            guard let data = try? encoder.encode(envelope) else { return }
-            try? data.write(to: file, options: .atomic)
+        if synchronous {
+            let errorMessage = persistQueue.sync {
+                Self.persistEnvelope(envelope, to: file, completionMarkers: completionMarkers)
+            }
+            lastSaveError = errorMessage
+            return
+        }
+        persistQueue.async { [weak self] in
+            let errorMessage = Self.persistEnvelope(envelope, to: file, completionMarkers: completionMarkers)
+            Task { @MainActor [weak self] in
+                self?.lastSaveError = errorMessage
+            }
         }
     }
 
@@ -429,31 +485,51 @@ final class CorrectionPromptStore {
 
     // MARK: - Defaults
 
-    private func seedDefaultsIfNeeded(in directory: URL, promptsFileExists: Bool) {
+    private func seedDefaultsIfNeeded(in directory: URL, promptsFileExists: Bool, forceSave: Bool) {
+        var pendingMarkers: [URL] = []
+        var anyMutated = false
+
         if promptsFileExists {
-            markSeededIfNeeded(flagName: ".correction_prompts_defaults_seeded", in: directory)
+            let v1Flag = directory.appendingPathComponent(".correction_prompts_defaults_seeded")
+            if !FileManager.default.fileExists(atPath: v1Flag.path) {
+                pendingMarkers.append(v1Flag)
+            }
         } else {
-            seedDefaults(
+            let v1 = seedDefaults(
                 Self.defaultPromptsV1,
                 flagName: ".correction_prompts_defaults_seeded",
                 in: directory
             )
+            anyMutated = anyMutated || v1.mutated
+            if let flagURL = v1.flagURL {
+                pendingMarkers.append(flagURL)
+            }
         }
 
-        seedDefaults(
+        let v2 = seedDefaults(
             Self.defaultPromptsV2,
             flagName: ".correction_prompts_defaults_seeded_v2",
             in: directory
         )
+        anyMutated = anyMutated || v2.mutated
+        if let flagURL = v2.flagURL {
+            pendingMarkers.append(flagURL)
+        }
+
+        if forceSave || anyMutated || (!pendingMarkers.isEmpty && !promptsFileExists) {
+            saveJSON(completionMarkers: pendingMarkers, synchronous: true)
+        } else if !pendingMarkers.isEmpty {
+            Self.writeCompletionMarkers(pendingMarkers)
+        }
     }
 
     private func seedDefaults(
         _ defaults: [CorrectionPrompt],
         flagName: String,
         in directory: URL
-    ) {
+    ) -> (mutated: Bool, flagURL: URL?) {
         let flagURL = directory.appendingPathComponent(flagName)
-        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return }
+        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return (false, nil) }
 
         var mutated = false
         for prompt in defaults where !containsPrompt(named: prompt.name) {
@@ -463,9 +539,8 @@ final class CorrectionPromptStore {
 
         if mutated {
             ensureSingleActivePrompt()
-            saveJSON()
         }
-        markSeededIfNeeded(flagName: flagName, in: directory)
+        return (mutated, flagURL)
     }
 
     private func containsPrompt(named name: String) -> Bool {
@@ -482,12 +557,6 @@ final class CorrectionPromptStore {
         for i in prompts.indices where i != firstActiveIndex {
             prompts[i].isActive = false
         }
-    }
-
-    private func markSeededIfNeeded(flagName: String, in directory: URL) {
-        let flagURL = directory.appendingPathComponent(flagName)
-        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return }
-        try? Data().write(to: flagURL)
     }
 }
 

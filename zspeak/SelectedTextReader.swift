@@ -51,6 +51,13 @@ extension SelectedTextReading {
 
 @MainActor
 struct SelectedTextReader: SelectedTextReading {
+    static let axMessagingTimeout: Float = 0.15
+
+    static func axElement(from value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(value, to: AXUIElement.self)
+    }
+
     func readSelectedText(
         preferSavedFocusedApp: Bool = true,
         allowClipboardFallback: Bool = true
@@ -84,8 +91,10 @@ struct SelectedTextReader: SelectedTextReading {
 
     private func readViaAccessibility(from app: NSRunningApplication) -> SelectedTextSelection? {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeout)
         let element = focusedElement(in: appElement) ?? focusedSystemElement()
         guard let element else { return nil }
+        AXUIElementSetMessagingTimeout(element, Self.axMessagingTimeout)
 
         guard let text = stringAttribute(kAXSelectedTextAttribute, from: element)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -101,26 +110,30 @@ struct SelectedTextReader: SelectedTextReading {
     }
 
     private func focusedElement(in appElement: AXUIElement) -> AXUIElement? {
+        AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeout)
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(
             appElement,
             kAXFocusedUIElementAttribute as CFString,
             &value
         )
-        guard error == .success else { return nil }
-        return value as! AXUIElement?
+        guard error == .success, let element = Self.axElement(from: value) else { return nil }
+        AXUIElementSetMessagingTimeout(element, Self.axMessagingTimeout)
+        return element
     }
 
     private func focusedSystemElement() -> AXUIElement? {
         let systemElement = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemElement, Self.axMessagingTimeout)
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(
             systemElement,
             kAXFocusedUIElementAttribute as CFString,
             &value
         )
-        guard error == .success else { return nil }
-        return value as! AXUIElement?
+        guard error == .success, let element = Self.axElement(from: value) else { return nil }
+        AXUIElementSetMessagingTimeout(element, Self.axMessagingTimeout)
+        return element
     }
 
     private func stringAttribute(_ attribute: String, from element: AXUIElement) -> String? {
@@ -144,7 +157,7 @@ struct SelectedTextReader: SelectedTextReading {
             return nil
         }
 
-        let rangeAXValue = rangeValue as! AXValue
+        let rangeAXValue = unsafeBitCast(rangeValue, to: AXValue.self)
         guard
               AXValueGetType(rangeAXValue) == .cfRange
         else {
@@ -173,7 +186,7 @@ struct SelectedTextReader: SelectedTextReading {
             return nil
         }
 
-        let boundsAXValue = boundsValue as! AXValue
+        let boundsAXValue = unsafeBitCast(boundsValue, to: AXValue.self)
         guard
               AXValueGetType(boundsAXValue) == .cgRect
         else {
@@ -199,6 +212,10 @@ struct SelectedTextReader: SelectedTextReading {
 
         let pasteboard = NSPasteboard.general
         let snapshot = ClipboardSnapshot.capture(from: pasteboard)
+        // Não limpa nem sobrescreve um item pesado/incompleto (ex.: imagem, PDF, vídeo).
+        guard !snapshot.wasSkipped else {
+            return nil
+        }
 
         pasteboard.clearContents()
         let baselineChangeCount = pasteboard.changeCount
