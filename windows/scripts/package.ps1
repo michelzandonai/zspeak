@@ -35,6 +35,17 @@ try {
     }
 
     if (-not $SkipInstaller) {
+        $csprojPath = Join-Path $windowsRoot 'src\ZSpeak.App\ZSpeak.App.csproj'
+        [xml]$csproj = Get-Content $csprojPath -Raw
+        $version = ($csproj.Project.PropertyGroup |
+            ForEach-Object { $_.Version } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Não foi possível ler <Version> de $csprojPath"
+        }
+        $version = $version.Trim()
+
         $candidates = @(
             (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
             (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
@@ -43,7 +54,7 @@ try {
         if (-not $iscc) {
             throw 'Inno Setup 6 não encontrado. Instale com: winget install JRSoftware.InnoSetup'
         }
-        & $iscc (Join-Path $windowsRoot 'installer\zspeak.iss')
+        & $iscc "/DMyAppVersion=$version" (Join-Path $windowsRoot 'installer\zspeak.iss')
         if ($LASTEXITCODE -ne 0) { throw "ISCC falhou com código $LASTEXITCODE" }
     }
 }

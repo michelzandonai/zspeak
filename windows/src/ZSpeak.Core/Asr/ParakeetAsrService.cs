@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using SherpaOnnx;
 using ZSpeak.Core.Audio;
-using ZSpeak.Core.Text;
 
 namespace ZSpeak.Core.Asr;
 
@@ -54,7 +53,7 @@ public sealed class ParakeetAsrService : ITranscriber, IDisposable
 
         using var stream = _recognizer.CreateStream();
         stream.AcceptWaveform(sampleRate, samples);
-        var process = Process.GetCurrentProcess();
+        using var process = Process.GetCurrentProcess();
         process.Refresh();
         var timer = Stopwatch.StartNew();
         _recognizer.Decode(stream);
@@ -62,7 +61,7 @@ public sealed class ParakeetAsrService : ITranscriber, IDisposable
         process.Refresh();
         var audioDuration = TimeSpan.FromSeconds(samples.Length / (double)sampleRate);
         return new TranscriptionResult(
-            PTBRTextNormalizer.Normalize(stream.Result.Text),
+            stream.Result.Text ?? string.Empty,
             audioDuration,
             timer.Elapsed,
             timer.Elapsed.TotalSeconds / audioDuration.TotalSeconds,

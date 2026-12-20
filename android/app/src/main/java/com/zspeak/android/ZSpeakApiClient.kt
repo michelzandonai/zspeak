@@ -72,6 +72,23 @@ object OtaVersionComparator {
     }
 }
 
+object OtaSha256 {
+    private val HEX_64 = Regex("^[0-9a-f]{64}$")
+
+    /** Normaliza para lowercase e valida SHA-256 hexadecimal completo (64 caracteres). */
+    fun normalizeOrNull(raw: String?): String? {
+        val normalized = raw?.trim()?.lowercase().orEmpty()
+        return normalized.takeIf { HEX_64.matches(it) }
+    }
+
+    fun requireValid(raw: String?): String {
+        return normalizeOrNull(raw)
+            ?: throw ZSpeakApiException.ServerError(
+                "Atualização OTA bloqueada: SHA-256 ausente ou inválido.",
+            )
+    }
+}
+
 sealed class ZSpeakApiException(message: String) : Exception(message) {
     class Unauthorized : ZSpeakApiException("Token inválido. Refaça o pareamento com o Mac.")
     class RateLimited(val retryAfterSeconds: Int?) : ZSpeakApiException(
@@ -336,6 +353,7 @@ class ZSpeakApiClient {
         if (!allowedScheme) {
             throw ZSpeakApiException.ServerError("URL de download OTA inválida.")
         }
+        val normalizedExpected = OtaSha256.requireValid(expectedSha256)
 
         val parentDir = destinationFile.parentFile
         if (parentDir != null && !parentDir.exists()) {
@@ -390,13 +408,10 @@ class ZSpeakApiClient {
                 onProgress(downloadedBytes, effectiveTotal, 100)
             }
 
-            val normalizedExpected = expectedSha256.trim().lowercase()
-            if (normalizedExpected.isNotEmpty()) {
-                val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-                if (actualHex != normalizedExpected) {
-                    tmpFile.delete()
-                    throw ZSpeakApiException.ServerError("Falha de integridade (SHA-256) ao baixar atualização.")
-                }
+            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+            if (actualHex != normalizedExpected) {
+                tmpFile.delete()
+                throw ZSpeakApiException.ServerError("Falha de integridade (SHA-256) ao baixar atualização.")
             }
 
             if (destinationFile.exists()) {
