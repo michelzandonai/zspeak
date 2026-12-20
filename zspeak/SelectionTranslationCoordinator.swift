@@ -21,7 +21,11 @@ final class SelectionTranslationCoordinator {
     var anchorRect: NSRect?
     var presentation: SelectionTranslationPresentation = .fullTranslation
     var errorMessage: String? {
-        didSet { onErrorMessageChange?(errorMessage) }
+        didSet {
+            // Não propaga limpeza (`nil`) para não apagar erros não relacionados do AppState.
+            guard errorMessage != oldValue, let errorMessage else { return }
+            onErrorMessageChange?(errorMessage)
+        }
     }
     var selectedLookupTerm: String?
     var lookupTranslation: String?
@@ -39,6 +43,7 @@ final class SelectionTranslationCoordinator {
 
     private let llmManager: any LLMCorrecting
     private let selectionReader: any SelectedTextReading
+    private let eventTapInstaller: (() -> Bool)?
     /// Identifica a tradução em voo. Todo write de estado pós-await confere
     /// este ID: parciais atrasadas de uma tradução cancelada/dispensada (o hop
     /// `Task { @MainActor }` não herda o cancelamento da task de origem) não
@@ -46,31 +51,57 @@ final class SelectionTranslationCoordinator {
     private var translationRunID: UUID?
     private var translationTask: Task<Void, Never>?
     private var lookupTask: Task<Void, Never>?
-    private var ambientLookupTask: Task<Void, Never>?
-    private var ambientPollingTask: Task<Void, Never>?
-    private var ambientDismissTask: Task<Void, Never>?
-    private var ambientEventTap: CFMachPort?
-    private var ambientRunLoopSource: CFRunLoopSource?
+    @ObservationIgnored
+    nonisolated(unsafe) private var ambientLookupTask: Task<Void, Never>?
+    @ObservationIgnored
+    nonisolated(unsafe) private var ambientPollingTask: Task<Void, Never>?
+    @ObservationIgnored
+    nonisolated(unsafe) private var ambientDismissTask: Task<Void, Never>?
+    @ObservationIgnored
+    nonisolated(unsafe) private var ambientEventTap: CFMachPort?
+    @ObservationIgnored
+    nonisolated(unsafe) private var ambientRunLoopSource: CFRunLoopSource?
+    private(set) var isAmbientEventTapActive: Bool = false
+    var isAmbientSelectionPollingActive: Bool { ambientPollingTask != nil }
     private var lookupCache: [String: String] = [:]
     private var activeLookupCacheKey: String?
     private var lastAmbientSelectionKey: String?
 
+    /// Só usa polling de 350ms quando o tap global de mouse não está ativo.
+    static func shouldPollAmbientSelection(isEnabled: Bool, isEventTapActive: Bool) -> Bool {
+        isEnabled && !isEventTapActive
+    }
+
     init(
         llmManager: any LLMCorrecting,
         selectionReader: any SelectedTextReading,
-        ambientLookupEnabled: Bool? = nil
+        ambientLookupEnabled: Bool? = nil,
+        eventTapInstaller: (() -> Bool)? = nil
     ) {
         self.llmManager = llmManager
         self.selectionReader = selectionReader
+        self.eventTapInstaller = eventTapInstaller
         self.isAmbientLookupEnabled = ambientLookupEnabled
             ?? UserDefaults.standard.bool(forKey: Self.ambientLookupEnabledDefaultsKey)
 
         if isAmbientLookupEnabled {
-            createAmbientLookupEventTap()
-            startAmbientSelectionPolling()
+            updateAmbientSelectionMonitoring()
             Task {
                 await llmManager.setKeepAlive(true)
             }
+        }
+    }
+
+    deinit {
+        ambientPollingTask?.cancel()
+        ambientLookupTask?.cancel()
+        ambientDismissTask?.cancel()
+        if let source = ambientRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let tap = ambientEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
     }
 
@@ -169,8 +200,7 @@ final class SelectionTranslationCoordinator {
 
     func refreshAmbientLookupEventTap() {
         guard isAmbientLookupEnabled else { return }
-        createAmbientLookupEventTap()
-        startAmbientSelectionPolling()
+        updateAmbientSelectionMonitoring()
     }
 
     func lookupWord(
@@ -337,8 +367,7 @@ final class SelectionTranslationCoordinator {
 
     private func handleAmbientLookupModeChange() {
         if isAmbientLookupEnabled {
-            createAmbientLookupEventTap()
-            startAmbientSelectionPolling()
+            updateAmbientSelectionMonitoring()
             Task {
                 await llmManager.setKeepAlive(true)
             }
@@ -357,10 +386,31 @@ final class SelectionTranslationCoordinator {
         }
     }
 
+    private func updateAmbientSelectionMonitoring() {
+        createAmbientLookupEventTap()
+        if Self.shouldPollAmbientSelection(isEnabled: isAmbientLookupEnabled, isEventTapActive: isAmbientEventTapActive) {
+            startAmbientSelectionPolling()
+        } else {
+            stopAmbientSelectionPolling()
+            // Faz uma leitura inicial única quando o tap assume o monitoramento.
+            ambientLookupTask?.cancel()
+            ambientLookupTask = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                await self.readAmbientSelection(allowClipboardFallback: false)
+            }
+        }
+    }
+
     private func createAmbientLookupEventTap() {
         removeAmbientLookupEventTap()
 
+        if let eventTapInstaller {
+            isAmbientEventTapActive = eventTapInstaller()
+            return
+        }
+
         guard AXIsProcessTrusted() else {
+            isAmbientEventTapActive = false
             selectionTranslationLogger.debug("Modo Tradução ativo, mas Accessibility ainda não foi concedida")
             return
         }
@@ -374,13 +424,24 @@ final class SelectionTranslationCoordinator {
             options: .listenOnly,
             eventsOfInterest: CGEventMask(eventMask),
             callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
-                guard type == .leftMouseUp, let refcon else {
+                guard let refcon else {
                     return Unmanaged.passUnretained(event)
                 }
 
                 let coordinator = Unmanaged<SelectionTranslationCoordinator>
                     .fromOpaque(refcon)
                     .takeUnretainedValue()
+
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let eventTap = coordinator.ambientEventTap {
+                        CGEvent.tapEnable(tap: eventTap, enable: true)
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+
+                guard type == .leftMouseUp else {
+                    return Unmanaged.passUnretained(event)
+                }
 
                 Task { @MainActor in
                     coordinator.handleAmbientMouseUp()
@@ -390,6 +451,7 @@ final class SelectionTranslationCoordinator {
             },
             userInfo: refcon
         ) else {
+            isAmbientEventTapActive = false
             selectionTranslationLogger.error("Não foi possível criar event tap do Modo Tradução")
             return
         }
@@ -400,6 +462,7 @@ final class SelectionTranslationCoordinator {
             CFRunLoopAddSource(CFRunLoopGetMain(), ambientRunLoopSource, .commonModes)
         }
         CGEvent.tapEnable(tap: tap, enable: true)
+        isAmbientEventTapActive = true
         selectionTranslationLogger.debug("Event tap do Modo Tradução criado")
     }
 
@@ -414,6 +477,7 @@ final class SelectionTranslationCoordinator {
             CFMachPortInvalidate(tap)
             ambientEventTap = nil
         }
+        isAmbientEventTapActive = false
     }
 
     private func handleAmbientMouseUp() {

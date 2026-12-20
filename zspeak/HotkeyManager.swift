@@ -635,6 +635,16 @@ final class HotkeyManager {
 
     // MARK: - Escape Inteligente
 
+    /// Só permite que `ESC` global dispense tradução, modal ou aviso `.error` — toasts
+    /// `.info`/`.warning` não devem engolir `ESC` em apps externos como Vim ou terminais.
+    static func shouldConsumeEscapeForOverlay(
+        isSelectionTranslationVisible: Bool,
+        transientNoticeKind: OverlayNotice.Kind?,
+        isModalVisible: Bool = false
+    ) -> Bool {
+        isSelectionTranslationVisible || isModalVisible || transientNoticeKind == .error
+    }
+
     /// Trata o pressionamento de ESC. Retorna `true` se o zspeak consumiu o evento
     /// (o CGEvent tap retorna `nil`, impedindo vazamento para Vim/modais/autocomplete).
     ///

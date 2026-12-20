@@ -11,6 +11,9 @@ final class BenchmarkStore {
     /// para evitar gravar erros do ASR como gabarito definitivo.
     private(set) var reviewedFixtureIDs: Set<UUID> = []
 
+    /// Último erro de persistência (observável para UI e testes).
+    private(set) var lastSaveError: String?
+
     private let baseDir: URL
     private let audioDir: URL
     private let fixturesFile: URL
@@ -35,7 +38,11 @@ final class BenchmarkStore {
         audioDir = defaultBase.appendingPathComponent("audio", isDirectory: true)
         fixturesFile = defaultBase.appendingPathComponent("fixtures.json")
         persistQueue = StorePersistQueue.shared(forFileAt: fixturesFile)
-        try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+        } catch {
+            StoreLog.shared.log("BenchmarkStore: falha ao criar diretório \(audioDir.lastPathComponent): \(error)")
+        }
         hasLoadedFromDisk = false
     }
 
@@ -46,7 +53,11 @@ final class BenchmarkStore {
         audioDir = baseDirectory.appendingPathComponent("audio", isDirectory: true)
         fixturesFile = baseDirectory.appendingPathComponent("fixtures.json")
         persistQueue = StorePersistQueue.shared(forFileAt: fixturesFile)
-        try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+        } catch {
+            StoreLog.shared.log("BenchmarkStore: falha ao criar diretório \(audioDir.lastPathComponent): \(error)")
+        }
         if !deferLoad {
             let loaded = loadFixturesFromDisk()
             fixtures = loaded.fixtures
@@ -656,6 +667,10 @@ final class BenchmarkStore {
         let reviewedFixtureIDs: [UUID]?
     }
 
+    func waitForPendingSaves() {
+        persistQueue.sync { }
+    }
+
     /// Captura snapshot no main e enfileira encode+write no background.
     /// Protegido por `hasLoadedFromDisk` para nunca sobrescrever `fixtures.json` antes do load.
     private func saveJSON() {
@@ -665,7 +680,7 @@ final class BenchmarkStore {
         let reviewedSnapshot = Array(reviewedFixtureIDs.intersection(validIDs))
             .sorted { $0.uuidString < $1.uuidString }
         let file = fixturesFile
-        persistQueue.async {
+        persistQueue.async { [weak self] in
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -676,8 +691,28 @@ final class BenchmarkStore {
                 reviewedFixtureIDs: reviewedSnapshot.isEmpty ? nil : reviewedSnapshot
             )
 
-            guard let data = try? encoder.encode(envelope) else { return }
-            try? data.write(to: file, options: .atomic)
+            let data: Data
+            do {
+                data = try encoder.encode(envelope)
+            } catch {
+                StoreLog.shared.log("BenchmarkStore: falha ao codificar \(file.lastPathComponent): \(error)")
+                Task { @MainActor [weak self] in
+                    self?.lastSaveError = "Não foi possível salvar os benchmarks."
+                }
+                return
+            }
+
+            do {
+                try data.write(to: file, options: .atomic)
+                Task { @MainActor [weak self] in
+                    self?.lastSaveError = nil
+                }
+            } catch {
+                StoreLog.shared.log("BenchmarkStore: falha ao gravar \(file.lastPathComponent): \(error)")
+                Task { @MainActor [weak self] in
+                    self?.lastSaveError = "Não foi possível salvar os benchmarks."
+                }
+            }
         }
     }
 

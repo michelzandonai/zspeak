@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import Observation
 
@@ -21,6 +22,8 @@ final class CloudSyncManager {
     static let defaultBaseRetryDelaySeconds: TimeInterval = 5
     static let defaultMaxRetryDelaySeconds: TimeInterval = 300
     static let maxAutomaticRetries = 6
+    static let privateSyncDirectoryName = "cloud-sync-private"
+    static let defaultPreCloudBackupRetention: TimeInterval = 30 * 24 * 60 * 60
 
     var user: MacCloudUserProfile?
     var sessions: [MacCloudSessionInfo] = []
@@ -705,6 +708,8 @@ final class CloudSyncManager {
                 accountStore.syncCursor = latestPullCursor
             }
             if let url = try? pendingURL(for: activeUser.id) { try? FileManager.default.removeItem(at: url) }
+            if let legacyURL = try? legacyPendingURL(for: activeUser.id) { try? FileManager.default.removeItem(at: legacyURL) }
+            cleanupOldPreCloudBackups()
             accountStore.lastSyncAt = finalDisplaySyncTime
             lastSyncAt = finalDisplaySyncTime
             lastSyncSucceeded = true
@@ -789,7 +794,86 @@ final class CloudSyncManager {
         }
     }
 
-    private func pendingURL(for owner: String) throws -> URL {
+    static func privateSyncDirectory(in appSupportDirectory: URL) -> URL {
+        appSupportDirectory.appendingPathComponent(privateSyncDirectoryName, isDirectory: true)
+    }
+
+    private static func ensurePrivateDirectory(at directory: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    }
+
+    /// Grava o arquivo já com permissão `0o600` na criação do arquivo temporário e faz
+    /// `rename` atômico para eliminar qualquer janela `0o644` em disco.
+    static func writePrivateFile(
+        _ data: Data,
+        to url: URL,
+        enforceDirectoryPermissions: Bool = true
+    ) throws {
+        let directory = url.deletingLastPathComponent()
+        if enforceDirectoryPermissions {
+            try ensurePrivateDirectory(at: directory)
+        } else {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+
+        let tempURL = directory.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var moved = false
+        defer {
+            if !moved {
+                unlink(tempURL.path)
+            }
+        }
+
+        guard fchmod(fd, 0o600) == 0 else {
+            let err = errno
+            close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = Darwin.write(fd, baseAddress.advanced(by: offset), rawBuffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    let err = errno
+                    close(fd)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                }
+                offset += written
+            }
+        }
+
+        _ = fsync(fd)
+        guard close(fd) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        guard rename(tempURL.path, url.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        moved = true
+    }
+
+    func pendingURL(for owner: String) throws -> URL {
+        guard let appSupportDirectory else { throw CocoaError(.fileNoSuchFile) }
+        let key = Self.recordDigest([accountStore.baseURL, owner])
+        return Self.privateSyncDirectory(in: appSupportDirectory).appendingPathComponent("pending-\(key).json")
+    }
+
+    private func legacyPendingURL(for owner: String) throws -> URL {
         guard let appSupportDirectory else { throw CocoaError(.fileNoSuchFile) }
         let key = Self.recordDigest([accountStore.baseURL, owner])
         return appSupportDirectory.appendingPathComponent("pending-\(key).json")
@@ -800,6 +884,7 @@ final class CloudSyncManager {
         guard transcriptionStore?.requiresRecovery != true else { throw CocoaError(.fileReadCorruptFile) }
         let manifest = syncedManifest?.userId == owner ? syncedManifest : nil
         let url = try pendingURL(for: owner)
+        let legacyURL = try legacyPendingURL(for: owner)
         let prefs = currentPreferencesValues()
         let dirtyPrefs = preferencesDirty || accountStore.localPreferencesUpdatedAt != nil
             || (accountStore.lastSyncedPreferences.map { $0 != prefs } ?? false)
@@ -815,12 +900,14 @@ final class CloudSyncManager {
         )
         if pending.isEmpty {
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            if FileManager.default.fileExists(atPath: legacyURL.path) { try FileManager.default.removeItem(at: legacyURL) }
             return
         }
         let data = try JSONEncoder().encode(pending)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try Self.writePrivateFile(data, to: url)
+        if FileManager.default.fileExists(atPath: legacyURL.path) {
+            try? FileManager.default.removeItem(at: legacyURL)
+        }
         guard try Data(contentsOf: url) == data else { throw CocoaError(.fileWriteUnknown) }
     }
 
@@ -829,12 +916,18 @@ final class CloudSyncManager {
             throw MacCloudAPIError.serverError("Recupere o histórico local antes de trocar de conta.")
         }
         let url = try pendingURL(for: newUser.id)
+        let legacyURL = try legacyPendingURL(for: newUser.id)
         var pending: PendingChanges?
         do {
             pending = try JSONDecoder().decode(PendingChanges.self, from: Data(contentsOf: url))
             guard pending?.owner == newUser.id else { throw CocoaError(.fileReadCorruptFile) }
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            pending = nil
+            do {
+                pending = try JSONDecoder().decode(PendingChanges.self, from: Data(contentsOf: legacyURL))
+                guard pending?.owner == newUser.id else { throw CocoaError(.fileReadCorruptFile) }
+            } catch let legacyError as CocoaError where legacyError.code == .fileReadNoSuchFile {
+                pending = nil
+            }
         }
         if let previous = user?.id ?? accountStore.lastSyncedUserId, previous != newUser.id {
             try savePendingChanges(for: previous)
@@ -902,13 +995,69 @@ final class CloudSyncManager {
     private func createPreCloudBackupsIfNeeded() {
         guard let dir = appSupportDirectory else { return }
         let fm = FileManager.default
+        let privateDir = Self.privateSyncDirectory(in: dir)
         for filename in ["vocabulary.json", "history.json", "correction-prompts.json"] {
+            let backupName = "\(filename).pre-cloud-sync.bak"
             let source = dir.appendingPathComponent(filename)
-            let backup = dir.appendingPathComponent("\(filename).pre-cloud-sync.bak")
+            let legacyBackup = dir.appendingPathComponent(backupName)
+            let backup = privateDir.appendingPathComponent(backupName)
+
+            if fm.fileExists(atPath: legacyBackup.path), !fm.fileExists(atPath: backup.path) {
+                do {
+                    let data = try Data(contentsOf: legacyBackup)
+                    try Self.writePrivateFile(data, to: backup)
+                    try fm.removeItem(at: legacyBackup)
+                } catch {
+                    StoreLog.shared.log("CloudSyncManager: falha ao migrar backup \(backupName): \(error)")
+                }
+                continue
+            }
+
             if fm.fileExists(atPath: source.path), !fm.fileExists(atPath: backup.path) {
-                try? fm.copyItem(at: source, to: backup)
+                do {
+                    let data = try Data(contentsOf: source)
+                    try Self.writePrivateFile(data, to: backup)
+                } catch {
+                    StoreLog.shared.log("CloudSyncManager: falha ao criar backup privado \(backupName): \(error)")
+                }
             }
         }
+    }
+
+    /// Remove backups `.pre-cloud-sync.bak` mais antigos que `maxAge` (tanto no diretório
+    /// privado `0o700` quanto no diretório legado de `appSupportDirectory`).
+    @discardableResult
+    func cleanupOldPreCloudBackups(
+        olderThan maxAge: TimeInterval = CloudSyncManager.defaultPreCloudBackupRetention,
+        referenceDate: Date = Date()
+    ) -> Int {
+        guard let dir = appSupportDirectory else { return 0 }
+        let fm = FileManager.default
+        let cutoff = referenceDate.addingTimeInterval(-max(0, maxAge))
+        let searchDirs = [
+            Self.privateSyncDirectory(in: dir),
+            dir,
+        ]
+        var removed = 0
+        for searchDir in searchDirs {
+            guard let items = try? fm.contentsOfDirectory(
+                at: searchDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in items where url.lastPathComponent.hasSuffix(".pre-cloud-sync.bak") {
+                let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                if let modified, modified < cutoff {
+                    do {
+                        try fm.removeItem(at: url)
+                        removed += 1
+                    } catch {
+                        StoreLog.shared.log("CloudSyncManager: falha ao remover backup antigo \(url.lastPathComponent): \(error)")
+                    }
+                }
+            }
+        }
+        return removed
     }
 
     // MARK: - Manifesto de estado sincronizado (dirty tracking)
@@ -1045,10 +1194,11 @@ final class CloudSyncManager {
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(manifest) else { return }
         if let fileURL = manifestFileURL {
-            if let dir = appSupportDirectory {
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            do {
+                try Self.writePrivateFile(data, to: fileURL, enforceDirectoryPermissions: false)
+            } catch {
+                StoreLog.shared.log("CloudSyncManager: falha ao gravar manifesto \(fileURL.lastPathComponent): \(error)")
             }
-            try? data.write(to: fileURL, options: .atomic)
         } else {
             userDefaults.set(data, forKey: Self.manifestDefaultsKey)
         }
