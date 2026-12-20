@@ -4027,6 +4027,34 @@ final class IOSVocabularyStoreTests: XCTestCase {
         XCTAssertEqual(restoredCount, 1)
         XCTAssertTrue(reloaded.entries.contains { $0.term == "zspeak" })
     }
+
+    func testHistoryAndVocabularyPersistenceAvoidsProtectionNone() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zspeak-protection-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let history = TranscriptionHistoryStore(directory: dir)
+        history.append(id: "p-1", text: "Segredo local", timestampEpochSeconds: 1_700_000_000.0)
+        let historyURL = dir.appendingPathComponent("transcription-history.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: historyURL.path))
+        if let historyProtection = try FileManager.default.attributesOfItem(atPath: historyURL.path)[.protectionKey] as? FileProtectionType {
+            XCTAssertNotEqual(historyProtection, .none)
+            XCTAssertEqual(historyProtection, .completeUntilFirstUserAuthentication)
+        }
+
+        let vocabDir = dir.appendingPathComponent("vocab")
+        let vocab = IOSVocabularyStore(baseDirectory: vocabDir)
+        vocab.addEntry(term: "Protegido", aliasesText: "prot")
+        // Novo store executa ioQueue.sync {} garantindo persistência concluída sem sleep.
+        let flushed = IOSVocabularyStore(baseDirectory: vocabDir)
+        XCTAssertTrue(flushed.entries.contains { $0.term == "Protegido" })
+        let vocabURL = vocabDir.appendingPathComponent("vocabulary.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vocabURL.path))
+        if let vocabProtection = try FileManager.default.attributesOfItem(atPath: vocabURL.path)[.protectionKey] as? FileProtectionType {
+            XCTAssertNotEqual(vocabProtection, .none)
+            XCTAssertEqual(vocabProtection, .completeUntilFirstUserAuthentication)
+        }
+    }
 }
 
 final class LocalLiveTranscriptionSessionTests: XCTestCase {

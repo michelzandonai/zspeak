@@ -126,6 +126,40 @@ public sealed class HistoryAndAudioRetentionTests : IDisposable
     }
 
     [Fact]
+    public async Task HistoryStore_RetranscribeAplicaVocabularioAntesDeNormalizacaoUnicaEmContextoDev()
+    {
+        var vocab = new VocabularyStore(_directory);
+        await vocab.LoadAsync(seedDefaults: false);
+        await vocab.AddOrMergeEntryAsync("PR-custom", ["pulo request"], VocabularyEntryContext.Dev);
+
+        var history = new HistoryStore(_directory);
+        await history.LoadAsync();
+        var record = await history.AddRecordAsync(
+            text: "antigo",
+            audioSeconds: 1.0,
+            inferenceSeconds: 0.1,
+            samples: new float[320],
+            saveAudio: true);
+
+        // Texto bruto (como retornado pelo ParakeetAsrService sem normalização prévia):
+        // se o Normalizer rodasse antes, "pulo request" viraria "pull request" e quebraria o alias.
+        var fakeAsr = new FakeTranscriber("  rode pulo request com postgre sql e olamundo  ");
+        var devContexts = new HashSet<VocabularyEntryContext>
+        {
+            VocabularyEntryContext.Global,
+            VocabularyEntryContext.Dev
+        };
+        var updated = await history.RetranscribeAsync(
+            record.Id,
+            fakeAsr,
+            vocab,
+            activeContexts: devContexts,
+            capitalizeSentences: false);
+
+        Assert.Equal("rode PR-custom com PostgreSQL e Olá mundo", updated.Text);
+    }
+
+    [Fact]
     public async Task HistoryStore_ResetForAccountSwitchPreservaWavsMesmoAposReload()
     {
         var store = new HistoryStore(_directory);

@@ -648,11 +648,7 @@ public final class IOSVocabularyStore {
             let envelope = Envelope(schemaVersion: 2, entries: snapshot)
             guard let data = try? encoder.encode(envelope) else { return }
             do {
-                try data.write(to: file, options: .atomic)
-                try? FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.none],
-                    ofItemAtPath: file.path
-                )
+                try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             } catch {
                 // Ignora falha pontual de I/O para não interromper a UI.
             }

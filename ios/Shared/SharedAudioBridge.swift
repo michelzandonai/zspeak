@@ -852,11 +852,7 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             guard let data = try? encoder.encode(items) else { return }
             do {
-                try data.write(to: url, options: .atomic)
-                try? FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.none],
-                    ofItemAtPath: url.path
-                )
+                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             } catch {
                 // Falha pontual em disco não interrompe fluxo do teclado.
             }

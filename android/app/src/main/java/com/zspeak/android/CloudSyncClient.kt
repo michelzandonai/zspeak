@@ -412,11 +412,16 @@ class CloudSyncClient : CloudSyncClientApi {
             val json = JSONObject(raw)
             val androidObj = json.optJSONObject("android")
             val androidInfo = androidObj?.let { obj ->
+                val rawSha256 = if (obj.isNull("sha256")) {
+                    ""
+                } else {
+                    obj.optString("sha256", "").trim().lowercase()
+                }
                 OtaAndroidInfo(
                     version = obj.optString("version", json.optString("version", "")),
                     versionCode = obj.optInt("versionCode", json.optInt("build", 0)),
                     apkUrl = obj.optString("apkUrl", ""),
-                    sha256 = obj.optString("sha256", ""),
+                    sha256 = rawSha256,
                 )
             }
             val notes = if (json.isNull("notes")) {

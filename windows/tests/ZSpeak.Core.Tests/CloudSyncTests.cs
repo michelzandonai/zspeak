@@ -729,6 +729,50 @@ public sealed class CloudSyncTests : IDisposable
         Assert.Equal("v1.default", account.LastSyncCursor);
     }
 
+    [Theory]
+    [InlineData("http://cloud.zspeak.test")]
+    [InlineData("http://192.168.1.10:8080")]
+    [InlineData("http://127.0.0.2:8080")]
+    [InlineData("http://localhost.evil.com:8080")]
+    [InlineData("http://127.0.0.1.nip.io:8080")]
+    [InlineData("ftp://cloud.zspeak.test")]
+    public async Task CloudSyncClient_RejeitaHttpRemotoEEsquemasInvalidosSemEnviarRequisicao(string baseUrl)
+    {
+        var requests = 0;
+        var handler = new StubHttpMessageHandler((_, _) =>
+        {
+            requests++;
+            return JsonResponse(HttpStatusCode.OK, new { ok = true, registrationMode = "invite_only" });
+        });
+        using var http = new HttpClient(handler);
+        using var client = new CloudSyncClient(http);
+
+        var ex = await Assert.ThrowsAsync<CloudApiException>(() => client.GetAuthConfigAsync(baseUrl));
+        Assert.Equal(CloudApiErrorKind.InvalidUrl, ex.Kind);
+        Assert.Equal(0, requests);
+    }
+
+    [Theory]
+    [InlineData("https://cloud.zspeak.test")]
+    [InlineData("http://localhost:8080")]
+    [InlineData("http://127.0.0.1:8080")]
+    [InlineData("http://[::1]:8080")]
+    public async Task CloudSyncClient_PermiteHttpsEHttpEmLoopback(string baseUrl)
+    {
+        var requests = 0;
+        var handler = new StubHttpMessageHandler((_, _) =>
+        {
+            requests++;
+            return JsonResponse(HttpStatusCode.OK, new { ok = true, registrationMode = "invite_only" });
+        });
+        using var http = new HttpClient(handler);
+        using var client = new CloudSyncClient(http);
+
+        var config = await client.GetAuthConfigAsync(baseUrl);
+        Assert.True(config.Ok);
+        Assert.Equal(1, requests);
+    }
+
     private async Task<(CloudSyncManager Manager, CloudAccountStore Account, VocabularyStore Vocab, HistoryStore History, AppSettings Settings, FakeCloudSyncClient Client)> CreateHarnessAsync()
     {
         var account = new CloudAccountStore(_directory, new InMemoryCloudTokenStorage());
