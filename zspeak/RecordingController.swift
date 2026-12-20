@@ -217,6 +217,13 @@ final class RecordingController {
         // Mesmo candidato da próxima gravação (respeita bloqueados); lista
         // vazia = nenhum mic permitido — nada a aquecer.
         guard let firstCandidate = microphoneManager.recordingCandidateUIDs().first else { return }
+        // Evita sequestrar o microfone padrão global do macOS enquanto ocioso:
+        // apenas o microfone já padrão permanece em hot window permanente.
+        if let systemDefault = MicrophoneManager.halDefaultInputUID(),
+           firstCandidate != systemDefault {
+            await audioCapture.coolDown()
+            return
+        }
         do {
             try await audioCapture.warmUp(deviceUID: firstCandidate)
         } catch {
@@ -571,8 +578,8 @@ final class RecordingController {
                 }
 
                 let samples = await audioCapture.stop()
-                // Encerra o live preview de forma não-bloqueante: o preview será
-                // descartado em favor do batch final, então não deve travar VAD/ASR.
+                // Encerra o live preview cancelando o backlog imediatamente e
+                // aguardando qualquer predição CoreML em voo antes do ASR final.
                 await cancelLiveTranscriptionImmediately()
                 if recordingSessionID == sessionID {
                     recordingSessionID = nil
@@ -731,22 +738,20 @@ final class RecordingController {
                         await self?.handleLiveTranscriptionUpdate(update, sessionID: sessionID)
                     }
                 }
-                // `.utility`: os previews (CoreML/decoder TDT) herdam esta
-                // prioridade e deixam de competir de igual pra igual com a UI
-                // (waveform a 60 fps) e com a transcrição final. Preview é
-                // best-effort por definição — pode ceder CPU.
-                let pumpTask = Task(priority: .utility) { [pipe, liveSession] in
-                    for await samples in pipe.stream {
-                        if Task.isCancelled { break }
-                        await liveSession.append(samples)
-                    }
-                }
-
                 await MainActor.run {
                     guard let self, self.liveTranscriptionSessionID == sessionID else {
-                        pumpTask.cancel()
                         Task { await liveSession.cancelImmediately() }
                         return
+                    }
+                    // `.utility`: os previews (CoreML/decoder TDT) herdam esta
+                    // prioridade e deixam de competir de igual pra igual com a UI
+                    // (waveform a 60 fps) e com a transcrição final. Preview é
+                    // best-effort por definição — pode ceder CPU.
+                    let pumpTask = Task(priority: .utility) { [pipe, liveSession] in
+                        for await samples in pipe.stream {
+                            if Task.isCancelled { break }
+                            await liveSession.append(samples)
+                        }
                     }
                     self.liveTranscriptionSession = liveSession
                     self.liveAudioPumpTask = pumpTask
@@ -773,9 +778,9 @@ final class RecordingController {
         liveTranscriptionPreview = trimmed
     }
 
-    /// Encerra o live preview de forma não-bloqueante via `cancelImmediately()`:
-    /// fecha o pipe, cancela pump/start pendentes e dispara `cancelImmediately()`
-    /// sem aguardar inferência CoreML em voo que seria descartada.
+    /// Encerra o live preview via `cancelImmediately()`: fecha o pipe, cancela
+    /// pump/start e backlog pendentes e aguarda apenas a predição CoreML em voo
+    /// para eliminar concorrência no ANE/GPU quando o batch final iniciar.
     private func cancelLiveTranscriptionImmediately() async {
         liveAudioPipe?.finish()
         let startTask = liveTranscriptionStartTask

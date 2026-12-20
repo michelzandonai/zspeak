@@ -312,8 +312,8 @@ struct LiveTranscriptionTests {
         #expect(abs(bodyRMS - SpeechSignalConditioner.targetRMS) < 0.02)
     }
 
-    @Test("cancelImmediately retorna sem bloquear na inferência em voo e descarta publicação tardia")
-    func cancelImmediatelyDoesNotBlockOnInFlightInference() async throws {
+    @Test("cancelImmediately aguarda a inferência em voo, cancela backlog e descarta publicação tardia")
+    func cancelImmediatelyWaitsForInFlightInferenceAndDiscardsLateText() async throws {
         let gate = ControlledPreviewInference()
         let collector = LiveTranscriptionUpdateCollector()
         let session = CumulativeLiveTranscriptionSession(
@@ -323,14 +323,23 @@ struct LiveTranscriptionTests {
 
         await session.append([Float](repeating: 0.05, count: 16_000))
         try await waitUntil { await gate.isActive }
+        await session.append([Float](repeating: 0.05, count: 24_000))
 
-        // Deve concluir imediatamente mesmo com o gate bloqueado.
-        await session.cancelImmediately()
-        #expect(await gate.isActive == true)
+        let completed = AtomicInt()
+        let cancelTask = Task {
+            await session.cancelImmediately()
+            completed.increment()
+        }
 
-        // Quando a inferência descartada finalmente retornar, não publica nada.
-        await gate.release()
+        // Não pode retornar enquanto a predição CoreML ativa ainda ocupa o ANE/GPU.
         try await Task.sleep(for: .milliseconds(30))
+        #expect(completed.current == 0)
+
+        await gate.release()
+        await cancelTask.value
+        #expect(completed.current == 1)
+        #expect(await gate.isActive == false)
+        #expect(await gate.callCount == 1)
         #expect(collector.texts.isEmpty)
     }
 }
