@@ -308,14 +308,18 @@ describe('resolvePoolConfig (SC-6)', () => {
 });
 
 describe('validateSyncPushPayload / pushSync limits (SC-6)', () => {
-  test('aceita payload realista dentro dos limites', () => {
+  test('aceita payload realista e primeiro sync acima de 500 itens dentro dos limites', () => {
     assert.doesNotThrow(() => validateSyncPushPayload({
-      vocabulary: [{ id: randomUUID(), term: 'Kubernetes', aliases: ['k8s', 'cubernetes'] }],
-      transcriptions: [{
+      vocabulary: Array.from({ length: 150 }, (_, i) => ({
         id: randomUUID(),
-        text: 'Olá mundo',
+        term: `Kubernetes-${i}`,
+        aliases: ['k8s', 'cubernetes'],
+      })),
+      transcriptions: Array.from({ length: 400 }, (_, i) => ({
+        id: randomUUID(),
+        text: `Olá mundo ${i}`,
         speakerNames: { 'SPEAKER_00': 'Michel' },
-      }],
+      })),
       correctionPrompts: [{
         id: randomUUID(),
         name: 'Padrão',
@@ -343,8 +347,8 @@ describe('validateSyncPushPayload / pushSync limits (SC-6)', () => {
       { vocabulary: 'invalido' },
       { vocabulary: Array.from({ length: SYNC_LIMITS.maxVocabularyItems + 1 }, () => ({ term: 'a' })) },
       {
-        vocabulary: Array.from({ length: 300 }, () => ({ term: 'a' })),
-        transcriptions: Array.from({ length: 201 }, () => ({ text: 'b' })),
+        vocabulary: Array.from({ length: 3000 }, () => ({ term: 'a' })),
+        transcriptions: Array.from({ length: 2001 }, () => ({ text: 'b' })),
       },
       { correctionPrompts: Array.from({ length: SYNC_LIMITS.maxPromptItems + 1 }, () => ({ name: 'p', systemPrompt: 's' })) },
       { vocabulary: [{ term: 'x'.repeat(SYNC_LIMITS.maxTermLength + 1) }] },

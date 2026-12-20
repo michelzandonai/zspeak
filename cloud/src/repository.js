@@ -10,14 +10,14 @@ export const DEFAULT_SYNC_LIMIT = 200;
 export const MAX_SYNC_LIMIT = 500;
 export const DEFAULT_TOMBSTONE_RETENTION_DAYS = 30;
 export const SYNC_LIMITS = Object.freeze({
-  maxTotalItems: 500,
-  maxVocabularyItems: 500,
-  maxTranscriptionItems: 500,
-  maxPromptItems: 200,
+  maxTotalItems: 5000,
+  maxVocabularyItems: 3000,
+  maxTranscriptionItems: 3000,
+  maxPromptItems: 500,
   maxTermLength: 200,
-  maxAliasesPerItem: 50,
+  maxAliasesPerItem: 100,
   maxAliasLength: 120,
-  maxTranscriptionTextLength: 200_000,
+  maxTranscriptionTextLength: 500_000,
   maxSpeakerNameEntries: 50,
   maxSpeakerKeyLength: 64,
   maxSpeakerValueLength: 120,
