@@ -22,10 +22,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Select Xcode 16.4
+      - name: Select Xcode 26.x (Swift 6.2+)
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "16.4"
+          # Faixa 26.x garante Swift 6.2+ (exigido por swift-collections e ZSpeakFluidAudio)
+          # sem quebrar quando a imagem macos-15 rotaciona minor (ex. 26.2/26.3/26.4).
+          xcode-version: '26.x'
       - name: Toolchain info
         run: |
           sw_vers
