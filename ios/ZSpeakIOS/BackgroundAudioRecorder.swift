@@ -308,6 +308,11 @@ final class BackgroundAudioRecorder {
     var onCapturedSamples: (@Sendable ([Float]) -> Void)?
     var onRemoteLimitReached: (@Sendable () -> Void)?
     nonisolated static let remoteSampleLimit = 16_000 * 60 * 10
+    nonisolated static let localSampleLimit = 16_000 * 60 * 10
+
+    nonisolated static func effectiveSampleLimit(hasLimitHandler: Bool) -> Int {
+        hasLimitHandler ? remoteSampleLimit : localSampleLimit
+    }
     private(set) var isEngineRunning = false
     private(set) var isCapturing = false
     private(set) var isInputTapInstalled = false
@@ -664,7 +669,7 @@ final class BackgroundAudioRecorder {
 
         levelChannel.prepare()
         accumulator.setChunkHandler(onCapturedSamples)
-        let limit = onRemoteLimitReached == nil ? nil : Self.remoteSampleLimit
+        let limit = Self.effectiveSampleLimit(hasLimitHandler: onRemoteLimitReached != nil)
         accumulator.beginCapture(sampleLimit: limit, onLimitReached: onRemoteLimitReached)
         do {
             try installInputTapIfNeeded()

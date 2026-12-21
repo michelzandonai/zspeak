@@ -71,8 +71,20 @@ public struct CloudSyncPushRequest: Codable, Sendable, Equatable {
 }
 
 extension CloudSyncPushRequest {
-    /// O tamanho é medido como JSON em UTF-8, incluindo as chaves e os caracteres escapados.
-    func batches(maxBytes: Int = 3 * 1_024 * 1_024) throws -> [Self] {
+    public static let defaultMaxBatchBytes = 3 * 1_024 * 1_024
+    public static let defaultMaxTotalItems = 5_000
+    public static let defaultMaxVocabularyItems = 3_000
+    public static let defaultMaxTranscriptionItems = 3_000
+    public static let defaultMaxPromptItems = 500
+
+    /// O tamanho é medido como JSON em UTF-8 e também respeita os limites de contagem do servidor.
+    func batches(
+        maxBytes: Int = defaultMaxBatchBytes,
+        maxTotalItems: Int = defaultMaxTotalItems,
+        maxVocabularyItems: Int = defaultMaxVocabularyItems,
+        maxTranscriptionItems: Int = defaultMaxTranscriptionItems,
+        maxPromptItems: Int = defaultMaxPromptItems
+    ) throws -> [Self] {
         let encoder = JSONEncoder()
         var result: [Self] = []
         var terms: [CloudVocabularyDTO] = []
@@ -89,6 +101,14 @@ extension CloudSyncPushRequest {
             prefs = nil
             size = emptySize
         }
+        func ensureCountCapacity(bucketCount: Int, bucketLimit: Int) {
+            let totalCount = terms.count + texts.count + prompts.count
+            if totalCount >= maxTotalItems || bucketCount >= bucketLimit {
+                if totalCount > 0 || prefs != nil {
+                    flush()
+                }
+            }
+        }
         func reserve(_ bytes: Int, comma: Bool) throws {
             if size + bytes + (comma ? 1 : 0) > maxBytes {
                 if size > emptySize { flush() }
@@ -100,14 +120,17 @@ extension CloudSyncPushRequest {
         }
         guard size <= maxBytes else { throw CloudAPIError.serverError("Preferências acima do limite de envio.") }
         for term in vocabulary {
+            ensureCountCapacity(bucketCount: terms.count, bucketLimit: maxVocabularyItems)
             try reserve(encoder.encode(term).count, comma: !terms.isEmpty)
             terms.append(term)
         }
         for text in transcriptions {
+            ensureCountCapacity(bucketCount: texts.count, bucketLimit: maxTranscriptionItems)
             try reserve(encoder.encode(text).count, comma: !texts.isEmpty)
             texts.append(text)
         }
         for prompt in correctionPrompts {
+            ensureCountCapacity(bucketCount: prompts.count, bucketLimit: maxPromptItems)
             try reserve(encoder.encode(prompt).count, comma: !prompts.isEmpty)
             prompts.append(prompt)
         }

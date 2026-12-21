@@ -15,8 +15,20 @@ data class PendingRetryMetadata(
 /** Fila local de gravações não transcritas. Uma resposta atrasada só remove o próprio áudio. */
 class PendingAudioRetryStore(
     private val directory: File,
+    private val maxItems: Int = DEFAULT_MAX_ITEMS,
+    private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+    private val maxAgeMillis: Long = DEFAULT_MAX_AGE_MILLIS,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
     private val owner: () -> String? = { null },
 ) {
+    constructor(directory: File, owner: () -> String?) : this(
+        directory = directory,
+        maxItems = DEFAULT_MAX_ITEMS,
+        maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
+        maxAgeMillis = DEFAULT_MAX_AGE_MILLIS,
+        nowMillis = System::currentTimeMillis,
+        owner = owner,
+    )
     private val prefix: String
         get() = "pending_retry_${UUID.nameUUIDFromBytes(owner().orEmpty().toByteArray())}_"
 
@@ -25,11 +37,53 @@ class PendingAudioRetryStore(
 
     private fun metadataFile(audio: File) = File(directory, "${audio.nameWithoutExtension}.meta")
 
-    private fun entries(): List<File> {
+    private fun rawEntries(): List<File> {
         val scope = prefix
         return directory.listFiles { f ->
-            f.name.startsWith(scope) && f.extension == "pcm" && f.length() > 0
+            f.name.startsWith(scope) && f.extension == "pcm"
         }?.toList().orEmpty()
+    }
+
+    private fun deleteEntry(audio: File) {
+        audio.delete()
+        metadataFile(audio).delete()
+    }
+
+    /** Aplica TTL, limite de itens e teto total de bytes preservando o item recém-gravado. */
+    private fun pruneLocked(protectedFile: File? = null) {
+        val cutoff = nowMillis() - maxAgeMillis
+        val protectedPath = protectedFile?.canonicalPath
+        val valid = mutableListOf<File>()
+        for (audio in rawEntries()) {
+            val isProtected = protectedPath != null && runCatching { audio.canonicalPath == protectedPath }.getOrDefault(false)
+            if (audio.length() <= 0L || (!isProtected && audio.lastModified() < cutoff)) {
+                deleteEntry(audio)
+                continue
+            }
+            valid.add(audio)
+        }
+        valid.sortByDescending { it.lastModified() }
+        var totalBytes = valid.sumOf { it.length() }
+        var idx = valid.lastIndex
+        val safeMaxItems = maxOf(1, maxItems)
+        val safeMaxBytes = maxOf(1L, maxTotalBytes)
+        while (idx >= 0 && (valid.size > safeMaxItems || totalBytes > safeMaxBytes)) {
+            val candidate = valid[idx]
+            val isProtected = protectedPath != null && runCatching { candidate.canonicalPath == protectedPath }.getOrDefault(false)
+            if (isProtected) {
+                idx--
+                continue
+            }
+            totalBytes -= candidate.length()
+            deleteEntry(candidate)
+            valid.removeAt(idx)
+            idx--
+        }
+    }
+
+    private fun entries(): List<File> {
+        pruneLocked()
+        return rawEntries().filter { it.length() > 0L }
     }
 
     /** Instalações anteriores mantinham apenas um áudio, sem identificação de conta. */
@@ -80,12 +134,14 @@ class PendingAudioRetryStore(
         durationSeconds: Double = PcmAudioMath.durationSeconds(pcmBytes.size),
         errorMessage: String? = null,
     ) {
-        if (pcmBytes.isEmpty()) return
+        if (pcmBytes.isEmpty() || pcmBytes.size.toLong() > maxOf(1L, maxTotalBytes)) return
         synchronized(lock) {
             directory.mkdirs()
             val audio = fileFor(requestId)
             writeMetadata(audio, PendingRetryMetadata(requestId, durationSeconds, errorMessage))
             atomicWrite(audio, pcmBytes)
+            audio.setLastModified(nowMillis())
+            pruneLocked(protectedFile = audio)
         }
     }
 
@@ -126,6 +182,9 @@ class PendingAudioRetryStore(
     }
 
     companion object {
+        const val DEFAULT_MAX_ITEMS = 5
+        const val DEFAULT_MAX_TOTAL_BYTES = 32L * 1024L * 1024L
+        const val DEFAULT_MAX_AGE_MILLIS = 7L * 24L * 60L * 60L * 1000L
         private val lock = Any()
     }
 }

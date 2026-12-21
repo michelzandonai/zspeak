@@ -83,6 +83,7 @@ class ZSpeakInputMethodService : InputMethodService() {
     private lateinit var cloudAuthStore: CloudAuthStore
     private lateinit var retryStore: PendingAudioRetryStore
     private lateinit var historyStore: TranscriptionHistoryStore
+    private lateinit var vocabularyStore: AndroidVocabularyStore
 
     private val recordingSessionId = AtomicLong(0)
     private val previewInFlight = AtomicBoolean(false)
@@ -196,6 +197,7 @@ class ZSpeakInputMethodService : InputMethodService() {
         runCatching { retryStore.migrateLegacyAudio() }
         historyStore = TranscriptionHistoryStore(filesDir) { cloudAuthStore.dirtyHistoryIds }
         historyStore.seedFromLastTextIfEmpty(store.lastText, store.lastLatencyMs)
+        vocabularyStore = AndroidVocabularyStore(filesDir)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         touchSlopPaddingPx = dpToPx(16).toFloat()
         floatingOverlay = FloatingRecordingOverlay(
@@ -378,6 +380,7 @@ class ZSpeakInputMethodService : InputMethodService() {
         abandonRecordingAudioFocus()
         worker.shutdownNow()
         previewWorker.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
@@ -989,7 +992,18 @@ class ZSpeakInputMethodService : InputMethodService() {
                     if (prepareAudio) runCatching { queue.clear(requestId) }
                     return@execute
                 }
-                val trimmed = result.text.trim()
+                val rawTrimmed = result.text.trim()
+                val trimmed = if (rawTrimmed.isNotEmpty()) {
+                    synchronized(CloudAuthStore.localDataLock) {
+                        if (owner == cloudAuthStore.localOwner) {
+                            runCatching { vocabularyStore.normalizeTranscription(rawTrimmed) }.getOrDefault(rawTrimmed)
+                        } else {
+                            rawTrimmed
+                        }
+                    }
+                } else {
+                    rawTrimmed
+                }
                 // A colagem não aguarda a leitura e a gravação do histórico;
                 // a leitura de `localOwner` e escrita de `lastText` ficam sob `localDataLock` para evitar corrida na troca de conta.
                 mainHandler.post {

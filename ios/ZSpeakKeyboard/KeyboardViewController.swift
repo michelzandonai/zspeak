@@ -169,6 +169,12 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        qwertyView?.dismissEmojiPicker()
+        controller?.handleMemoryWarning()
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         insertionBuffer.markViewWillDisappear()

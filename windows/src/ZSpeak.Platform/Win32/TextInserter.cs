@@ -53,6 +53,7 @@ public static class TextInserter
             return new PasteResult(false, false);
         }
 
+        var snapshot = await CaptureClipboardSnapshotAsync(cancellationToken);
         await SetClipboardAsync(text, cancellationToken);
         var focused = RestoreForeground(targetWindow);
         if (!focused)
@@ -69,6 +70,19 @@ public static class TextInserter
             Key(VkControl, KeyUp)
         };
         var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) == inputs.Length;
+        if (sent && snapshot is not null)
+        {
+            // Aguarda o aplicativo em foco consumir o Ctrl+V antes de restaurar o conteúdo anterior.
+            try
+            {
+                await Task.Delay(150, cancellationToken);
+                await RestoreClipboardSnapshotAsync(snapshot, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // Não interrompe o fluxo de entrega caso o app seja encerrado após o Ctrl+V.
+            }
+        }
         return new PasteResult(focused, sent);
     }
 
@@ -77,6 +91,67 @@ public static class TextInserter
         if (!string.IsNullOrWhiteSpace(text))
         {
             await SetClipboardAsync(text, cancellationToken);
+        }
+    }
+
+    private static async Task<DataObject?> CaptureClipboardSnapshotAsync(CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                var current = Clipboard.GetDataObject();
+                if (current is null) return null;
+                var clone = new DataObject();
+                var capturedAny = false;
+                foreach (var format in current.GetFormats(autoConvert: false))
+                {
+                    try
+                    {
+                        var data = current.GetData(format, autoConvert: false);
+                        if (data is not null)
+                        {
+                            clone.SetData(format, data, autoConvert: false);
+                            capturedAny = true;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignora formatos proprietários ou bloqueados individualmente pelo processo origem.
+                    }
+                }
+                return capturedAny ? clone : null;
+            }
+            catch (ExternalException) when (attempt < 3)
+            {
+                await Task.Delay(25 * attempt, cancellationToken);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static async Task RestoreClipboardSnapshotAsync(DataObject snapshot, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetDataObject(snapshot, copy: true);
+                return;
+            }
+            catch (ExternalException) when (attempt < 3)
+            {
+                await Task.Delay(40 * attempt, cancellationToken);
+            }
+            catch
+            {
+                // Tolerante a lock/falha Win32 para nunca derrubar uma transcrição já entregue.
+                return;
+            }
         }
     }
 
