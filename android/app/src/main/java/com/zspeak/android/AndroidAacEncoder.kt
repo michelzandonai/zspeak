@@ -15,6 +15,15 @@ object AndroidAacEncoder {
     private const val MIME_AAC = MediaFormat.MIMETYPE_AUDIO_AAC
     private const val DEFAULT_BITRATE = 32_000
     private const val TIMEOUT_US = 10_000L
+    private const val MIN_ENCODE_DEADLINE_MS = 5_000L
+    private const val MAX_ENCODE_DEADLINE_MS = 45_000L
+
+    /** Deadline proporcional à duração do áudio (5s..45s) para evitar travar o worker se codec OEM não emitir EOS. */
+    internal fun computeMaxEncodeDurationMs(usableLengthBytes: Int, sampleRate: Int): Long {
+        if (usableLengthBytes <= 0 || sampleRate <= 0) return MIN_ENCODE_DEADLINE_MS
+        val audioDurationMs = ((usableLengthBytes / PcmAudioMath.BYTES_PER_SAMPLE).toLong() * 1_000L) / sampleRate.toLong()
+        return (audioDurationMs / 4L + MIN_ENCODE_DEADLINE_MS).coerceIn(MIN_ENCODE_DEADLINE_MS, MAX_ENCODE_DEADLINE_MS)
+    }
 
     fun encodePcm16ToM4a(
         cacheDir: File,
@@ -52,8 +61,11 @@ object AndroidAacEncoder {
             var outputDone = false
             var trackIndex = -1
             var totalSamplesQueued = 0L
+            val startedNanos = System.nanoTime()
+            val maxDurationNanos = computeMaxEncodeDurationMs(usableLength, sampleRate) * 1_000_000L
 
             while (!outputDone) {
+                if (System.nanoTime() - startedNanos >= maxDurationNanos) return null
                 if (!inputDone) {
                     val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
                     if (inputIndex >= 0) {

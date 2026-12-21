@@ -167,4 +167,12 @@ class PR41AndroidTests {
         store.clearAll()
         assertFalse(store.hasItems())
     }
+
+    @Test
+    fun aacEncoderDeadlineScalesWithDurationAndIsBounded() {
+        assertEquals(5_000L, AndroidAacEncoder.computeMaxEncodeDurationMs(0, 16_000))
+        assertEquals(5_250L, AndroidAacEncoder.computeMaxEncodeDurationMs(32_000, 16_000))
+        assertEquals(20_000L, AndroidAacEncoder.computeMaxEncodeDurationMs(32_000 * 60, 16_000))
+        assertEquals(45_000L, AndroidAacEncoder.computeMaxEncodeDurationMs(32_000 * 600, 16_000))
+    }
 }
