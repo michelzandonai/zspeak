@@ -246,6 +246,7 @@ struct AudioFileView: View {
         if items.count == 1, let only = items.first, only.status.isRunning {
             AudioFileProcessingView(
                 phase: only.phase ?? .loadingSamples,
+                diarizationProgress: only.diarizationProgress,
                 fileName: only.fileName,
                 onCancel: { queue.cancel(itemID: only.id) }
             )
@@ -281,6 +282,54 @@ struct AudioFileView: View {
         return authenticated
             ? "As próximas transcrições entram no histórico sincronizado com a sua conta."
             : "Se você entrar em uma conta, os textos importados poderão ser sincronizados com a nuvem."
+    }
+
+    /// Texto humano da fase atual — compartilhado pelas linhas e pelo painel
+    /// grande de progresso (arquivo único).
+    static func phaseDescription(
+        _ phase: FileTranscriptionPhase,
+        diarizationProgress: AudioFileTranscriber.DiarizationProgress? = nil
+    ) -> String {
+        switch phase {
+        case .transcoding(let progress):
+            if let progress {
+                return "Convertendo formato de áudio... (\(Int(progress * 100))%)"
+            }
+            return "Convertendo formato de áudio..."
+        case .loadingSamples:
+            return "Carregando áudio..."
+        case .diarizing(let elapsed, let estimated):
+            let sub = AudioFileTranscriber.diarizingSubphase(elapsed: elapsed, estimated: estimated)
+            if let diarizationProgress, diarizationProgress.totalChunks > 0 {
+                let processed = min(max(0, diarizationProgress.chunksProcessed), diarizationProgress.totalChunks)
+                return "\(sub) \(processed)/\(diarizationProgress.totalChunks) · \(Int(elapsed))s de ~\(Int(estimated))s estimados"
+            }
+            return "\(sub) \(Int(elapsed))s de ~\(Int(estimated))s estimados"
+        case .transcribing(let current, let total):
+            if total > 1 {
+                return "Transcrevendo \(current) de \(total)..."
+            }
+            return "Transcrevendo..."
+        }
+    }
+
+    /// Progresso 0.0-1.0 da fase atual, ou nil se indeterminado.
+    static func phaseProgress(
+        _ phase: FileTranscriptionPhase,
+        diarizationProgress: AudioFileTranscriber.DiarizationProgress? = nil
+    ) -> Double? {
+        switch phase {
+        case .transcoding(let progress):
+            return progress
+        case .diarizing:
+            guard let diarizationProgress, diarizationProgress.totalChunks > 0 else { return nil }
+            return min(max(0, Double(diarizationProgress.chunksProcessed) / Double(diarizationProgress.totalChunks)), 1.0)
+        case .transcribing(let current, let total):
+            guard total > 0 else { return nil }
+            return Double(current) / Double(total)
+        case .loadingSamples:
+            return nil
+        }
     }
 
     // Uma nova tentativa pode reforçar a proteção do arquivo, nunca removê-la.
@@ -544,7 +593,9 @@ struct AudioFileView: View {
                 ForEach(attachedItems) { item in
                     FileRow(
                         title: item.fileName,
-                        subtitle: item.phase.map(zsPhaseDescription) ?? "Anexado",
+                        subtitle: item.phase.map {
+                            Self.phaseDescription($0, diarizationProgress: item.diarizationProgress)
+                        } ?? "Anexado",
                         item: item,
                         isSelected: false,
                         isActiveDetail: item.id == selectedItemID,
@@ -793,28 +844,6 @@ private struct AudioFileDropZone: View {
 
 // MARK: - Helpers de fase
 
-/// Texto humano da fase atual — compartilhado pelas linhas e pelo painel
-/// grande de progresso (arquivo único).
-private func zsPhaseDescription(_ phase: FileTranscriptionPhase) -> String {
-    switch phase {
-    case .transcoding(let progress):
-        if let progress {
-            return "Convertendo formato de áudio... (\(Int(progress * 100))%)"
-        }
-        return "Convertendo formato de áudio..."
-    case .loadingSamples:
-        return "Carregando áudio..."
-    case .diarizing(let elapsed, let estimated):
-        let sub = AudioFileTranscriber.diarizingSubphase(elapsed: elapsed, estimated: estimated)
-        return "\(sub) \(Int(elapsed))s de ~\(Int(estimated))s estimados"
-    case .transcribing(let current, let total):
-        if total > 1 {
-            return "Transcrevendo \(current) de \(total)..."
-        }
-        return "Transcrevendo..."
-    }
-}
-
 private func zsFormatDuration(_ seconds: Double) -> String {
     let total = Int(seconds.rounded())
     return String(format: "%d:%02d", total / 60, total % 60)
@@ -824,6 +853,7 @@ private func zsFormatDuration(_ seconds: Double) -> String {
 
 private struct AudioFileProcessingView: View {
     let phase: FileTranscriptionPhase
+    var diarizationProgress: AudioFileTranscriber.DiarizationProgress? = nil
     let fileName: String
     let onCancel: () -> Void
 
@@ -872,18 +902,12 @@ private struct AudioFileProcessingView: View {
 
     /// Progresso 0.0-1.0 da fase atual, ou nil se indeterminado
     private var phaseProgress: Double? {
-        switch phase {
-        case .transcoding(let progress):
-            return progress
-        case .transcribing(let current, let total):
-            guard total > 0 else { return nil }
-            return Double(current) / Double(total)
-        case .loadingSamples, .diarizing:
-            return nil
-        }
+        AudioFileView.phaseProgress(phase, diarizationProgress: diarizationProgress)
     }
 
-    private var phaseDescription: String { zsPhaseDescription(phase) }
+    private var phaseDescription: String {
+        AudioFileView.phaseDescription(phase, diarizationProgress: diarizationProgress)
+    }
 }
 
 // MARK: - Result
@@ -1474,7 +1498,10 @@ private struct FileRow: View {
         switch item?.status {
         case .failed(let message): message
         case .cancelled: "Cancelado"
-        case .running: item?.phase.map(zsPhaseDescription) ?? "Transcrevendo..."
+        case .running:
+            item?.phase.map {
+                AudioFileView.phaseDescription($0, diarizationProgress: item?.diarizationProgress)
+            } ?? "Transcrevendo..."
         case .pending: "Na fila"
         default: subtitle
         }

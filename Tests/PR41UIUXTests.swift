@@ -262,4 +262,76 @@ struct PR41UIUXTests {
             #expect(image.size.width > 0 && image.size.height > 0)
         }
     }
+
+    @Test("AudioFileView e FileTranscriptionQueue expõem progresso real de diarização")
+    func diarizationProgressWiring() async throws {
+        let phase: FileTranscriptionPhase = .diarizing(elapsed: 12, estimated: 48)
+        let fallbackDescription = AudioFileView.phaseDescription(phase)
+        #expect(!fallbackDescription.contains("/"))
+        #expect(AudioFileView.phaseProgress(phase) == nil)
+
+        let zeroTotal = AudioFileTranscriber.DiarizationProgress(
+            elapsed: 12,
+            estimated: 48,
+            chunksProcessed: 0,
+            totalChunks: 0
+        )
+        #expect(AudioFileView.phaseProgress(phase, diarizationProgress: zeroTotal) == nil)
+
+        let partial = AudioFileTranscriber.DiarizationProgress(
+            elapsed: 12,
+            estimated: 48,
+            chunksProcessed: 2,
+            totalChunks: 8
+        )
+        let partialDescription = AudioFileView.phaseDescription(phase, diarizationProgress: partial)
+        #expect(partialDescription.contains("2/8"))
+        #expect(AudioFileView.phaseProgress(phase, diarizationProgress: partial) == 0.25)
+
+        let overflow = AudioFileTranscriber.DiarizationProgress(
+            elapsed: 12,
+            estimated: 48,
+            chunksProcessed: 12,
+            totalChunks: 8
+        )
+        #expect(AudioFileView.phaseDescription(phase, diarizationProgress: overflow).contains("8/8"))
+        #expect(AudioFileView.phaseProgress(phase, diarizationProgress: overflow) == 1.0)
+
+        let queue = FileTranscriptionQueue()
+        var capturedDuringDiarizing: AudioFileTranscriber.DiarizationProgress?
+        var capturedAfterTransition: AudioFileTranscriber.DiarizationProgress?
+        let dummyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zspeak-diar-ui-\(UUID().uuidString).wav")
+        try Data("x".utf8).write(to: dummyURL)
+        defer { try? FileManager.default.removeItem(at: dummyURL) }
+
+        queue.transcribeHandler = { request, onProgress in
+            onProgress(.diarizing(elapsed: 1, estimated: 4))
+            queue.updateActiveDiarizationProgress(partial)
+            onProgress(.diarizing(elapsed: 2, estimated: 4))
+            capturedDuringDiarizing = queue.items.first?.diarizationProgress
+            onProgress(.transcribing(current: 1, total: 2))
+            capturedAfterTransition = queue.items.first?.diarizationProgress
+            return FileTranscriptionQueue.Outcome(
+                result: FileTranscriptionResult(
+                    text: "ok",
+                    segments: nil,
+                    sourceFileName: request.url.lastPathComponent,
+                    durationSeconds: 1,
+                    samples: []
+                ),
+                recordID: nil
+            )
+        }
+
+        _ = queue.enqueue(urls: [dummyURL], mode: .meeting)
+        for _ in 0..<200 where queue.items.first?.status.isFinished != true {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(queue.items.first?.status == .done)
+        #expect(capturedDuringDiarizing == partial)
+        #expect(capturedAfterTransition == nil)
+        #expect(queue.items.first?.diarizationProgress == nil)
+    }
 }
