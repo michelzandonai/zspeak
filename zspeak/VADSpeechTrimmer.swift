@@ -118,10 +118,11 @@ actor VADSpeechTrimmer {
         }
         guard let vad else { return nil }
 
+        let padding = VADTrimSettings.padding(userDefaults)
         let config = Self.segmentationConfig(
             threshold: VADTrimSettings.threshold(userDefaults),
             hangover: VADTrimSettings.hangover(userDefaults),
-            padding: VADTrimSettings.padding(userDefaults)
+            padding: padding
         )
 
         let segments: [VadSegment]
@@ -136,7 +137,7 @@ actor VADSpeechTrimmer {
             Self.logger.error("segmentSpeech falhou (fallback RMS): \(error.localizedDescription, privacy: .public)")
             return nil
         }
-        let result = Self.edgeTrimResult(samples: samples, segments: segments)
+        let result = Self.edgeTrimResult(samples: samples, segments: segments, paddingSeconds: padding)
         if let result {
             Self.logger.debug("VAD trim: \(result.removedSampleCount) samples removidos de \(samples.count)")
         }
@@ -150,17 +151,22 @@ actor VADSpeechTrimmer {
     ///   (única forma de tunar por chamada sem recriar o VadManager);
     /// - `silenceThresholdForSplit >= negativeThreshold` (assert upstream);
     /// - `speechPadding <= minSpeechDuration` (assert upstream).
+    ///
+    /// Mantém `minSpeechDuration` em `0.15s` (sem inflar com `padding`) e
+    /// `speechPadding: 0` no Silero para não descartar falas curtas de 200–250 ms.
+    /// O padding de borda é aplicado explicitamente em `edgeTrimResult`.
     static func segmentationConfig(
         threshold: Float,
         hangover: TimeInterval,
         padding: TimeInterval
     ) -> VadSegmentationConfig {
+        _ = padding
         let offset: Float = 0.15
         let negative = max(threshold - offset, 0.01)
         return VadSegmentationConfig(
-            minSpeechDuration: max(0.15, padding),
+            minSpeechDuration: 0.15,
             minSilenceDuration: max(0, hangover),
-            speechPadding: max(0, padding),
+            speechPadding: 0,
             silenceThresholdForSplit: max(0.3, negative),
             negativeThreshold: negative,
             negativeThresholdOffset: offset
@@ -169,19 +175,27 @@ actor VADSpeechTrimmer {
 
     /// Converte segmentos de fala em um `SpeechTrimResult` de bordas: mantém
     /// tudo entre o início do primeiro segmento e o fim do último (pausas
-    /// internas preservadas). `nil` quando não há segmento utilizável.
+    /// internas preservadas), devolvendo `paddingSeconds` nas bordas sem
+    /// descartar falas curtas. `nil` quando não há segmento utilizável.
     static func edgeTrimResult(
         samples: [Float],
         segments: [VadSegment],
-        sampleRate: Int = 16_000
+        sampleRate: Int = 16_000,
+        paddingSeconds: TimeInterval = 0
     ) -> SpeechTrimResult? {
         guard !samples.isEmpty, !segments.isEmpty, sampleRate > 0 else { return nil }
 
         let firstStart = segments.map(\.startTime).min() ?? 0
         let lastEnd = segments.map(\.endTime).max() ?? 0
 
-        let start = max(0, Int(firstStart * Double(sampleRate)))
-        let end = min(samples.count, Int((lastEnd * Double(sampleRate)).rounded(.up)))
+        let unpaddedStart = max(0, Int(firstStart * Double(sampleRate)))
+        let unpaddedEnd = min(samples.count, Int((lastEnd * Double(sampleRate)).rounded(.up)))
+        guard unpaddedStart < unpaddedEnd else { return nil }
+
+        let safePadding = paddingSeconds.isFinite ? max(0, paddingSeconds) : 0
+        let paddingSamples = Int((safePadding * Double(sampleRate)).rounded(.up))
+        let start = max(0, unpaddedStart - paddingSamples)
+        let end = min(samples.count, unpaddedEnd + paddingSamples)
         guard start < end else { return nil }
 
         if start == 0 && end == samples.count {

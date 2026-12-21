@@ -49,6 +49,7 @@ final class FileTranscriptionQueue {
         fileprivate var retryMeeting: MeetingRecovery?
         var status: ItemStatus = .pending
         var phase: FileTranscriptionPhase?
+        var diarizationProgress: AudioFileTranscriber.DiarizationProgress?
         var result: FileTranscriptionResult?
         var recordID: UUID?
 
@@ -328,6 +329,7 @@ final class FileTranscriptionQueue {
             let item = items[index]
             items[index].status = .running
             items[index].phase = .loadingSamples
+            items[index].diarizationProgress = nil
             activeItemID = item.id
             activeFileURLs = [item.url]
             cancelPrefetchIfMatching(item.id)
@@ -358,12 +360,14 @@ final class FileTranscriptionQueue {
             case .success(let value):
                 items[currentIndex].status = .done
                 items[currentIndex].phase = nil
+                items[currentIndex].diarizationProgress = nil
                 items[currentIndex].recordID = value.recordID
                 items[currentIndex].result = Self.trimmedForStorage(value.result, mode: item.mode)
                 succeededIDs.append(itemID)
 
             case .failure(let error):
                 items[currentIndex].phase = nil
+                items[currentIndex].diarizationProgress = nil
                 if Self.isCancellation(error) {
                     items[currentIndex].status = .cancelled
                 } else {
@@ -405,7 +409,19 @@ final class FileTranscriptionQueue {
         return try await transcribeHandler(request) { [weak self] phase in
             guard let self, let index = self.items.firstIndex(where: { $0.id == itemID }) else { return }
             self.items[index].phase = phase
+            if case .diarizing = phase {
+                // Mantém o último progresso de chunks até o próximo callback detalhado.
+            } else {
+                self.items[index].diarizationProgress = nil
+            }
         }
+    }
+
+    /// Atualiza o progresso real de diarização (`chunksProcessed / totalChunks`) do item ativo.
+    func updateActiveDiarizationProgress(_ progress: AudioFileTranscriber.DiarizationProgress) {
+        guard let activeItemID,
+              let index = items.firstIndex(where: { $0.id == activeItemID }) else { return }
+        items[index].diarizationProgress = progress
     }
 
     // MARK: - Prefetch de transcodificação
@@ -526,6 +542,7 @@ final class FileTranscriptionQueue {
         status: ItemStatus,
         mode: AudioFileTranscriber.Mode = .plain,
         phase: FileTranscriptionPhase? = nil,
+        diarizationProgress: AudioFileTranscriber.DiarizationProgress? = nil,
         result: FileTranscriptionResult? = nil,
         recordID: UUID? = nil
     ) -> Item {
@@ -538,6 +555,7 @@ final class FileTranscriptionQueue {
         )
         item.status = status
         item.phase = phase
+        item.diarizationProgress = diarizationProgress
         item.result = result
         item.recordID = recordID
         return item

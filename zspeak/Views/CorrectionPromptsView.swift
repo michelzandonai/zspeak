@@ -109,6 +109,33 @@ struct CorrectionPromptsView: View {
     var body: some View {
         ScrollViewReader { scrollProxy in
             Form {
+                if let saveError = store.lastSaveError {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(ZSDesign.dangerAccent)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Falha ao salvar prompts")
+                                    .font(.callout.weight(.semibold))
+                                Text(saveError)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                Text("Verifique espaço em disco ou permissões antes de fechar o app.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Tentar novamente") {
+                                store.save()
+                            }
+                            .controlSize(.small)
+                        }
+                        .accessibilityElement(children: .contain)
+                    }
+                }
+
                 // 1. Polimento automático opcional em ditados longos
                 Section {
                     Toggle(isOn: Bindable(appState).llmCorrectionEnabled) {
@@ -444,6 +471,7 @@ struct CorrectionPromptsView: View {
             }
             .buttonStyle(.plain)
             .disabled(isBusy || isApplyingModelOperation)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             Spacer(minLength: 8)
 
@@ -1017,6 +1045,7 @@ struct CorrectionPromptsView: View {
                         TextEditor(text: systemPromptBinding)
                             .frame(minHeight: 60, maxHeight: 100)
                             .font(.body)
+                            .accessibilityLabel("Instrução do sistema")
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6)
                                     .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
@@ -1024,6 +1053,7 @@ struct CorrectionPromptsView: View {
                     }
 
                     HStack {
+                        let promptTitle = prompt.name.isEmpty ? "prompt" : prompt.name
                         Button {
                             store.setActive(prompt)
                         } label: {
@@ -1034,6 +1064,8 @@ struct CorrectionPromptsView: View {
                             .foregroundStyle(prompt.isActive ? .green : .secondary)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel(prompt.isActive ? "\(promptTitle), ativo" : "Definir \(promptTitle) como ativo")
+                        .accessibilityAddTraits(prompt.isActive ? .isSelected : [])
 
                         Spacer()
 
@@ -1044,6 +1076,7 @@ struct CorrectionPromptsView: View {
                         }
                         .buttonStyle(.borderless)
                         .foregroundStyle(.red)
+                        .accessibilityLabel("Apagar prompt \(promptTitle)")
                     }
                 }
                 .padding(.vertical, 4)

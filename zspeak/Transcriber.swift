@@ -137,12 +137,12 @@ actor Transcriber {
     /// no decoder TDT v3 do Parakeet Ultra:
     /// `defaults write com.zspeak.app asrScriptFilterPortugueseEnabled -bool YES`.
     ///
-    /// Avaliação (FluidAudio 0.18.3, `TokenLanguageFilter.swift` + `TdtDecoderV3.swift`):
-    /// - Compatível com PT-BR acentuado (Latin-1 `0x00A0...0x00FF`) e termos em inglês (ASCII `0x0020...0x007F`),
-    ///   além de ignorar `blankId` e suportar `.ultra`.
-    /// - Risco sem benchmark A/B de áudio real: `matches(_:script: .latin)` rejeita pontuação
-    ///   tipográfica fora de Latin-1 (ex.: `’` U+2019, `–`/`—` U+2013/U+2014, `…` U+2026), podendo
-    ///   substituir esses tokens por outro candidato do top-K. Default seguro: `nil` (desligado).
+    /// Avaliação real (FluidAudio 0.18.3, `parakeet_v3_vocab.json` com 8.192 tokens):
+    /// - Dos 8.192 tokens, 1.720 (21%) são rejeitados por `.portuguese`: 100% cirílico (1.161)
+    ///   e grego (559); zero tokens de pontuação/símbolo fora de Latin-1 são rejeitados (`€` liberado).
+    /// - Em A/B de 9 rodadas nos fixtures PT-BR: texto idêntico, overhead +0,17–1,07 ms (+0,7%–2,5%),
+    ///   sem ganho de WER em áudio limpo (apenas blinda contra vazamento cirílico/grego).
+    /// - Default seguro mantido em `nil` (desligado), sem toggle de UI por ora.
     static let scriptFilterDefaultsKey = "asrScriptFilterPortugueseEnabled"
 
     nonisolated static func preferredLanguageHint(defaults: UserDefaults = .standard) -> Language? {
@@ -198,16 +198,14 @@ actor Transcriber {
     /// de memória, com `dualDecodeArbitration: true` e progresso real via
     /// `AsrManager.transcriptionProgressStream`.
     ///
-    /// Nota: o modo disk-backed não mantém `[Float]` em RAM para o rescorer CTC;
-    /// o vocabulário em arquivos longos é aplicado pelo pós-processamento determinístico
-    /// em `FileTranscriptionCoordinator`. `vocabularyScope` é preservado na assinatura
-    /// para simetria de API e futura compatibilidade com CTC em streaming.
+    /// Preserva `tokenTimings` e aplica rescoring CTC apenas em janelas `±2s` ao redor
+    /// de spans contíguos elegíveis, lidas diretamente do WAV Int16 sem carregar o arquivo
+    /// inteiro em RAM. Se o arquivo não for WAV PCM 16-bit mono 16 kHz, o CTC é pulado.
     func transcribeFileDiskBacked(
         url: URL,
         vocabularyScope: VocabularyEntryContext = .dev,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
-        _ = vocabularyScope
         guard let manager = resolvedLongFormManager() else { throw TranscriberError.notInitialized }
         let language = languageHintProvider()
 
@@ -220,7 +218,18 @@ actor Transcriber {
         }
         progressTask?.cancel()
         onProgress?(1.0)
-        return result.text
+        return await applyCTCRescoringIfEligible(
+            result: result,
+            vocabularyScope: vocabularyScope,
+            totalDurationSeconds: Self.pcm16WAVDurationSeconds(url: url, sampleRate: 16_000) ?? result.duration
+        ) { startSeconds, endSeconds in
+            Self.readPCM16WAVWindow(
+                url: url,
+                startSeconds: startSeconds,
+                endSeconds: endSeconds,
+                sampleRate: 16_000
+            )
+        }
     }
 
     /// Prévia ao vivo sem rescoring CTC para manter latência mínima durante a fala.
@@ -262,43 +271,265 @@ actor Transcriber {
 
     // MARK: - Rescoring CTC com guarda PT-BR
 
+    /// Margem temporal adicionada antes e depois de cada span candidato ao rodar CTC por janela.
+    nonisolated static let ctcWindowMarginSeconds: Double = 2.0
+
+    struct EligibleCTCSpan: Sendable {
+        let wordRange: Range<Int>
+        let timings: [TokenTiming]
+        let text: String
+
+        var startTime: Double { timings.first?.startTime ?? 0 }
+        var endTime: Double { timings.last?.endTime ?? startTime }
+    }
+
+    struct PCM16WAVLayout: Equatable, Sendable {
+        let dataOffset: Int
+        let sampleCount: Int
+    }
+
     private func applyCTCRescoringIfEligible(
         result: ASRResult,
         samples: [Float],
         vocabularyScope: VocabularyEntryContext
+    ) async -> String {
+        let totalDuration = Double(samples.count) / 16_000.0
+        return await applyCTCRescoringIfEligible(
+            result: result,
+            vocabularyScope: vocabularyScope,
+            totalDurationSeconds: totalDuration
+        ) { startSeconds, endSeconds in
+            Self.sliceAudioWindow(samples: samples, startSeconds: startSeconds, endSeconds: endSeconds, sampleRate: 16_000)
+        }
+    }
+
+    private func applyCTCRescoringIfEligible(
+        result: ASRResult,
+        vocabularyScope: VocabularyEntryContext,
+        totalDurationSeconds: Double,
+        audioWindowProvider: @Sendable (Double, Double) -> [Float]?
     ) async -> String {
         let timings = result.tokenTimings ?? []
         guard let vocabulary = vocabularySessions[vocabularyScope]?.session, !timings.isEmpty else {
             return result.text
         }
 
-        // Remove spans com acentos PT-BR ou stopwords PT-BR antes de checar candidatos:
-        // evita disparar inferência CTC quando a única semelhança era português comum.
-        let eligibleTimings = Self.filterTokenTimingsForEnglishCTC(timings)
-        guard !eligibleTimings.isEmpty,
-              vocabulary.hasCTCRescoringCandidates(text: result.text, tokenTimings: eligibleTimings)
-        else { return result.text }
+        // Quebra em spans contíguos elegíveis (sem achatar palavras não adjacentes)
+        // para impedir que stopwords PT-BR entrem no span enviado ao rescorer
+        // (ex.: "um pool request" virando candidato bloqueado em vez de "pool request").
+        let eligibleSpans = Self.eligibleCTCSpans(from: timings)
+        let candidateSpans = eligibleSpans.filter { span in
+            vocabulary.hasCTCRescoringCandidates(text: span.text, tokenTimings: span.timings)
+        }
+        guard !candidateSpans.isEmpty else { return result.text }
 
-        guard let rescored = await vocabulary.rescore(
-            text: result.text,
-            tokenTimings: timings,
-            audioSamples: samples
-        ) else {
-            return result.text
+        let allGroups = Self.nonEmptyWordGroups(from: timings)
+        let aligned = Self.alignedWordSpans(in: result.text, tokenTimings: timings)
+        guard aligned.count == allGroups.count else { return result.text }
+
+        var pendingEdits: [IndexedEdit] = []
+        var acceptedCount = 0
+        var blockedCount = 0
+
+        for span in candidateSpans {
+            let window = Self.ctcWindowBounds(
+                spanStart: span.startTime,
+                spanEnd: span.endTime,
+                totalDuration: totalDurationSeconds,
+                marginSeconds: Self.ctcWindowMarginSeconds
+            )
+            guard let windowSamples = audioWindowProvider(window.start, window.end),
+                  !windowSamples.isEmpty else {
+                continue
+            }
+            let shiftedTimings = Self.shiftedTokenTimings(span.timings, subtracting: window.start)
+            guard let rescored = await vocabulary.rescore(
+                text: span.text,
+                tokenTimings: shiftedTimings,
+                audioSamples: windowSamples
+            ) else {
+                continue
+            }
+
+            let spanResolution = Self.resolveCTCRescoring(
+                originalText: span.text,
+                rescoredText: rescored.text,
+                replacements: rescored.replacements,
+                tokenTimings: shiftedTimings
+            )
+            acceptedCount += spanResolution.accepted.count
+            blockedCount += spanResolution.blocked.count
+            guard !spanResolution.accepted.isEmpty else { continue }
+
+            let applied = rescored.replacements.filter { $0.shouldReplace && $0.replacementWord != nil }
+            let tagged = applied.map { item in
+                (item: item, isBlocked: PTBRVocabularyGuard.shouldExcludeSpanFromEnglishCTC(item.originalWord))
+            }
+            let targetSpans = Array(aligned[span.wordRange])
+            let spanEdits = Self.computePendingEdits(
+                tagged: tagged,
+                origSpans: targetSpans,
+                rescoredText: rescored.text
+            )
+            pendingEdits.append(contentsOf: spanEdits)
         }
 
-        let resolution = Self.resolveCTCRescoring(
-            originalText: result.text,
-            rescoredText: rescored.text,
-            replacements: rescored.replacements,
-            tokenTimings: timings
-        )
-        if !resolution.accepted.isEmpty || !resolution.blocked.isEmpty {
+        if acceptedCount > 0 || blockedCount > 0 {
             Self.logger.info(
-                "CTC: \(resolution.accepted.count, privacy: .public) substituições aplicadas, \(resolution.blocked.count, privacy: .public) bloqueadas pela guarda PT-BR."
+                "CTC: \(acceptedCount, privacy: .public) substituições aplicadas, \(blockedCount, privacy: .public) bloqueadas pela guarda PT-BR."
             )
         }
-        return resolution.text
+        guard !pendingEdits.isEmpty else { return result.text }
+        return Self.applyingEdits(pendingEdits, to: result.text)
+    }
+
+    nonisolated static func ctcWindowBounds(
+        spanStart: Double,
+        spanEnd: Double,
+        totalDuration: Double,
+        marginSeconds: Double = ctcWindowMarginSeconds
+    ) -> (start: Double, end: Double) {
+        let safeDuration = totalDuration.isFinite ? max(0, totalDuration) : 0
+        let safeMargin = marginSeconds.isFinite ? max(0, marginSeconds) : 0
+        let safeStart = spanStart.isFinite ? max(0, spanStart) : 0
+        let safeEnd = spanEnd.isFinite ? max(safeStart, spanEnd) : safeStart
+        let start = max(0, safeStart - safeMargin)
+        let end = safeDuration > 0 ? min(safeDuration, safeEnd + safeMargin) : (safeEnd + safeMargin)
+        return (start, max(start, end))
+    }
+
+    nonisolated static func shiftedTokenTimings(_ timings: [TokenTiming], subtracting offset: Double) -> [TokenTiming] {
+        let safeOffset = offset.isFinite ? max(0, offset) : 0
+        return timings.map { timing in
+            let start = max(0, timing.startTime - safeOffset)
+            let end = max(start, timing.endTime - safeOffset)
+            return TokenTiming(
+                token: timing.token,
+                tokenId: timing.tokenId,
+                startTime: start,
+                endTime: end,
+                confidence: timing.confidence
+            )
+        }
+    }
+
+    nonisolated static func sliceAudioWindow(
+        samples: [Float],
+        startSeconds: Double,
+        endSeconds: Double,
+        sampleRate: Int = 16_000
+    ) -> [Float]? {
+        guard !samples.isEmpty, sampleRate > 0, startSeconds.isFinite, endSeconds.isFinite else { return nil }
+        let startIndex = max(0, min(samples.count, Int((startSeconds * Double(sampleRate)).rounded(.down))))
+        let endIndex = max(startIndex, min(samples.count, Int((endSeconds * Double(sampleRate)).rounded(.up))))
+        guard endIndex > startIndex else { return nil }
+        return Array(samples[startIndex..<endIndex])
+    }
+
+    /// Analisa cabeçalho RIFF/WAVE PCM 16-bit mono na taxa esperada (compatível com `PcmWavLayout` do FluidAudio).
+    nonisolated static func parsePCM16WAVHeader(_ header: Data, expectedSampleRate: Int = 16_000) -> PCM16WAVLayout? {
+        guard expectedSampleRate > 0 else { return nil }
+        return header.withUnsafeBytes { raw -> PCM16WAVLayout? in
+            guard raw.count >= 12,
+                  raw[0] == 0x52, raw[1] == 0x49, raw[2] == 0x46, raw[3] == 0x46, // RIFF
+                  raw[8] == 0x57, raw[9] == 0x41, raw[10] == 0x56, raw[11] == 0x45 // WAVE
+            else { return nil }
+
+            var formatOK = false
+            var cursor = 12
+            while cursor + 8 <= raw.count {
+                let isFmt = raw[cursor] == 0x66 && raw[cursor + 1] == 0x6d && raw[cursor + 2] == 0x74 && raw[cursor + 3] == 0x20
+                let isData = raw[cursor] == 0x64 && raw[cursor + 1] == 0x61 && raw[cursor + 2] == 0x74 && raw[cursor + 3] == 0x61
+                let chunkSize = Int(raw.loadUnaligned(fromByteOffset: cursor + 4, as: UInt32.self).littleEndian)
+                let body = cursor + 8
+                if isFmt {
+                    guard body + 16 <= raw.count else { return nil }
+                    let formatTag = raw.loadUnaligned(fromByteOffset: body, as: UInt16.self).littleEndian
+                    let channels = raw.loadUnaligned(fromByteOffset: body + 2, as: UInt16.self).littleEndian
+                    let rate = raw.loadUnaligned(fromByteOffset: body + 4, as: UInt32.self).littleEndian
+                    let bits = raw.loadUnaligned(fromByteOffset: body + 14, as: UInt16.self).littleEndian
+                    var isPCM = formatTag == 1
+                    if formatTag == 0xFFFE, chunkSize >= 40, body + 26 <= raw.count {
+                        isPCM = raw.loadUnaligned(fromByteOffset: body + 24, as: UInt16.self).littleEndian == 1
+                    }
+                    formatOK = isPCM && channels == 1 && Int(rate) == expectedSampleRate && bits == 16
+                } else if isData {
+                    guard formatOK else { return nil }
+                    return PCM16WAVLayout(dataOffset: body, sampleCount: chunkSize / 2)
+                }
+                let paddedSize = chunkSize + (chunkSize & 1)
+                guard paddedSize >= 0, cursor <= Int.max - 8 - paddedSize else { return nil }
+                cursor = body + paddedSize
+            }
+            return nil
+        }
+    }
+
+    nonisolated static func pcm16WAVDurationSeconds(url: URL, sampleRate: Int = 16_000) -> Double? {
+        guard sampleRate > 0, let layout = readPCM16WAVLayout(url: url, expectedSampleRate: sampleRate) else {
+            return nil
+        }
+        return Double(layout.sampleCount) / Double(sampleRate)
+    }
+
+    private nonisolated static func readPCM16WAVLayout(url: URL, expectedSampleRate: Int) -> PCM16WAVLayout? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        // Lê até 64 KiB de cabeçalho (suficiente mesmo com chunks extras de metadados).
+        guard let header = try? handle.read(upToCount: 65_536),
+              let layout = parsePCM16WAVHeader(header, expectedSampleRate: expectedSampleRate)
+        else { return nil }
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = (attributes[.size] as? NSNumber)?.intValue,
+              fileSize > layout.dataOffset
+        else { return nil }
+        let availableSamples = (fileSize - layout.dataOffset) / MemoryLayout<Int16>.size
+        return PCM16WAVLayout(
+            dataOffset: layout.dataOffset,
+            sampleCount: min(layout.sampleCount, availableSamples)
+        )
+    }
+
+    /// Lê apenas a janela `[startSeconds, endSeconds]` de um WAV PCM 16-bit mono sem carregar
+    /// o arquivo inteiro em memória.
+    nonisolated static func readPCM16WAVWindow(
+        url: URL,
+        startSeconds: Double,
+        endSeconds: Double,
+        sampleRate: Int = 16_000
+    ) -> [Float]? {
+        guard sampleRate > 0, startSeconds.isFinite, endSeconds.isFinite,
+              let layout = readPCM16WAVLayout(url: url, expectedSampleRate: sampleRate),
+              layout.sampleCount > 0
+        else { return nil }
+
+        let startSample = max(0, min(layout.sampleCount, Int((startSeconds * Double(sampleRate)).rounded(.down))))
+        let endSample = max(startSample, min(layout.sampleCount, Int((endSeconds * Double(sampleRate)).rounded(.up))))
+        let count = endSample - startSample
+        guard count > 0 else { return nil }
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let byteOffset = UInt64(layout.dataOffset + startSample * MemoryLayout<Int16>.size)
+        let byteCount = count * MemoryLayout<Int16>.size
+        do {
+            try handle.seek(toOffset: byteOffset)
+            guard let data = try handle.read(upToCount: byteCount),
+                  data.count >= MemoryLayout<Int16>.size else { return nil }
+            let actualCount = min(count, data.count / MemoryLayout<Int16>.size)
+            let scale = Float(1) / 32768
+            var samples = [Float](repeating: 0, count: actualCount)
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                for index in 0..<actualCount {
+                    let value = base.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)
+                    samples[index] = Float(Int16(littleEndian: value)) * scale
+                }
+            }
+            return samples
+        } catch {
+            return nil
+        }
     }
 
     struct CTCRescoringResolution: Sendable {
@@ -392,24 +623,64 @@ actor Transcriber {
         return groups
     }
 
-    /// Filtra `TokenTiming` agrupados por palavra (marcador SentencePiece `▁` ou espaço)
-    /// descartando palavras com acentos PT-BR ou stopwords/palavras comuns protegidas em PT-BR.
-    nonisolated static func filterTokenTimingsForEnglishCTC(_ tokenTimings: [TokenTiming]) -> [TokenTiming] {
-        guard !tokenTimings.isEmpty else { return [] }
-
-        let groups = wordGroups(from: tokenTimings)
-        var filtered: [TokenTiming] = []
-        filtered.reserveCapacity(tokenTimings.count)
-        for group in groups {
-            let word = group
+    /// Agrupa `TokenTiming` por palavra não vazia preservando a correspondência com `alignedWordSpans`.
+    private nonisolated static func nonEmptyWordGroups(
+        from tokenTimings: [TokenTiming]
+    ) -> [(timings: [TokenTiming], rawWord: String)] {
+        wordGroups(from: tokenTimings).compactMap { group in
+            let rawWord = group
                 .map { $0.token.replacingOccurrences(of: "▁", with: "") }
                 .joined()
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !PTBRVocabularyGuard.shouldExcludeSpanFromEnglishCTC(word) {
-                filtered.append(contentsOf: group)
-            }
+            guard !rawWord.isEmpty else { return nil }
+            return (group, rawWord)
         }
-        return filtered
+    }
+
+    /// Quebra `tokenTimings` em spans **contíguos** elegíveis para o CTC inglês,
+    /// interrompendo o span em palavras com acentos PT-BR ou stopwords/palavras comuns.
+    /// Nunca achata palavras não adjacentes em um único span.
+    nonisolated static func eligibleCTCSpans(from tokenTimings: [TokenTiming]) -> [EligibleCTCSpan] {
+        guard !tokenTimings.isEmpty else { return [] }
+        let groups = nonEmptyWordGroups(from: tokenTimings)
+        guard !groups.isEmpty else { return [] }
+
+        var spans: [EligibleCTCSpan] = []
+        var spanStart: Int?
+        var spanTimings: [TokenTiming] = []
+        var spanWords: [String] = []
+
+        func flush(endExclusive: Int) {
+            guard let start = spanStart, !spanTimings.isEmpty else { return }
+            spans.append(EligibleCTCSpan(
+                wordRange: start..<endExclusive,
+                timings: spanTimings,
+                text: spanWords.joined(separator: " ")
+            ))
+            spanStart = nil
+            spanTimings.removeAll(keepingCapacity: true)
+            spanWords.removeAll(keepingCapacity: true)
+        }
+
+        for (index, group) in groups.enumerated() {
+            if PTBRVocabularyGuard.shouldExcludeSpanFromEnglishCTC(group.rawWord) {
+                flush(endExclusive: index)
+                continue
+            }
+            if spanStart == nil {
+                spanStart = index
+            }
+            spanTimings.append(contentsOf: group.timings)
+            spanWords.append(group.rawWord)
+        }
+        flush(endExclusive: groups.count)
+        return spans
+    }
+
+    /// Filtra `TokenTiming` agrupados por palavra (marcador SentencePiece `▁` ou espaço)
+    /// descartando palavras com acentos PT-BR ou stopwords/palavras comuns protegidas em PT-BR.
+    nonisolated static func filterTokenTimingsForEnglishCTC(_ tokenTimings: [TokenTiming]) -> [TokenTiming] {
+        eligibleCTCSpans(from: tokenTimings).flatMap(\.timings)
     }
 
     /// Reconcilia o resultado do CTC bloqueando substituições sobre palavras
@@ -450,6 +721,23 @@ actor Transcriber {
         // Caso misto: resolve offsets exatos a partir dos `tokenTimings` + diff de palavras
         // contra `rescoredText` e aplica apenas edições aceitas em ordem reversa.
         let origSpans = alignedWordSpans(in: originalText, tokenTimings: tokenTimings)
+        let pendingEdits = computePendingEdits(
+            tagged: tagged,
+            origSpans: origSpans,
+            rescoredText: rescoredText
+        )
+        return CTCRescoringResolution(
+            text: applyingEdits(pendingEdits, to: originalText),
+            accepted: accepted,
+            blocked: blocked
+        )
+    }
+
+    private nonisolated static func computePendingEdits(
+        tagged: [(item: VocabularyRescorer.RescoringResult, isBlocked: Bool)],
+        origSpans: [WordSpan],
+        rescoredText: String
+    ) -> [IndexedEdit] {
         let resSpans = tokenizeWordSpans(in: rescoredText)
         let hunks = computeDiffHunks(
             original: origSpans.map { normalizedComparisonWord($0.stripped) },
@@ -552,6 +840,10 @@ actor Transcriber {
             }
         }
 
+        return pendingEdits
+    }
+
+    private nonisolated static func applyingEdits(_ pendingEdits: [IndexedEdit], to originalText: String) -> String {
         // Aplica em ordem reversa de offset para não deslocar índices anteriores.
         var reconstructed = originalText
         let sortedEdits = pendingEdits.sorted { $0.range.lowerBound > $1.range.lowerBound }
@@ -563,7 +855,7 @@ actor Transcriber {
             reconstructed.replaceSubrange(edit.range, with: edit.replacement)
             lastLowerBound = edit.range.lowerBound
         }
-        return CTCRescoringResolution(text: reconstructed, accepted: accepted, blocked: blocked)
+        return reconstructed
     }
 
     private nonisolated static func alignedWordSpans(
@@ -573,7 +865,7 @@ actor Transcriber {
         guard !tokenTimings.isEmpty else {
             return tokenizeWordSpans(in: text)
         }
-        let groups = wordGroups(from: tokenTimings)
+        let groups = nonEmptyWordGroups(from: tokenTimings)
         guard !groups.isEmpty else {
             return tokenizeWordSpans(in: text)
         }
@@ -583,11 +875,7 @@ actor Transcriber {
         var cursor = text.startIndex
 
         for group in groups {
-            let rawWord = group
-                .map { $0.token.replacingOccurrences(of: "▁", with: "") }
-                .joined()
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawWord.isEmpty else { continue }
+            let rawWord = group.rawWord
             let stripped = stripEdgePunctuation(rawWord)
             let target = stripped.isEmpty ? rawWord : stripped
             guard let found = text.range(

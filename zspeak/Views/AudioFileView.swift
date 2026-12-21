@@ -167,7 +167,11 @@ struct AudioFileView: View {
                     }
                 }
 
-                if mode == .meeting, let segments = selectedItem?.result?.segments, !segments.isEmpty {
+                if Self.shouldShowDetailSection(
+                    items: items,
+                    selectedItem: selectedItem,
+                    mode: mode
+                ) {
                     detailSection
                 }
             }
@@ -213,6 +217,28 @@ struct AudioFileView: View {
         }
     }
 
+    /// Exibe `detailSection` para progresso de item único, erro selecionado ou resultado de reunião.
+    static func shouldShowDetailSection(
+        items: [FileTranscriptionQueue.Item],
+        selectedItem: FileTranscriptionQueue.Item?,
+        mode: AudioFileTranscriber.Mode
+    ) -> Bool {
+        if items.count == 1, let only = items.first, only.status.isRunning {
+            return true
+        }
+        let effectiveSelected = selectedItem ?? (items.count == 1 ? items.first : nil)
+        if let selected = effectiveSelected {
+            if case .failed = selected.status { return true }
+            if mode == .meeting,
+               selected.status == .done,
+               let segments = selected.result?.segments,
+               !segments.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Detalhe do item selecionado: progresso (quando é o único da fila),
     /// resultado, ou erro.
     @ViewBuilder
@@ -220,10 +246,11 @@ struct AudioFileView: View {
         if items.count == 1, let only = items.first, only.status.isRunning {
             AudioFileProcessingView(
                 phase: only.phase ?? .loadingSamples,
+                diarizationProgress: only.diarizationProgress,
                 fileName: only.fileName,
                 onCancel: { queue.cancel(itemID: only.id) }
             )
-        } else if let selected = selectedItem {
+        } else if let selected = selectedItem ?? (items.count == 1 ? items.first : nil) {
             switch selected.status {
             case .done:
                 if let result = selected.result {
@@ -255,6 +282,54 @@ struct AudioFileView: View {
         return authenticated
             ? "As próximas transcrições entram no histórico sincronizado com a sua conta."
             : "Se você entrar em uma conta, os textos importados poderão ser sincronizados com a nuvem."
+    }
+
+    /// Texto humano da fase atual — compartilhado pelas linhas e pelo painel
+    /// grande de progresso (arquivo único).
+    static func phaseDescription(
+        _ phase: FileTranscriptionPhase,
+        diarizationProgress: AudioFileTranscriber.DiarizationProgress? = nil
+    ) -> String {
+        switch phase {
+        case .transcoding(let progress):
+            if let progress {
+                return "Convertendo formato de áudio... (\(Int(progress * 100))%)"
+            }
+            return "Convertendo formato de áudio..."
+        case .loadingSamples:
+            return "Carregando áudio..."
+        case .diarizing(let elapsed, let estimated):
+            let sub = AudioFileTranscriber.diarizingSubphase(elapsed: elapsed, estimated: estimated)
+            if let diarizationProgress, diarizationProgress.totalChunks > 0 {
+                let processed = min(max(0, diarizationProgress.chunksProcessed), diarizationProgress.totalChunks)
+                return "\(sub) \(processed)/\(diarizationProgress.totalChunks) · \(Int(elapsed))s de ~\(Int(estimated))s estimados"
+            }
+            return "\(sub) \(Int(elapsed))s de ~\(Int(estimated))s estimados"
+        case .transcribing(let current, let total):
+            if total > 1 {
+                return "Transcrevendo \(current) de \(total)..."
+            }
+            return "Transcrevendo..."
+        }
+    }
+
+    /// Progresso 0.0-1.0 da fase atual, ou nil se indeterminado.
+    static func phaseProgress(
+        _ phase: FileTranscriptionPhase,
+        diarizationProgress: AudioFileTranscriber.DiarizationProgress? = nil
+    ) -> Double? {
+        switch phase {
+        case .transcoding(let progress):
+            return progress
+        case .diarizing:
+            guard let diarizationProgress, diarizationProgress.totalChunks > 0 else { return nil }
+            return min(max(0, Double(diarizationProgress.chunksProcessed) / Double(diarizationProgress.totalChunks)), 1.0)
+        case .transcribing(let current, let total):
+            guard total > 0 else { return nil }
+            return Double(current) / Double(total)
+        case .loadingSamples:
+            return nil
+        }
     }
 
     // Uma nova tentativa pode reforçar a proteção do arquivo, nunca removê-la.
@@ -439,6 +514,7 @@ struct AudioFileView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel("Modo de transcrição")
             .frame(width: 210)
             .disabled(queue.isRunning)
         }
@@ -517,7 +593,9 @@ struct AudioFileView: View {
                 ForEach(attachedItems) { item in
                     FileRow(
                         title: item.fileName,
-                        subtitle: item.phase.map(zsPhaseDescription) ?? "Anexado",
+                        subtitle: item.phase.map {
+                            Self.phaseDescription($0, diarizationProgress: item.diarizationProgress)
+                        } ?? "Anexado",
                         item: item,
                         isSelected: false,
                         isActiveDetail: item.id == selectedItemID,
@@ -766,28 +844,6 @@ private struct AudioFileDropZone: View {
 
 // MARK: - Helpers de fase
 
-/// Texto humano da fase atual — compartilhado pelas linhas e pelo painel
-/// grande de progresso (arquivo único).
-private func zsPhaseDescription(_ phase: FileTranscriptionPhase) -> String {
-    switch phase {
-    case .transcoding(let progress):
-        if let progress {
-            return "Convertendo formato de áudio... (\(Int(progress * 100))%)"
-        }
-        return "Convertendo formato de áudio..."
-    case .loadingSamples:
-        return "Carregando áudio..."
-    case .diarizing(let elapsed, let estimated):
-        let sub = AudioFileTranscriber.diarizingSubphase(elapsed: elapsed, estimated: estimated)
-        return "\(sub) \(Int(elapsed))s de ~\(Int(estimated))s estimados"
-    case .transcribing(let current, let total):
-        if total > 1 {
-            return "Transcrevendo \(current) de \(total)..."
-        }
-        return "Transcrevendo..."
-    }
-}
-
 private func zsFormatDuration(_ seconds: Double) -> String {
     let total = Int(seconds.rounded())
     return String(format: "%d:%02d", total / 60, total % 60)
@@ -797,6 +853,7 @@ private func zsFormatDuration(_ seconds: Double) -> String {
 
 private struct AudioFileProcessingView: View {
     let phase: FileTranscriptionPhase
+    var diarizationProgress: AudioFileTranscriber.DiarizationProgress? = nil
     let fileName: String
     let onCancel: () -> Void
 
@@ -845,18 +902,12 @@ private struct AudioFileProcessingView: View {
 
     /// Progresso 0.0-1.0 da fase atual, ou nil se indeterminado
     private var phaseProgress: Double? {
-        switch phase {
-        case .transcoding(let progress):
-            return progress
-        case .transcribing(let current, let total):
-            guard total > 0 else { return nil }
-            return Double(current) / Double(total)
-        case .loadingSamples, .diarizing:
-            return nil
-        }
+        AudioFileView.phaseProgress(phase, diarizationProgress: diarizationProgress)
     }
 
-    private var phaseDescription: String { zsPhaseDescription(phase) }
+    private var phaseDescription: String {
+        AudioFileView.phaseDescription(phase, diarizationProgress: diarizationProgress)
+    }
 }
 
 // MARK: - Result
@@ -1050,6 +1101,7 @@ private struct SpeakerRow: View {
             TextField(speakerId, text: nameBinding)
                 .textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 220)
+                .accessibilityLabel("Nome do interlocutor \(speakerId)")
 
             Spacer()
         }
@@ -1178,6 +1230,7 @@ private struct SpeakersHintPicker: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel("Número de interlocutores")
             .disabled(isDisabled)
         }
     }
@@ -1288,13 +1341,15 @@ private struct FileSourceTabs: View {
         HStack(spacing: 8) {
             ForEach(FileSource.allCases) { candidate in
                 let isActive = candidate == source
+                let itemCount = count(for: candidate)
                 Button {
                     source = candidate
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: candidate.icon)
+                            .accessibilityHidden(true)
                         Text(candidate.title)
-                        Text("\(count(for: candidate))")
+                        Text("\(itemCount)")
                             .font(.caption.monospacedDigit())
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
@@ -1310,6 +1365,9 @@ private struct FileSourceTabs: View {
                     .foregroundStyle(isActive ? Color.primary : Color.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(candidate.title), \(itemCount) \(itemCount == 1 ? "item" : "itens")")
+                .accessibilityAddTraits(isActive ? .isSelected : [])
+                .accessibilityHint(isActive ? "Aba selecionada" : "Alterna para a aba \(candidate.title)")
             }
             Spacer()
         }
@@ -1364,6 +1422,8 @@ private struct FileRow: View {
                             .imageScale(.large)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isSelected ? "Desmarcar \(title)" : "Selecionar \(title)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -1397,6 +1457,7 @@ private struct FileRow: View {
                     }
                     .buttonStyle(.plain)
                     .help(isExpanded ? "Recolher" : "Ver transcrição")
+                    .accessibilityLabel(isExpanded ? "Recolher transcrição de \(title)" : "Expandir transcrição de \(title)")
                     Button("Transcrever de novo", action: onTranscribe).controlSize(.small)
                 } else {
                     Button("Transcrever", action: onTranscribe).controlSize(.small)
@@ -1437,7 +1498,10 @@ private struct FileRow: View {
         switch item?.status {
         case .failed(let message): message
         case .cancelled: "Cancelado"
-        case .running: item?.phase.map(zsPhaseDescription) ?? "Transcrevendo..."
+        case .running:
+            item?.phase.map {
+                AudioFileView.phaseDescription($0, diarizationProgress: item?.diarizationProgress)
+            } ?? "Transcrevendo..."
         case .pending: "Na fila"
         default: subtitle
         }

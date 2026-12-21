@@ -31,6 +31,8 @@ enum OverlayTheme {
 @MainActor
 final class OverlayModel {
     var state: AppState.RecordingState = .idle
+    /// Indica se o painel principal está visível; quando `false`, pausa animações e amostragem.
+    var isVisible: Bool = true
     /// Instante do 1º sample da sessão atual — âncora do timer do chip.
     /// Vem do RecordingController; sobrevive a recriações do overlay.
     var recordingStartedAt: Date?
@@ -200,7 +202,8 @@ struct OverlayView: View {
 
             // Plasma holográfico Liquid Aurora visível já no preparing — sem
             // salto de layout na transição preparing → recording.
-            if state == .preparing || state == .recording {
+            // Quando oculto (ex.: modo tray padrão), evita alocar/animar o canvas.
+            if model.isVisible && (state == .preparing || state == .recording) {
                 WaveformView(model: model)
                     .frame(height: 62)
                     .frame(maxWidth: .infinity)
@@ -214,7 +217,7 @@ struct OverlayView: View {
                 TranscriptionPreviewBlock(
                     text: model.liveTranscriptionPreview,
                     state: state,
-                    animateText: model.waveformAnimationPhaseOverride == nil
+                    animateText: model.isVisible && model.waveformAnimationPhaseOverride == nil
                 )
                 .transition(.opacity)
             }
@@ -395,10 +398,12 @@ private struct OverlayStatusChip: View {
 
         case .preparing:
             chip(tint: Color.white.opacity(0.65), fill: OverlayTheme.surface, stroke: OverlayTheme.surfaceStroke) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(.white.opacity(0.7))
-                    .accessibilityHidden(true)
+                if model.isVisible {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white.opacity(0.7))
+                        .accessibilityHidden(true)
+                }
                 Text("Preparando")
                     .font(.caption.weight(.medium))
             }
@@ -406,26 +411,21 @@ private struct OverlayStatusChip: View {
             .accessibilityLabel(model.preparingSource)
 
         case .recording:
-            TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                // Âncora vem do modelo (1º sample da sessão) — o timer não
-                // zera se o overlay for fechado/reaberto durante a gravação.
-                let elapsed = model.waveformAnimationPhaseOverride
-                    ?? model.recordingStartedAt.map { max(0, context.date.timeIntervalSince($0)) }
-                    ?? 0
-                chip(
-                    tint: LiquidAuroraTheme.coral,
-                    fill: LiquidAuroraTheme.recordingCapsuleFill,
-                    stroke: LiquidAuroraTheme.recordingCapsuleStroke
-                ) {
-                    LiquidAuroraRecordingDot(
-                        reduceMotion: reduceMotion,
-                        phaseOverride: model.waveformAnimationPhaseOverride,
-                        diameter: 6
-                    )
-                    Text(Self.formattedElapsedTime(elapsed))
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
+            Group {
+                if model.isVisible {
+                    TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                        // Âncora vem do modelo (1º sample da sessão) — o timer não
+                        // zera se o overlay for fechado/reaberto durante a gravação.
+                        let elapsed = model.waveformAnimationPhaseOverride
+                            ?? model.recordingStartedAt.map { max(0, context.date.timeIntervalSince($0)) }
+                            ?? 0
+                        recordingChip(elapsed: elapsed, isActive: true)
+                    }
+                } else {
+                    let elapsed = model.waveformAnimationPhaseOverride
+                        ?? model.recordingStartedAt.map { max(0, Date().timeIntervalSince($0)) }
+                        ?? 0
+                    recordingChip(elapsed: elapsed, isActive: false)
                 }
             }
             .accessibilityElement(children: .combine)
@@ -437,15 +437,36 @@ private struct OverlayStatusChip: View {
                 fill: OverlayTheme.processingAccent.opacity(0.14),
                 stroke: OverlayTheme.processingAccent.opacity(0.30)
             ) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(OverlayTheme.processingAccent)
-                    .accessibilityHidden(true)
+                if model.isVisible {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(OverlayTheme.processingAccent)
+                        .accessibilityHidden(true)
+                }
                 Text("Transcrevendo")
                     .font(.caption.weight(.medium))
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Processando transcrição")
+        }
+    }
+
+    private func recordingChip(elapsed: TimeInterval, isActive: Bool) -> some View {
+        chip(
+            tint: LiquidAuroraTheme.coral,
+            fill: LiquidAuroraTheme.recordingCapsuleFill,
+            stroke: LiquidAuroraTheme.recordingCapsuleStroke
+        ) {
+            LiquidAuroraRecordingDot(
+                reduceMotion: reduceMotion,
+                phaseOverride: model.waveformAnimationPhaseOverride,
+                diameter: 6,
+                isActive: isActive
+            )
+            Text(Self.formattedElapsedTime(elapsed))
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .contentTransition(.numericText())
         }
     }
 
@@ -1668,7 +1689,7 @@ struct WaveformView: View {
     var body: some View {
         LiquidAuroraPlasmaRibbon(
             style: .hero,
-            isActive: model.state == .recording,
+            isActive: model.isVisible && model.state == .recording,
             getAudioLevel: model.getAudioLevel,
             getMicClipping: model.getMicClipping,
             onMicClippingChange: { clipping in

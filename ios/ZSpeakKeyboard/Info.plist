@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.110</string>
+	<string>1.0.111</string>
 	<key>CFBundleVersion</key>
-	<string>210</string>
+	<string>211</string>
 	<key>ZSpeakKeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)com.michelzandonai.zspeak.shared</string>
 	<key>NSAppTransportSecurity</key>

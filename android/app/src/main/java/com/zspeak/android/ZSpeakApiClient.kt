@@ -98,7 +98,9 @@ sealed class ZSpeakApiException(message: String) : Exception(message) {
             "Muitas tentativas inválidas. Aguarde antes de tentar novamente."
         },
     )
-    class ServerError(message: String) : ZSpeakApiException(message)
+    class ServerError(message: String, val statusCode: Int? = null) : ZSpeakApiException(message) {
+        val isTransient: Boolean get() = statusCode != null && statusCode in 500..599
+    }
     class NetworkError(message: String) : ZSpeakApiException("Sem conexão com o Mac: $message")
 }
 
@@ -143,7 +145,37 @@ class ZSpeakApiClient {
         deviceId: String = "",
         deviceName: String = "",
         devicePlatform: String = "Android",
+    ): TranscribeResult = transcribeAudio(
+        config = config,
+        audioBytes = pcmBytes,
+        offset = 0,
+        length = pcmBytes.size,
+        contentType = "application/octet-stream",
+        audioFormatHeader = "pcm16le-16000-mono",
+        sourceApp = sourceApp,
+        requestId = requestId,
+        mode = mode,
+        deviceId = deviceId,
+        deviceName = deviceName,
+        devicePlatform = devicePlatform,
+    )
+
+    fun transcribeAudio(
+        config: PairingConfig,
+        audioBytes: ByteArray,
+        offset: Int = 0,
+        length: Int = audioBytes.size - offset,
+        contentType: String,
+        audioFormatHeader: String? = null,
+        sourceApp: String = "Android",
+        requestId: String = UUID.randomUUID().toString(),
+        mode: String = "final",
+        deviceId: String = "",
+        deviceName: String = "",
+        devicePlatform: String = "Android",
     ): TranscribeResult {
+        val safeOffset = offset.coerceIn(0, audioBytes.size)
+        val safeLength = length.coerceIn(0, audioBytes.size - safeOffset)
         val isPreview = mode.equals("preview", ignoreCase = true)
         val conn = openConnection(
             urlString = "${config.normalizedBaseUrl}/v1/transcribe",
@@ -156,14 +188,16 @@ class ZSpeakApiClient {
         )
         return try {
             conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/octet-stream")
-            conn.setRequestProperty("X-Audio-Format", "pcm16le-16000-mono")
+            conn.setRequestProperty("Content-Type", contentType)
+            if (!audioFormatHeader.isNullOrBlank()) {
+                conn.setRequestProperty("X-Audio-Format", audioFormatHeader)
+            }
             conn.setRequestProperty("X-Source-App", sourceApp)
             conn.setRequestProperty("X-Request-Id", requestId)
             conn.setRequestProperty("X-Mode", if (isPreview) "preview" else "final")
-            conn.setFixedLengthStreamingMode(pcmBytes.size)
+            conn.setFixedLengthStreamingMode(safeLength)
             conn.outputStream.use { out ->
-                out.write(pcmBytes)
+                out.write(audioBytes, safeOffset, safeLength)
                 out.flush()
             }
 
@@ -491,7 +525,7 @@ class ZSpeakApiClient {
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
                 ?: "Erro HTTP $code"
-            throw ZSpeakApiException.ServerError(serverMessage)
+            throw ZSpeakApiException.ServerError(serverMessage, statusCode = code)
         }
         return text
     }

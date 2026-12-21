@@ -82,7 +82,7 @@ object AndroidPTBRTextNormalizer {
         RegexOption.IGNORE_CASE,
     )
     private val apiWithArticleRegex = Regex("""\b(a|na|da|pela)\s+PI\b""")
-    private val viaMcpSlipRegex = Regex("""\bVMCP\b""")
+    private val viaMcpSlipRegex = Regex("""(?:\bvia\s+)?\bVMCP\b""", RegexOption.IGNORE_CASE)
     private val iaContextSlipRegex = Regex(
         """\b(parte|central|modelo|ferramenta)\s+de\s+A\b""",
         RegexOption.IGNORE_CASE,
@@ -121,10 +121,13 @@ object AndroidPTBRTextNormalizer {
         if (trimmed.isEmpty()) return ""
 
         var result = whitespaceRegex.replace(trimmed, " ")
-        result = cleanDeterministicArtifacts(result)
-        result = olamundoRegex.replace(result, "Olá mundo")
-        for ((pattern, replacement) in technicalAliases) {
-            result = pattern.replace(result, replacement)
+        result = transformOutsideLiterals(result) { segment ->
+            var s = cleanPlainArtifacts(segment)
+            s = olamundoRegex.replace(s, "Olá mundo")
+            for ((pattern, replacement) in technicalAliases) {
+                s = pattern.replace(s, replacement)
+            }
+            s
         }
         if (!capitalizeSentences || result.isEmpty()) {
             return result
@@ -134,12 +137,38 @@ object AndroidPTBRTextNormalizer {
 
     internal fun cleanDeterministicArtifacts(text: String): String {
         if (text.isEmpty()) return text
+        return transformOutsideLiterals(text, ::cleanPlainArtifacts)
+    }
+
+    private fun cleanPlainArtifacts(text: String): String {
+        if (text.isEmpty()) return text
         var result = malformedQuestionRegex.replace(text, "?")
         result = literalStutterRegex.replace(result, "$1")
         result = apiWithArticleRegex.replace(result, "$1 API")
         result = viaMcpSlipRegex.replace(result, "via MCP")
         result = iaContextSlipRegex.replace(result, "$1 de IA")
         return result
+    }
+
+    private fun transformOutsideLiterals(text: String, transform: (String) -> String): String {
+        val spans = AndroidTextLiteralProtection.getProtectedSpans(text)
+        if (spans.isEmpty()) return transform(text)
+
+        val builder = StringBuilder(text.length)
+        var cursor = 0
+        for (span in spans) {
+            if (span.end <= cursor) continue
+            val start = maxOf(span.start, cursor)
+            if (cursor < start) {
+                builder.append(transform(text.substring(cursor, start)))
+            }
+            builder.append(text, start, span.end)
+            cursor = span.end
+        }
+        if (cursor < text.length) {
+            builder.append(transform(text.substring(cursor)))
+        }
+        return builder.toString()
     }
 
     private fun capitalizeSentenceStarts(

@@ -416,6 +416,9 @@ final class AppState {
         fileCoordinator.updateSpeakerNamesInStore = { [weak self] id, names in
             self?.store?.updateSpeakerNames(recordID: id, names: names)
         }
+        fileCoordinator.onDiarizationProgress = { [weak self] progress in
+            self?.fileQueue.updateActiveDiarizationProgress(progress)
+        }
         llmCoordinator.persistLLMResult = { [weak self] text, modelName, app, sourceID in
             _ = self?.store?.addRecord(
                 text: text,

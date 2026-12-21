@@ -326,7 +326,7 @@ struct AudioCaptureHardwareTests {
         guard let mic = realDevices.first(where: { isReliableCaptureUID($0.uniqueID) })
             ?? realDevices.first else { return }
 
-        try await withRealAudioDevice {
+        await withRealAudioDevice {
             let capture = AudioCapture()
 
             do {

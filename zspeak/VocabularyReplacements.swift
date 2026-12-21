@@ -37,9 +37,15 @@ struct VocabularyReplacements {
         }
         private var nodes = [Node()]
 
-        static func bytes(_ text: String, ignoringAccents: Bool) -> [UInt8]? {
+        private static let nonWordSentinel: UInt8 = 255
+
+        static func bytes(
+            _ text: String,
+            ignoringAccents: Bool,
+            allowNonWordSentinel: Bool = false
+        ) -> [UInt8]? {
             var bytes = [UInt8]()
-            bytes.reserveCapacity(text.utf8.count)
+            bytes.reserveCapacity(text.utf16.count)
             for scalar in text.unicodeScalars {
                 switch scalar.value {
                 case 65...90: bytes.append(UInt8(scalar.value) + 32)
@@ -53,21 +59,42 @@ struct VocabularyReplacements {
                 case 0x00BA: bytes.append(134) // º (ordinal masculino; categoria Unicode Lo)
                 case 0x00AA: bytes.append(135) // ª (ordinal feminino; categoria Unicode Lo)
                 default:
-                    guard ignoringAccents else { return nil }
-                    switch scalar {
-                    case "à", "á", "â", "ã", "ä", "å", "À", "Á", "Â", "Ã", "Ä", "Å": bytes.append(97)
-                    case "è", "é", "ê", "ë", "È", "É", "Ê", "Ë": bytes.append(101)
-                    case "ì", "í", "î", "ï", "Ì", "Í", "Î", "Ï": bytes.append(105)
-                    case "ò", "ó", "ô", "õ", "ö", "Ò", "Ó", "Ô", "Õ", "Ö": bytes.append(111)
-                    case "ù", "ú", "û", "ü", "Ù", "Ú", "Û", "Ü": bytes.append(117)
-                    case "ç", "Ç": bytes.append(99)
-                    case "ñ", "Ñ": bytes.append(110)
-                    case "ý", "ÿ", "Ý", "Ÿ": bytes.append(121)
-                    default: return nil
+                    if ignoringAccents {
+                        switch scalar {
+                        case "à", "á", "â", "ã", "ä", "å", "À", "Á", "Â", "Ã", "Ä", "Å": bytes.append(97); continue
+                        case "è", "é", "ê", "ë", "È", "É", "Ê", "Ë": bytes.append(101); continue
+                        case "ì", "í", "î", "ï", "Ì", "Í", "Î", "Ï": bytes.append(105); continue
+                        case "ò", "ó", "ô", "õ", "ö", "Ò", "Ó", "Ô", "Õ", "Ö": bytes.append(111); continue
+                        case "ù", "ú", "û", "ü", "Ù", "Ú", "Û", "Ü": bytes.append(117); continue
+                        case "ç", "Ç": bytes.append(99); continue
+                        case "ñ", "Ñ": bytes.append(110); continue
+                        case "ý", "ÿ", "Ý", "Ÿ": bytes.append(121); continue
+                        default: break
+                        }
+                    }
+                    // Mapeia não-palavra (emojis, bullets, setas, símbolos e separadores)
+                    // para sentinela repetido por unidade UTF-16, preservando os NSRanges
+                    // exatos sem disparar o fallback ICU. Marcas `\p{M}`, letras, números
+                    // e conectores `\p{Pc}` continuam indo ao plano ICU.
+                    guard allowNonWordSentinel, isGuaranteedNonWord(scalar) else { return nil }
+                    for _ in 0..<scalar.utf16.count {
+                        bytes.append(Self.nonWordSentinel)
                     }
                 }
             }
             return bytes
+        }
+
+        private static func isGuaranteedNonWord(_ scalar: Unicode.Scalar) -> Bool {
+            switch scalar.properties.generalCategory {
+            case .otherSymbol, .mathSymbol, .currencySymbol, .modifierSymbol,
+                 .otherPunctuation, .openPunctuation, .closePunctuation,
+                 .initialPunctuation, .finalPunctuation, .dashPunctuation,
+                 .spaceSeparator, .lineSeparator, .paragraphSeparator, .format:
+                return true
+            default:
+                return false
+            }
         }
 
         mutating func insert(_ bytes: [UInt8], term: String, plural: Bool, punctuation: Bool) {
@@ -286,7 +313,11 @@ struct VocabularyReplacements {
         let original = text as NSString
         let matches: [Match]
         if let indexedPlan {
-            guard let bytes = LatinIndex.bytes(text, ignoringAccents: diacriticInsensitive) else {
+            guard let bytes = LatinIndex.bytes(
+                text,
+                ignoringAccents: diacriticInsensitive,
+                allowNonWordSentinel: true
+            ) else {
                 return indexedPlan.fallback.plan().applyWithMetadata(to: text)
             }
             matches = indexedPlan.index.matches(bytes)
@@ -305,8 +336,9 @@ struct VocabularyReplacements {
         var replacedTerms: Set<String> = []
         var cursor = 0
 
-        let strictLiterals = TextLiteralProtection.strictTechnicalRanges(in: text)
-        let allLiterals = TextLiteralProtection.ranges(in: text)
+        let hasLiteralMarker = Self.mayContainTechnicalLiteral(text)
+        let strictLiterals = hasLiteralMarker ? TextLiteralProtection.strictTechnicalRanges(in: text) : []
+        let allLiterals = hasLiteralMarker ? TextLiteralProtection.ranges(in: text) : []
         var strictIndex = 0
         var literalIndex = 0
 
@@ -406,6 +438,18 @@ struct VocabularyReplacements {
             }
         }
         return cached
+    }
+
+    private static func mayContainTechnicalLiteral(_ text: String) -> Bool {
+        for byte in text.utf8 {
+            switch byte {
+            case 96, 58, 47, 92, 45, 46, 95, 61, 64, 43: // ` : / \ - . _ = @ +
+                return true
+            default:
+                continue
+            }
+        }
+        return false
     }
 
     private static func canTakePluralSuffix(alias: String, term: String) -> Bool {
