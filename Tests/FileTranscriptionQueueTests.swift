@@ -35,7 +35,7 @@ struct FileTranscriptionQueueTests {
     /// Instala um handler que devolve "texto de <arquivo>" e registra a ordem.
     private func installEchoHandler(
         on queue: FileTranscriptionQueue,
-        recorder: OrderRecorder
+        recorder: OrderRecorder? = nil
     ) {
         queue.transcribeHandler = { [weak recorder] request, onProgress in
             recorder?.append(request.url.lastPathComponent)
@@ -169,7 +169,7 @@ struct FileTranscriptionQueueTests {
         let dir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
-        installEchoHandler(on: queue, recorder: OrderRecorder())
+        installEchoHandler(on: queue)
 
         let ok = try makeFile(named: "audio1.wav", in: dir)
         let bad = try makeFile(named: "planilha.csv", in: dir)
@@ -243,7 +243,7 @@ struct FileTranscriptionQueueTests {
         let dir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
-        installEchoHandler(on: queue, recorder: OrderRecorder())
+        installEchoHandler(on: queue)
 
         // Primeira rodada, deixada na lista.
         let antigo = try makeFile(named: "antigo.wav", in: dir)
@@ -403,7 +403,7 @@ struct FileTranscriptionQueueTests {
         let dir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
-        installEchoHandler(on: queue, recorder: OrderRecorder())
+        installEchoHandler(on: queue)
 
         let urls = try (1...2).map { try makeFile(named: "\($0).wav", in: dir) }
         queue.enqueue(urls: urls, mode: .plain)
@@ -419,7 +419,7 @@ struct FileTranscriptionQueueTests {
         let dir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
-        installEchoHandler(on: queue, recorder: OrderRecorder())
+        installEchoHandler(on: queue)
 
         let url = try makeFile(named: "audio.wav", in: dir)
         let first = try #require(queue.enqueue(urls: [url], mode: .plain).first)
@@ -444,9 +444,14 @@ struct FileTranscriptionQueueTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
 
-        // Handler lento o bastante para dar tempo de tentar remover no meio.
+        // Gate determinístico: mantém o item em execução até o teste tentar removê-lo.
+        let started = AsyncStream<Void>.makeStream()
+        var releaseContinuation: CheckedContinuation<Void, Never>?
         queue.transcribeHandler = { [self] request, _ in
-            try await Task.sleep(nanoseconds: 400_000_000)
+            started.continuation.yield()
+            await withCheckedContinuation { continuation in
+                releaseContinuation = continuation
+            }
             return FileTranscriptionQueue.Outcome(
                 result: makeResult(text: "ok", fileName: request.url.lastPathComponent),
                 recordID: nil
@@ -456,16 +461,16 @@ struct FileTranscriptionQueueTests {
         let url = try makeFile(named: "lento.wav", in: dir)
         let id = try #require(queue.enqueue(urls: [url], mode: .plain).first)
 
-        let deadline = Date().addingTimeInterval(5)
-        while queue.item(id: id)?.status != .running {
-            if Date() > deadline { Issue.record("Item não entrou em execução"); return }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        var iterator = started.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        #expect(queue.item(id: id)?.status == .running)
 
         queue.remove(itemID: id)
         #expect(queue.items.count == 1)
         #expect(queue.item(id: id)?.status == .running)
 
+        releaseContinuation?.resume()
+        releaseContinuation = nil
         try await waitUntilIdle(queue)
         #expect(queue.item(id: id)?.status == .done)
     }
@@ -475,7 +480,7 @@ struct FileTranscriptionQueueTests {
         let dir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
-        installEchoHandler(on: queue, recorder: OrderRecorder())
+        installEchoHandler(on: queue)
 
         let url = try makeFile(named: "recebido.wav", in: dir)
         queue.enqueue(urls: [url], mode: .plain, ownsSourceFiles: true)
@@ -493,7 +498,7 @@ struct FileTranscriptionQueueTests {
         let dir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let queue = FileTranscriptionQueue()
-        installEchoHandler(on: queue, recorder: OrderRecorder())
+        installEchoHandler(on: queue)
 
         let url = try makeFile(named: "meu-audio.wav", in: dir)
         queue.enqueue(urls: [url], mode: .plain)

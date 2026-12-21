@@ -914,7 +914,7 @@ struct RemoteBridgeTests {
 
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while await !server.broker.isCompanionConnected && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(15))
+            try await Task.sleep(for: .milliseconds(5))
         }
         #expect(await server.broker.isCompanionConnected)
 
@@ -926,6 +926,10 @@ struct RemoteBridgeTests {
         let httpResp = try #require(overflowResp as? HTTPURLResponse)
         #expect(httpResp.statusCode == 503)
 
+        // Encerra o long-poll ativo imediatamente (servidor cancela o waiter ao detectar FIN/RST)
+        // em vez de aguardar os 5s inteiros do timeout de poll.
+        firstTask.cancel()
+        session1.invalidateAndCancel()
         _ = try? await firstTask.value
     }
 

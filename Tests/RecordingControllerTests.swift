@@ -47,7 +47,7 @@ struct RecordingControllerTests {
             await controller.initialize()
         }
 
-        try await waitUntil(timeout: .seconds(15), interval: .milliseconds(10)) {
+        try await waitUntil(timeout: .seconds(15), interval: .milliseconds(5)) {
             await audioCapture.warmUpStarted
         }
 
@@ -79,7 +79,7 @@ struct RecordingControllerTests {
 
         controller.startRecordingIfIdle()
 
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(5)) {
             controller.liveTranscriptionPreview == "texto parcial"
         }
 
@@ -88,7 +88,7 @@ struct RecordingControllerTests {
 
         controller.stopRecordingIfActive()
 
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(5)) {
             controller.state == .idle
         }
 
@@ -113,9 +113,9 @@ struct RecordingControllerTests {
         controller.accessibilityGranted = true
         controller.startRecordingIfIdle()
         do {
-            try await waitUntil { await session.isAppending }
+            try await waitUntil(interval: .milliseconds(5)) { await session.isAppending }
             controller.stopRecordingIfActive()
-            try await waitUntilOnMain(timeout: .seconds(2)) { controller.state == .idle }
+            try await waitUntilOnMain(timeout: .seconds(2), interval: .milliseconds(5)) { controller.state == .idle }
             #expect(await session.finished)
             #expect(textInserter.insertedTexts == ["batch final completo"])
             #expect(await transcriber.receivedSamples >= 16_000)
@@ -147,7 +147,7 @@ struct RecordingControllerTests {
         let antesDoStart = Date()
         controller.startRecordingIfIdle()
 
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(5)) {
             controller.state == .recording
         }
 
@@ -161,7 +161,7 @@ struct RecordingControllerTests {
         #expect(controller.recordingStartedAt == ancora)
 
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(5)) {
             controller.state == .idle
         }
     }
@@ -197,12 +197,12 @@ struct RecordingControllerTests {
         }
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(5)) {
             controller.state == .recording
         }
 
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(5)) {
             controller.state == .idle
         }
 
@@ -240,7 +240,7 @@ struct RecordingControllerTests {
         controller.startRecordingIfIdle()
 
         // O watchdog (2s) precisa derrubar o zumbi e engatar no default.
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(25)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
             controller.state == .recording
         }
 
@@ -249,7 +249,7 @@ struct RecordingControllerTests {
         #expect(microphoneManager.activeMicrophoneID == nil)
 
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(25)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
             controller.state == .idle
         }
     }
@@ -283,7 +283,7 @@ struct RecordingControllerTests {
 
         controller.startRecordingIfIdle()
 
-        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(25)) {
+        try await waitUntilOnMain(timeout: .seconds(15), interval: .milliseconds(10)) {
             controller.errorMessage != nil && controller.state == .idle
         }
         #expect(controller.errorMessage?.contains("bloqueado") == true)
@@ -307,17 +307,17 @@ struct RecordingControllerTests {
         controller.accessibilityGranted = true
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         await audioCapture.interrupt()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
         #expect(controller.lastTranscription == "texto final")
         #expect(controller.errorMessage?.contains("microfone") == true)
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         #expect(controller.errorMessage == nil)
         controller.cancelRecording()
-        try await waitUntil { await audioCapture.stopCount == 2 }
+        try await waitUntil(interval: .milliseconds(5)) { await audioCapture.stopCount == 2 }
     }
 
     @Test("Atualiza dispositivos antes de gravar para reconhecer AirPods recém-conectados")
@@ -346,10 +346,10 @@ struct RecordingControllerTests {
         )
         controller.isModelReady = true
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         #expect(await audioCapture.startedUIDs == ["airpods-pro-3"])
         controller.cancelRecording()
-        try await waitUntil { await audioCapture.stopCount == 1 }
+        try await waitUntil(interval: .milliseconds(5)) { await audioCapture.stopCount == 1 }
     }
 
     @Test("Só computador ignora microfone negado/bloqueado, não aquece e não tenta fallback")
@@ -371,14 +371,14 @@ struct RecordingControllerTests {
         await controller.warmUpAudioCapture()
         #expect(await capture.warmUps == 0)
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         #expect(await capture.starts == 1)
         #expect(await capture.requestedMicrophone == false)
         #expect(controller.recordingIncludesMicrophone == false)
         #expect(manager.activeMicrophoneID == nil)
         #expect(controller.errorMessage == nil)
         controller.cancelRecording()
-        try await waitUntil { await capture.stops == 1 }
+        try await waitUntil(interval: .milliseconds(5)) { await capture.stops == 1 }
         await controller.warmUpAudioCapture()
         #expect(await capture.warmUps == 0)
     }
@@ -399,11 +399,11 @@ struct RecordingControllerTests {
         )
         controller.isModelReady = true
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         let anchor = controller.recordingStartedAt
         controller.liveTranscriptionPreview = "texto já capturado"
         controller.toggleRecordingSource()
-        try await waitUntil { await capture.switchStarted }
+        try await waitUntil(interval: .milliseconds(5)) { await capture.switchStarted }
         #expect(controller.state == .recording)
         #expect(controller.recordingStartedAt == anchor)
         #expect(controller.liveTranscriptionPreview == "texto já capturado")
@@ -411,17 +411,17 @@ struct RecordingControllerTests {
         controller.toggleRecordingSource() // Tecla repetida não inicia troca concorrente.
         #expect(await capture.switches == 1)
         await capture.releaseSwitch()
-        try await waitUntilOnMain { !controller.isSwitchingAudioSource }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { !controller.isSwitchingAudioSource }
         #expect(controller.recordingSourceLabel == "Microfone")
         #expect(system == false)
         #expect(controller.recordingStartedAt == anchor)
         controller.toggleRecordingSource()
-        try await waitUntil { await capture.switches == 2 }
+        try await waitUntil(interval: .milliseconds(5)) { await capture.switches == 2 }
         controller.stopRecordingIfActive()
         #expect(controller.state == .processing)
         #expect(await capture.stops == 0)
         await capture.releaseSwitch()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
         #expect(await capture.stops == 1)
         #expect(controller.lastTranscription == "texto final")
         #expect(system)
@@ -440,20 +440,20 @@ struct RecordingControllerTests {
         controller.accessibilityGranted = true
         controller.startRecordingIfIdle()
         defer { controller.cancelRecording() }
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         controller.toggleRecordingSource()
-        try await waitUntil { await capture.switchStarted }
+        try await waitUntil(interval: .milliseconds(5)) { await capture.switchStarted }
         await capture.setReceiving(false)
         await capture.releaseSwitch()
-        try await waitUntilOnMain { !controller.isSwitchingAudioSource }
-        try await waitUntil { await capture.healthChecks >= 2 }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { !controller.isSwitchingAudioSource }
+        try await waitUntil(interval: .milliseconds(5)) { await capture.healthChecks >= 2 }
         #expect(controller.state == .recording, "Bluetooth ainda pode estar abrindo após 500 ms")
         if receivesAudio {
             await capture.setReceiving(true)
-            try await waitUntil(timeout: .seconds(6)) { await capture.healthChecks >= 9 }
+            try await waitUntil(timeout: .seconds(6), interval: .milliseconds(10)) { await capture.healthChecks >= 9 }
             #expect(controller.state == .recording)
         } else {
-            try await waitUntilOnMain(timeout: .seconds(6)) { controller.state == .idle }
+            try await waitUntilOnMain(timeout: .seconds(6), interval: .milliseconds(10)) { controller.state == .idle }
             #expect(controller.lastTranscription == "texto final")
             #expect(controller.errorMessage?.contains("microfone") == true)
         }
@@ -497,7 +497,7 @@ struct RecordingControllerTests {
         )
         controller.isModelReady = true
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .idle && controller.errorMessage != nil }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle && controller.errorMessage != nil }
         #expect(controller.errorMessage?.contains("Gravação de tela e áudio do sistema") == true)
         #expect(await capture.startCount == 1)
     }
@@ -529,9 +529,9 @@ struct RecordingControllerTests {
         }
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
 
         // 10s (160_000) + 250ms leading (4_000) + 250ms trailing (4_000) = 168_000
         #expect(await transcriber.lastSampleCount == 168_000)
@@ -561,9 +561,9 @@ struct RecordingControllerTests {
         controller.shouldRunLivePreview = { false }
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
 
         #expect(textInserter.insertedTexts.isEmpty)
         #expect(textInserter.copiedTexts == ["texto final"])
@@ -590,18 +590,18 @@ struct RecordingControllerTests {
         controller.shouldRunLivePreview = { false }
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
         #expect(controller.lastDeliveryPath == .clipboardFallback)
         #expect(controller.lastDeliveryLatencyMs != nil)
         #expect(inserter.copiedTexts == ["texto final"])
 
         controller.shouldDeferInsertionAfterTranscription = { true }
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
         #expect(controller.lastTranscriptionLatencyMs != nil)
         #expect(controller.lastDeliveryPath == nil)
         #expect(controller.lastDeliveryLatencyMs == nil)
@@ -613,9 +613,9 @@ struct RecordingControllerTests {
         inserter.insertResult = false
         inserter.clipboardChangedDuringPaste = true
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
         #expect(controller.lastDeliveryLatencyMs == nil)
         #expect(controller.lastDeliveryPath == nil)
         #expect(inserter.insertedTexts == ["texto final"])
@@ -649,9 +649,9 @@ struct RecordingControllerTests {
         }
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain { controller.state == .idle }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .idle }
 
         #expect(textInserter.insertedTexts == ["Polido: texto final"])
         #expect(controller.lastDeliveryPath == .pasteEvent)
@@ -688,12 +688,12 @@ struct RecordingControllerTests {
         controller.shouldRunLivePreview = { true }
 
         controller.startRecordingIfIdle()
-        try await waitUntilOnMain { controller.state == .recording }
-        try await waitUntil { await transcriber.sessionStarted }
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
+        try await waitUntil(interval: .milliseconds(5)) { await transcriber.sessionStarted }
 
         let startedStop = ContinuousClock.now
         controller.stopRecordingIfActive()
-        try await waitUntilOnMain(timeout: .seconds(2)) { controller.state == .idle }
+        try await waitUntilOnMain(timeout: .seconds(2), interval: .milliseconds(5)) { controller.state == .idle }
         let elapsed = ContinuousClock.now - startedStop
 
         #expect(elapsed < .seconds(2))
