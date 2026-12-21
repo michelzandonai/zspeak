@@ -869,7 +869,13 @@ final class KeyboardSessionControllerTests: XCTestCase {
         )
 
         controller.toggleDictation()
-        try await Task.sleep(for: .milliseconds(80))
+        for _ in 0..<60 {
+            if case .recording = controller.state,
+               controller.livePreviewText == "Texto parcial em tempo real" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
 
         guard case .recording = controller.state else {
             return XCTFail("Esperado estado .recording, atual: \(controller.state)")
@@ -879,7 +885,14 @@ final class KeyboardSessionControllerTests: XCTestCase {
         XCTAssertEqual(buffer, "")
 
         controller.stopAndInsert()
-        try await Task.sleep(for: .milliseconds(80))
+        for _ in 0..<80 {
+            if controller.state == .idle,
+               controller.livePreviewText.isEmpty,
+               buffer == "Texto final completo" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
 
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(controller.livePreviewText, "")
