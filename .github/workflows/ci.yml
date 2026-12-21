@@ -4,9 +4,9 @@
 # vocabulario, transcription records, benchmark metrics, LLM inference).
 #
 # Testes pulados no CI (precisam ambiente local):
-#   - Integracao real com Parakeet (baixa modelo ~496MB) -> ZSPEAK_SKIP_SLOW=1
+#   - Integracao real com Parakeet Ultra (baixa modelo ~630MB) -> ZSPEAK_SKIP_SLOW=1
 #   - Snapshots visuais -> rendering difere sutilmente entre Xcode local vs CI
-#     (baselines sao geradas em Xcode 26.4; CI hoje roda 26.3)
+#     (baselines sao geradas em Xcode 26.4; CI fixa Xcode 16.4 em macos-15)
 #   - Accessibility/Hotkey/TextInserter -> AXIsProcessTrusted() no runner CI
 #     retorna true porque roda como sudo, invalidando os testes que assumem
 #     ambiente sem permissao AX
@@ -45,10 +45,11 @@ jobs:
           # O benchmark de normalização usa uma revisão anterior fixa como referência.
           fetch-depth: 0
 
-      - name: Select Xcode 16 (Swift 6)
+      - name: Select Xcode 16.4 (Swift 6)
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          # Versao fixa alinhada a imagem macos-15 (evita deriva de latest-stable).
+          xcode-version: "16.4"
 
       - name: Toolchain info
         run: |
@@ -125,7 +126,7 @@ jobs:
             live-preview-backlog.json
 
   lint:
-    name: Lint (swift-format, best-effort)
+    name: Lint (syntax + swift-format)
     runs-on: macos-15
     timeout-minutes: 10
     needs: []
@@ -133,29 +134,45 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16 (Swift 6)
+      - name: Select Xcode 16.4 (Swift 6)
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          # Versao fixa alinhada a imagem macos-15 (evita deriva de latest-stable).
+          xcode-version: "16.4"
 
-      - name: Run swift-format lint if available
+      - name: Check Swift syntax (blocking)
         shell: bash
         run: |
           set -euo pipefail
+          swift_files=()
+          while IFS= read -r -d '' file; do
+            swift_files+=("$file")
+          done < <(find zspeak Tests -name '*.swift' -print0 | sort -z)
+          if [[ "${#swift_files[@]}" -eq 0 ]]; then
+            echo "Nenhum arquivo Swift encontrado."
+            exit 1
+          fi
+          xcrun swiftc -parse "${swift_files[@]}"
+
+      - name: Run swift-format lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          FORMAT_BIN=""
           if command -v swift-format >/dev/null 2>&1; then
-            echo "swift-format encontrado: $(swift-format --version || true)"
-            # Lint nao-bloqueante em fontes Swift do app e dos testes.
-            swift-format lint --recursive --strict zspeak Tests || {
-              echo "::warning::swift-format lint reportou problemas (nao-bloqueante nesta fase)."
-              exit 0
-            }
+            FORMAT_BIN="$(command -v swift-format)"
           elif xcrun --find swift-format >/dev/null 2>&1; then
             FORMAT_BIN="$(xcrun --find swift-format)"
-            echo "swift-format via xcrun: $FORMAT_BIN"
-            "$FORMAT_BIN" lint --recursive --strict zspeak Tests || {
-              echo "::warning::swift-format lint reportou problemas (nao-bloqueante nesta fase)."
-              exit 0
-            }
-          else
+          fi
+          if [[ -z "$FORMAT_BIN" ]]; then
             echo "swift-format nao disponivel no runner; pulando lint."
+            exit 0
+          fi
+          echo "swift-format encontrado: $("$FORMAT_BIN" --version || true)"
+          # Erros reais de sintaxe ja bloqueiam no step anterior (swiftc -parse).
+          # Arquivos legados fora do escopo do PR emitem aviso sem quebrar o merge.
+          if ! LINT_OUT="$("$FORMAT_BIN" lint --recursive --configuration .swift-format zspeak Tests 2>&1)"; then
+            LINE_COUNT="$(printf '%s\n' "$LINT_OUT" | wc -l | tr -d ' ')"
+            printf '%s\n' "$LINT_OUT" | head -n 100
+            echo "::warning title=swift-format::swift-format reportou ${LINE_COUNT} linha(s) de aviso (legado nao-bloqueante)."
           fi
