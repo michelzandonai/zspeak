@@ -120,6 +120,29 @@ struct BenchmarkView: View {
 
     var body: some View {
         Form {
+            if let saveError = store.lastSaveError {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(ZSDesign.dangerAccent)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Falha ao salvar benchmarks")
+                                .font(.callout.weight(.semibold))
+                            Text(saveError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Text("Verifique espaço em disco e permissões. A próxima alteração tentará gravar novamente.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+
             if isLoadingFixtures {
                 ContentUnavailableView {
                     Label("Carregando benchmarks…", systemImage: "hourglass")
@@ -190,6 +213,7 @@ struct BenchmarkView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Fechar aviso")
                         }
                     }
                 }
@@ -491,6 +515,7 @@ struct BenchmarkView: View {
             Circle()
                 .fill(fixtureStatusColor(fixture))
                 .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
 
             Text(isNameRedundant(fixture) ? "Fixture" : fixture.name)
                 .lineLimit(1)
@@ -601,6 +626,7 @@ struct BenchmarkView: View {
                         .textSelection(.enabled)
                 }
             }
+            .accessibilityElement(children: .combine)
         }
 
         // Ações
@@ -618,6 +644,7 @@ struct BenchmarkView: View {
                         systemImage: playingFixtureId == fixture.id ? "stop.fill" : "speaker.wave.2.fill"
                     )
                 }
+                .accessibilityLabel(playingFixtureId == fixture.id ? "Parar áudio de \(fixture.name)" : "Ouvir áudio de \(fixture.name)")
             }
 
             Button {
@@ -631,6 +658,11 @@ struct BenchmarkView: View {
                 }
             }
             .disabled(isRunning || editing)
+            .accessibilityLabel(
+                runningFixtureId == fixture.id
+                    ? "Transcrevendo \(fixture.name)"
+                    : (reviewed ? "Transcrever e comparar \(fixture.name)" : "Transcrever \(fixture.name) para revisar")
+            )
 
             Spacer()
 
@@ -640,6 +672,7 @@ struct BenchmarkView: View {
                 Label("Apagar", systemImage: "trash")
             }
             .disabled(isRunning)
+            .accessibilityLabel("Apagar fixture \(fixture.name)")
         }
         .buttonStyle(.borderless)
     }

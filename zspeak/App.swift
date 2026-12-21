@@ -11,6 +11,7 @@ final class OverlayController {
     private let model = OverlayModel()
     private var isShowing = false
     private var lastAutoAppliedPromptKey: String?
+    private var lastFocusedIconAppPID: pid_t?
 
     init(
         appState: AppState,
@@ -58,6 +59,7 @@ final class OverlayController {
 
         model.onOpenPromptSettings = onOpenPromptSettings
 
+        model.isVisible = false
         panel.setupContent(model: model)
         update()
     }
@@ -174,8 +176,12 @@ final class OverlayController {
         }
 
         if let app = TextInserter.previousApp {
+            let pid = app.processIdentifier
             model.focusedAppName = app.localizedName ?? ""
-            model.focusedAppIcon = app.icon
+            if lastFocusedIconAppPID != pid {
+                lastFocusedIconAppPID = pid
+                model.focusedAppIcon = app.icon
+            }
             model.isDevContext = appState.isFocusedAppDevContext
         } else {
             model.isDevContext = nil
@@ -195,18 +201,15 @@ final class OverlayController {
 
         // Show/hide: visível durante preparação/gravação/processamento OU se modo prompt ativo
         // OU quando há toast transitório em modo não-tray (não fecha silenciosamente em `.idle`).
-        let dictationCycleActive = appState.state == .preparing
-            || appState.state == .recording
-            || appState.state == .processing
-        let hasMainOverlayToast = !trayModeEnabled && appState.transientNotice != nil
-        let shouldShow = (dictationCycleActive
-                && !TrayInfoOverlay.suppressesMainOverlay(
-                    state: appState.state,
-                    trayModeEnabled: trayModeEnabled
-                ))
-            || promptModeManager.isEnabled
-            || appState.isSelectionTranslationVisible
-            || hasMainOverlayToast
+        let shouldShow = Self.shouldShowOverlay(
+            state: appState.state,
+            trayModeEnabled: trayModeEnabled,
+            promptModeEnabled: promptModeManager.isEnabled,
+            isSelectionTranslationVisible: appState.isSelectionTranslationVisible,
+            hasTransientNotice: appState.transientNotice != nil
+        )
+        // Pausa amostragem 40ms, TimelineViews e dot 30Hz quando o painel está oculto.
+        model.isVisible = shouldShow
 
         if shouldShow && !isShowing {
             panel.show(near: appState.isSelectionTranslationVisible ? appState.selectionTranslationAnchor : nil)
@@ -225,6 +228,27 @@ final class OverlayController {
 
         // Re-registrar observação (withObservationTracking é one-shot)
         startObserving()
+    }
+
+    static func shouldShowOverlay(
+        state: AppState.RecordingState,
+        trayModeEnabled: Bool,
+        promptModeEnabled: Bool,
+        isSelectionTranslationVisible: Bool,
+        hasTransientNotice: Bool
+    ) -> Bool {
+        let dictationCycleActive = state == .preparing
+            || state == .recording
+            || state == .processing
+        let hasMainOverlayToast = !trayModeEnabled && hasTransientNotice
+        return (dictationCycleActive
+                && !TrayInfoOverlay.suppressesMainOverlay(
+                    state: state,
+                    trayModeEnabled: trayModeEnabled
+                ))
+            || promptModeEnabled
+            || isSelectionTranslationVisible
+            || hasMainOverlayToast
     }
 
     private func autoApplyPromptIfNeeded() {

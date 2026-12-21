@@ -12,6 +12,8 @@ struct RemotePage: View {
     @State private var externalURLInput: String = ""
     @State private var revealToken = false
     @State private var copiedFeedback: String?
+    @State private var cachedQRURL: String = ""
+    @State private var cachedQRImage: NSImage?
 
     private var endpoints: [RemoteEndpointOption] {
         server.availableEndpoints()
@@ -36,30 +38,40 @@ struct RemotePage: View {
         server.isCompanionConnected || server.connectedDevices.contains(where: \.isOnline)
     }
 
+    /// Erro geral do servidor sem duplicar o erro de persistência do token (que tem banner dedicado).
+    private var nonTokenLastError: String? {
+        guard let error = server.lastError else { return nil }
+        if let tokenError = server.tokenPersistenceError, error == tokenError {
+            return nil
+        }
+        return error
+    }
+
     private var statusBannerTone: ZSTone {
-        guard server.isEnabled else { return .neutral }
-        if server.lastError != nil { return .danger }
-        if !server.isRunning { return .warning }
-        return hasOnlineDevice ? .success : .info
+        Self.statusBannerTone(
+            isEnabled: server.isEnabled,
+            isRunning: server.isRunning,
+            hasOnlineDevice: hasOnlineDevice,
+            hasServerError: nonTokenLastError != nil
+        )
     }
 
     private var statusTitle: String {
-        if !server.isEnabled { return "Servidor remoto desligado" }
-        if server.lastError != nil { return "Falha ao iniciar servidor remoto" }
-        if !server.isRunning { return "Iniciando servidor remoto..." }
-        if let active = server.connectedDevices.first(where: \.isOnline) {
-            return "\(active.name) conectado"
-        }
-        return server.isCompanionConnected
-            ? "Celular conectado e pronto"
-            : "Aguardando dispositivo móvel"
+        let activeName = server.connectedDevices.first(where: \.isOnline)?.name
+        return Self.statusTitle(
+            isEnabled: server.isEnabled,
+            isRunning: server.isRunning,
+            hasServerError: nonTokenLastError != nil,
+            activeDeviceName: activeName,
+            isCompanionConnected: server.isCompanionConnected
+        )
     }
 
     private var statusSubtitle: String {
         if !server.isEnabled {
             return "Ative para receber ditados do Android ou iPhone usando o Parakeet Ultra deste Mac."
         }
-        if let error = server.lastError {
+        if let error = nonTokenLastError {
             return error
         }
         if hasOnlineDevice {
@@ -81,6 +93,47 @@ struct RemotePage: View {
         return server.isCompanionConnected ? "Sessão ativa" : "\(scopeTag) :\(server.activePort)"
     }
 
+    static func statusBannerTone(
+        isEnabled: Bool,
+        isRunning: Bool,
+        hasOnlineDevice: Bool,
+        hasServerError: Bool
+    ) -> ZSTone {
+        guard isEnabled else { return .neutral }
+        if hasServerError { return .danger }
+        if !isRunning { return .warning }
+        return hasOnlineDevice ? .success : .info
+    }
+
+    static func statusTitle(
+        isEnabled: Bool,
+        isRunning: Bool,
+        hasServerError: Bool,
+        activeDeviceName: String?,
+        isCompanionConnected: Bool
+    ) -> String {
+        if !isEnabled { return "Servidor remoto desligado" }
+        if hasServerError {
+            return isRunning ? "Erro no servidor remoto" : "Falha ao iniciar servidor remoto"
+        }
+        if !isRunning { return "Iniciando servidor remoto..." }
+        if let activeDeviceName {
+            return "\(activeDeviceName) conectado"
+        }
+        return isCompanionConnected
+            ? "Celular conectado e pronto"
+            : "Aguardando dispositivo móvel"
+    }
+
+    static func shouldRegenerateQR(
+        cachedURL: String,
+        targetURL: String,
+        hasImage: Bool
+    ) -> Bool {
+        guard !targetURL.isEmpty else { return false }
+        return cachedURL != targetURL || !hasImage
+    }
+
     var body: some View {
         @Bindable var bindableServer = server
 
@@ -95,6 +148,35 @@ struct RemotePage: View {
                 )
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
+            }
+
+            if let tokenError = server.tokenPersistenceError {
+                Section {
+                    ZSStatusBanner(
+                        title: "Falha ao persistir token de acesso",
+                        subtitle: tokenError,
+                        systemImage: "key.slash.fill",
+                        tone: .danger,
+                        chipText: "Keychain"
+                    )
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                }
+            }
+
+            if server.isPlaintextLANExposureActive {
+                Section {
+                    ZSStatusBanner(
+                        title: "Conexão HTTP sem TLS na rede local",
+                        subtitle: server.transportSecurityWarning
+                            ?? "O modo de rede local aceita HTTP sem TLS. Prefira Tailscale ou Túnel VPS (HTTPS).",
+                        systemImage: "exclamationmark.shield.fill",
+                        tone: .warning,
+                        chipText: "Sem TLS"
+                    )
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                }
             }
 
             Section {
@@ -135,6 +217,7 @@ struct RemotePage: View {
                             }
                             .buttonStyle(.borderless)
                             .help("Remover dispositivo")
+                            .accessibilityLabel("Remover dispositivo \(device.name)")
                         }
                         .padding(.vertical, 2)
                     }
@@ -246,7 +329,7 @@ struct RemotePage: View {
                 }
 
                 HStack(alignment: .center, spacing: 18) {
-                    if let qrImage = Self.makeQRCodeImage(from: pairingURL) {
+                    if let qrImage = cachedQRImage {
                         Image(nsImage: qrImage)
                             .interpolation(.none)
                             .resizable()
@@ -254,6 +337,7 @@ struct RemotePage: View {
                             .frame(width: 148, height: 148)
                             .padding(10)
                             .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .accessibilityLabel("QR Code de pareamento do dispositivo móvel")
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
@@ -313,14 +397,17 @@ struct RemotePage: View {
                         revealToken.toggle()
                     }
                     .controlSize(.small)
+                    .accessibilityLabel(revealToken ? "Ocultar token de acesso" : "Mostrar token de acesso")
                     Button("Copiar") {
                         copyToClipboard(server.authToken, label: "Token copiado")
                     }
                     .controlSize(.small)
+                    .accessibilityLabel("Copiar token de acesso")
                     Button("Novo") {
                         server.regenerateToken()
                     }
                     .controlSize(.small)
+                    .accessibilityLabel("Gerar novo token de acesso")
                 }
 
                 LabeledContent("Blindagem ativa") {
@@ -358,7 +445,24 @@ struct RemotePage: View {
             if selectedEndpointID.isEmpty {
                 selectedEndpointID = endpoints.first?.id ?? ""
             }
+            refreshQRCodeIfNeeded()
         }
+        .onChange(of: pairingURL) { _, newURL in
+            refreshQRCodeIfNeeded(for: newURL)
+        }
+    }
+
+    private func refreshQRCodeIfNeeded(for targetURL: String? = nil) {
+        let target = targetURL ?? pairingURL
+        guard Self.shouldRegenerateQR(
+            cachedURL: cachedQRURL,
+            targetURL: target,
+            hasImage: cachedQRImage != nil
+        ) else {
+            return
+        }
+        cachedQRURL = target
+        cachedQRImage = Self.makeQRCodeImage(from: target)
     }
 
     private func deviceSubtitle(for device: RemoteDeviceInfo) -> String {

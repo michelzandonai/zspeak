@@ -64,20 +64,66 @@ struct VocabularyView: View {
     @State private var isDevAppsExpanded = false
     @FocusState private var focusedAlias: AliasFocusTarget?
 
-    /// Token incrementado a cada mutação do snapshot de entries. Usado com `.task(id:)`
+    /// Token incrementado a cada mutação local das entries. Usado com `.task(id:)`
     /// para disparar um único debounce de 300ms por rajada de edições.
     @State private var autosaveToken: Int = 0
+    /// Caches derivados para evitar varrer `entries`, normalizar busca e recalcular colisões PT-BR a cada render.
+    @State private var cachedCollisionWarningsByID: [UUID: VocabularyCollisionWarning]
+    @State private var cachedEnabledWarningCount: Int
+    @State private var cachedFilteredEntryIDs: [UUID]
+
+    private struct DerivedCache {
+        let warningsByID: [UUID: VocabularyCollisionWarning]
+        let enabledWarningCount: Int
+        let filteredEntryIDs: [UUID]
+    }
 
     init(appState: AppState, store: VocabularyStore, initialExpandedIDs: Set<UUID> = []) {
         self.appState = appState
         self.store = store
         _expandedIDs = State(initialValue: initialExpandedIDs)
+        let initialCache = Self.computeDerivedCache(
+            entries: store.entries,
+            searchText: "",
+            contextFilter: .all,
+            statusFilter: .all
+        )
+        _cachedCollisionWarningsByID = State(initialValue: initialCache.warningsByID)
+        _cachedEnabledWarningCount = State(initialValue: initialCache.enabledWarningCount)
+        _cachedFilteredEntryIDs = State(initialValue: initialCache.filteredEntryIDs)
     }
 
     // MARK: - Body
 
     var body: some View {
         Form {
+            if let saveError = store.lastSaveError {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(ZSDesign.dangerAccent)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Falha ao salvar vocabulário")
+                                .font(.callout.weight(.semibold))
+                            Text(saveError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Text("Verifique espaço em disco ou permissões antes de fechar o app.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Tentar novamente") {
+                            store.save()
+                        }
+                        .controlSize(.small)
+                    }
+                    .accessibilityElement(children: .contain)
+                }
+            }
+
             if store.entries.isEmpty {
                 emptyStateSection
             } else {
@@ -85,19 +131,19 @@ struct VocabularyView: View {
                 collisionWarningsBanner
                 filtersSection
 
-                ForEach(filteredEntryIDs, id: \.self) { entryID in
+                ForEach(cachedFilteredEntryIDs, id: \.self) { entryID in
                     entrySection(for: entryID)
                 }
 
-                if !filteredEntryIDs.isEmpty && filteredEntryIDs.count < store.entries.count {
+                if !cachedFilteredEntryIDs.isEmpty && cachedFilteredEntryIDs.count < store.entries.count {
                     Section {
-                        Text("Mostrando \(filteredEntryIDs.count) de \(store.entries.count) termos")
+                        Text("Mostrando \(cachedFilteredEntryIDs.count) de \(store.entries.count) termos")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                if filteredEntryIDs.isEmpty && (!searchText.isEmpty || contextFilter != .all || statusFilter != .all) {
+                if cachedFilteredEntryIDs.isEmpty && (!searchText.isEmpty || contextFilter != .all || statusFilter != .all) {
                     Section {
                         ContentUnavailableView.search(text: searchText)
                     }
@@ -152,7 +198,9 @@ struct VocabularyView: View {
             // Faxina de entradas em branco criadas pelo fluxo antigo (cliques
             // repetidos em "Adicionar termo" sem feedback visual).
             if store.removeEmptyEntries() > 0 {
-                scheduleAutosave()
+                markEntriesMutated()
+            } else {
+                refreshDerivedCache()
             }
         }
         .onChange(of: appState.pendingVocabularyCorrectionDraft) { _, _ in
@@ -168,14 +216,23 @@ struct VocabularyView: View {
                     store.deleteEntry(entry)
                     expandedIDs.remove(entry.id)
                     entryToDelete = nil
-                    scheduleAutosave()
+                    markEntriesMutated()
                 }
             }
         } message: {
             Text("Esta ação não pode ser desfeita.")
         }
-        .onChange(of: entriesFingerprint) { _, _ in
-            scheduleAutosave()
+        .onChange(of: entriesRevisionToken) { _, _ in
+            refreshDerivedCache()
+        }
+        .onChange(of: searchText) { _, _ in
+            refreshDerivedCache()
+        }
+        .onChange(of: contextFilter) { _, _ in
+            refreshDerivedCache()
+        }
+        .onChange(of: statusFilter) { _, _ in
+            refreshDerivedCache()
         }
         .task(id: autosaveToken) {
             // Debounce: 300ms após última mutação antes de persistir e reaplicar.
@@ -221,14 +278,14 @@ struct VocabularyView: View {
 
     @ViewBuilder
     private var collisionWarningsBanner: some View {
-        let warnings = store.globalCollisionWarnings()
-        if !warnings.isEmpty {
+        if cachedEnabledWarningCount > 0 {
             Section {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(warnings.count) termo\(warnings.count == 1 ? "" : "s") global\(warnings.count == 1 ? "" : "is") com risco de colisão em PT-BR")
+                        Text("\(cachedEnabledWarningCount) termo\(cachedEnabledWarningCount == 1 ? "" : "s") global\(cachedEnabledWarningCount == 1 ? "" : "is") com risco de colisão em PT-BR")
                             .font(.callout.weight(.semibold))
                         Text("Termos globais próximos de palavras comuns podem gerar falsos positivos. Considere movê-los para \"Apps de dev\".")
                             .font(.caption)
@@ -255,6 +312,7 @@ struct VocabularyView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .accessibilityLabel("Filtrar por contexto")
 
                 Picker("Status", selection: $statusFilter) {
                     ForEach(StatusFilter.allCases) { filter in
@@ -263,6 +321,7 @@ struct VocabularyView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .accessibilityLabel("Filtrar por status")
             }
         }
         .listRowInsets(EdgeInsets())
@@ -329,6 +388,7 @@ struct VocabularyView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("Remover \(bundleID)")
+                                .accessibilityLabel("Remover app \(bundleID)")
                             }
                         }
                     }
@@ -406,6 +466,7 @@ struct VocabularyView: View {
             set: { updated in
                 if let idx = store.entries.firstIndex(where: { $0.id == entryID }) {
                     store.entries[idx] = updated
+                    markEntriesMutated()
                 }
             }
         )
@@ -415,14 +476,13 @@ struct VocabularyView: View {
     /// resumo (aliases · peso) e switch inline.
     @ViewBuilder
     private func collapsedLabel(for entry: VocabularyEntry) -> some View {
-        let warning = entry.isEnabled
-            ? store.collisionWarning(for: entry.term, aliases: entry.aliases, context: entry.context)
-            : nil
+        let warning = entry.isEnabled ? cachedCollisionWarningsByID[entry.id] : nil
         let isEnabledBinding = Binding<Bool>(
             get: { store.entries.first(where: { $0.id == entry.id })?.isEnabled ?? entry.isEnabled },
             set: { newValue in
                 if let idx = store.entries.firstIndex(where: { $0.id == entry.id }) {
                     store.entries[idx].isEnabled = newValue
+                    markEntriesMutated()
                 }
             }
         )
@@ -468,17 +528,14 @@ struct VocabularyView: View {
     private func expandedBody(for entryID: UUID) -> some View {
         if let entryBinding = bindingForEntry(entryID) {
             let entry = entryBinding.wrappedValue
-            let warning = store.collisionWarning(
-                for: entry.term,
-                aliases: entry.aliases,
-                context: entry.context
-            )
+            let warning = cachedCollisionWarningsByID[entryID]
 
             VStack(alignment: .leading, spacing: 12) {
                 if let warning {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(warning.reason)
                                 .font(.caption)
@@ -486,6 +543,7 @@ struct VocabularyView: View {
                             Button("Mover para Apps de dev") {
                                 if let idx = store.entries.firstIndex(where: { $0.id == entryID }) {
                                     store.entries[idx].context = .dev
+                                    markEntriesMutated()
                                 }
                             }
                             .controlSize(.small)
@@ -528,6 +586,7 @@ struct VocabularyView: View {
                                 guard let idx = store.entries.firstIndex(where: { $0.id == entryID }),
                                       aliasIndex < store.entries[idx].aliases.count else { return }
                                 store.entries[idx].aliases[aliasIndex] = newValue
+                                markEntriesMutated()
                             }
                         )
                         HStack {
@@ -538,11 +597,13 @@ struct VocabularyView: View {
                                 guard let idx = store.entries.firstIndex(where: { $0.id == entryID }),
                                       aliasIndex < store.entries[idx].aliases.count else { return }
                                 store.entries[idx].aliases.remove(at: aliasIndex)
+                                markEntriesMutated()
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("Remover alias \(aliasIndex + 1)")
                         }
                     }
 
@@ -550,6 +611,7 @@ struct VocabularyView: View {
                         guard let idx = store.entries.firstIndex(where: { $0.id == entryID }) else { return }
                         store.entries[idx].aliases.append("")
                         let newIndex = store.entries[idx].aliases.count - 1
+                        markEntriesMutated()
                         Task { @MainActor in
                             focusedAlias = AliasFocusTarget(entryID: entryID, index: newIndex)
                         }
@@ -618,47 +680,93 @@ struct VocabularyView: View {
 
     // MARK: - Ações
 
-    /// "Fingerprint" Equatable derivado das entries, já que `VocabularyEntry` não conforma Equatable.
-    /// Muda sempre que term, aliases, weight, isEnabled ou context mudam — cobre todas as edições inline.
-    private var entriesFingerprint: String {
-        store.entries.reduce(into: "") { acc, entry in
-            acc += "\(entry.id.uuidString)|\(entry.term)|\(entry.isEnabled)|\(entry.weight)|\(entry.context.rawValue)|\(entry.aliases.joined(separator: ","));"
+    /// Token inteiro compacto para detectar alterações externas (ex.: Cloud Sync)
+    /// sem alocar uma string gigante como o antigo `entriesFingerprint`.
+    private var entriesRevisionToken: Int {
+        var hasher = Hasher()
+        hasher.combine(store.entries.count)
+        for entry in store.entries {
+            hasher.combine(entry.id)
+            hasher.combine(entry.updatedAt)
         }
+        return hasher.finalize()
     }
 
-    private func normalizeSearch(_ text: String) -> String {
+    private static func normalizeSearch(_ text: String) -> String {
         text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt-BR"))
     }
 
-    /// IDs estáveis dos entries que batem com a busca diacritic-insensitive e filtros de contexto/status.
-    private var filteredEntryIDs: [UUID] {
+    private func refreshDerivedCache() {
+        let updated = Self.computeDerivedCache(
+            entries: store.entries,
+            searchText: searchText,
+            contextFilter: contextFilter,
+            statusFilter: statusFilter
+        )
+        cachedCollisionWarningsByID = updated.warningsByID
+        cachedEnabledWarningCount = updated.enabledWarningCount
+        cachedFilteredEntryIDs = updated.filteredEntryIDs
+    }
+
+    private func markEntriesMutated() {
+        refreshDerivedCache()
+        scheduleAutosave()
+    }
+
+    /// Calcula em uma única passada os alertas de colisão por UUID, contagem ativa e IDs filtrados.
+    private static func computeDerivedCache(
+        entries: [VocabularyEntry],
+        searchText: String,
+        contextFilter: ContextFilter,
+        statusFilter: StatusFilter
+    ) -> DerivedCache {
         let query = normalizeSearch(searchText.trimmingCharacters(in: .whitespacesAndNewlines))
-        return store.entries.compactMap { entry in
+        var warningsByID: [UUID: VocabularyCollisionWarning] = [:]
+        var enabledWarningCount = 0
+        var filteredIDs: [UUID] = []
+        filteredIDs.reserveCapacity(entries.count)
+
+        for entry in entries {
+            let warning = PTBRVocabularyGuard.globalCollisionWarning(
+                forTerm: entry.term,
+                aliases: entry.aliases,
+                context: entry.context
+            )
+            if let warning {
+                warningsByID[entry.id] = warning
+                if entry.isEnabled {
+                    enabledWarningCount += 1
+                }
+            }
+
             switch contextFilter {
             case .all: break
-            case .global: if entry.context != .global { return nil }
-            case .dev: if entry.context != .dev { return nil }
+            case .global: if entry.context != .global { continue }
+            case .dev: if entry.context != .dev { continue }
             }
 
             switch statusFilter {
             case .all: break
-            case .enabled: if !entry.isEnabled { return nil }
-            case .disabled: if entry.isEnabled { return nil }
+            case .enabled: if !entry.isEnabled { continue }
+            case .disabled: if entry.isEnabled { continue }
             case .warnings:
-                guard entry.isEnabled,
-                      store.collisionWarning(for: entry.term, aliases: entry.aliases, context: entry.context) != nil else {
-                    return nil
-                }
+                guard entry.isEnabled, warning != nil else { continue }
             }
 
             if !query.isEmpty {
                 let matchesTerm = normalizeSearch(entry.term).contains(query)
                 let matchesAlias = entry.aliases.contains { normalizeSearch($0).contains(query) }
-                guard matchesTerm || matchesAlias else { return nil }
+                guard matchesTerm || matchesAlias else { continue }
             }
 
-            return entry.id
+            filteredIDs.append(entry.id)
         }
+
+        return DerivedCache(
+            warningsByID: warningsByID,
+            enabledWarningCount: enabledWarningCount,
+            filteredEntryIDs: filteredIDs
+        )
     }
 
     /// Cria a entrada a partir do modal: entra no TOPO da lista (visível de
@@ -671,7 +779,7 @@ struct VocabularyView: View {
     ) {
         searchText = ""
         store.addEntry(term: term, aliases: aliases, weight: weight, context: context, prepend: true)
-        scheduleAutosave()
+        markEntriesMutated()
     }
 
     /// Dispara uma nova janela de debounce — `.task(id:)` reinicia com o token novo.

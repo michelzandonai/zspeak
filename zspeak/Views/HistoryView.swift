@@ -31,7 +31,6 @@ struct HistoryView: View {
     @State private var playingRecordId: UUID?
     @State private var expandedRecordId: UUID?
     @State private var recordToDelete: TranscriptionRecord?
-    @State private var hoveredRecordId: UUID?
     @State private var copiedRecordId: UUID?
     @State private var retranscribingRecordId: UUID?
     @State private var feedbackMessage: String?
@@ -42,6 +41,27 @@ struct HistoryView: View {
     @State private var originFilter: OriginFilter = .all
     // Paginação: carrega em blocos para não travar a UI com históricos grandes
     @State private var visibleCount: Int = 50
+    // Caches derivados para evitar varrer/normalizar o histórico inteiro a cada render.
+    @State private var cachedMetrics: CachedMetrics
+    @State private var cachedFilteredTotal: Int
+    @State private var cachedGroups: [(group: DateGroup, records: [TranscriptionRecord])]
+
+    struct CachedMetrics: Equatable {
+        let totalCount: Int
+        let todayCount: Int
+        let mobileCount: Int
+        let formattedTotalDuration: String
+    }
+
+    init(store: TranscriptionStore) {
+        self.store = store
+        let initialMetrics = Self.computeMetrics(records: store.records)
+        let initialFiltered = Self.filterRecords(store.records, originFilter: .all, searchText: "")
+        let initialGroups = Self.groupRecords(initialFiltered, visibleCount: 50)
+        _cachedMetrics = State(initialValue: initialMetrics)
+        _cachedFilteredTotal = State(initialValue: initialFiltered.count)
+        _cachedGroups = State(initialValue: initialGroups)
+    }
 
     private enum OriginFilter: String, CaseIterable, Identifiable {
         case all
@@ -98,35 +118,82 @@ struct HistoryView: View {
     // MARK: - Filtragem + agrupamento derivados
 
     /// Normaliza string para busca diacritic-insensitive + case-insensitive.
-    private func normalize(_ s: String) -> String {
+    private static func normalize(_ s: String) -> String {
         s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt-BR"))
+    }
+
+    /// Token compacto para invalidar caches em adições, exclusões ou edições externas.
+    private var recordsRevisionToken: Int {
+        var hasher = Hasher()
+        hasher.combine(store.records.count)
+        for record in store.records {
+            hasher.combine(record.id)
+            hasher.combine(record.updatedAt)
+            hasher.combine(record.text.count)
+            hasher.combine(record.audioFileName)
+        }
+        return hasher.finalize()
+    }
+
+    private func refreshDerivedCache(includeMetrics: Bool = true) {
+        if includeMetrics {
+            cachedMetrics = Self.computeMetrics(records: store.records)
+        }
+        let filtered = Self.filterRecords(store.records, originFilter: originFilter, searchText: searchText)
+        cachedFilteredTotal = filtered.count
+        cachedGroups = Self.groupRecords(filtered, visibleCount: visibleCount)
+    }
+
+    /// Calcula métricas globais em uma única passada sobre `records`.
+    private static func computeMetrics(records: [TranscriptionRecord], calendar: Calendar = .current) -> CachedMetrics {
+        var today = 0
+        var mobile = 0
+        var totalDuration: TimeInterval = 0
+        for record in records {
+            if calendar.isDateInToday(record.timestamp) { today += 1 }
+            if record.origin == .mobile { mobile += 1 }
+            totalDuration += record.duration
+        }
+        return CachedMetrics(
+            totalCount: records.count,
+            todayCount: today,
+            mobileCount: mobile,
+            formattedTotalDuration: formatTotalDuration(totalDuration)
+        )
     }
 
     /// Registros após aplicar origem e busca (inclui texto, app destino e dispositivo).
     /// Mantém ordem original (mais recente primeiro).
-    private var filteredRecords: [TranscriptionRecord] {
-        let byOrigin = store.records.filter { record in
-            switch originFilter {
-            case .all: return true
-            case .local: return record.origin == .local
-            case .mobile: return record.origin == .mobile
-            case .file: return record.origin == .file
-            }
-        }
+    private static func filterRecords(
+        _ records: [TranscriptionRecord],
+        originFilter: OriginFilter,
+        searchText: String
+    ) -> [TranscriptionRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return byOrigin }
-        let needle = normalize(q)
-        return byOrigin.filter {
-            normalize($0.text).contains(needle)
-                || ($0.targetAppName.map { normalize($0).contains(needle) } ?? false)
-                || ($0.deviceName.map { normalize($0).contains(needle) } ?? false)
+        let needle = q.isEmpty ? nil : normalize(q)
+        return records.filter { record in
+            switch originFilter {
+            case .all: break
+            case .local: if record.origin != .local { return false }
+            case .mobile: if record.origin != .mobile { return false }
+            case .file: if record.origin != .file { return false }
+            }
+            guard let needle else { return true }
+            return normalize(record.text).contains(needle)
+                || (record.targetAppName.map { normalize($0).contains(needle) } ?? false)
+                || (record.deviceName.map { normalize($0).contains(needle) } ?? false)
         }
     }
 
-    private func groupedVisibleRecords(_ filtered: [TranscriptionRecord]) -> [(group: DateGroup, records: [TranscriptionRecord])] {
+    private static func groupRecords(
+        _ filtered: [TranscriptionRecord],
+        visibleCount: Int,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [(group: DateGroup, records: [TranscriptionRecord])] {
         var buckets: [DateGroup: [TranscriptionRecord]] = [:]
         for r in filtered.prefix(visibleCount) {
-            buckets[DateGroup.classify(r.timestamp), default: []].append(r)
+            buckets[DateGroup.classify(r.timestamp, now: now, calendar: calendar), default: []].append(r)
         }
         return DateGroup.allCases.compactMap { g in
             guard let records = buckets[g], !records.isEmpty else { return nil }
@@ -168,6 +235,7 @@ struct HistoryView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Fechar aviso")
                         }
                     }
                 }
@@ -184,19 +252,52 @@ struct HistoryView: View {
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
 
-                let filtered = filteredRecords
-                let filteredTotal = filtered.count
-
-                if filteredTotal == 0 {
+                if cachedFilteredTotal == 0 {
                     Section {
                         ContentUnavailableView.search(text: searchText)
                     }
                 } else {
-                    ForEach(groupedVisibleRecords(filtered), id: \.group.id) { bucket in
+                    ForEach(cachedGroups, id: \.group.id) { bucket in
                         Section {
                             ForEach(bucket.records) { record in
-                                recordRow(record)
-                                    .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                                let originalText = record.sourceRecordID.flatMap { store.recordsByID[$0]?.text }
+                                HistoryRecordRow(
+                                    record: record,
+                                    originalText: originalText,
+                                    isExpanded: expandedRecordId == record.id,
+                                    isPlaying: playingRecordId == record.id,
+                                    isCopied: copiedRecordId == record.id,
+                                    isRetranscribing: retranscribingRecordId == record.id,
+                                    isAnyRetranscribing: retranscribingRecordId != nil,
+                                    canCorrectVocabulary: vocabularyStore != nil,
+                                    canRetranscribe: record.audioFileName != nil && appState != nil,
+                                    canApplyLLM: appState != nil,
+                                    isApplyingPrompt: appState?.isApplyingPrompt ?? false,
+                                    canPromoteToBenchmark: record.audioFileName != nil && benchmarkStore != nil,
+                                    onTogglePlay: {
+                                        if playingRecordId == record.id {
+                                            stopAudio()
+                                        } else {
+                                            playAudio(for: record)
+                                        }
+                                    },
+                                    onToggleExpand: {
+                                        withAnimation(.easeInOut(duration: 0.15)) {
+                                            expandedRecordId = expandedRecordId == record.id ? nil : record.id
+                                        }
+                                    },
+                                    onCopy: { copyRecordText(record) },
+                                    onCorrectVocabulary: { recordForVocabularyCorrection = record },
+                                    onRetranscribe: { retranscribeRecord(record) },
+                                    onApplyLLM: {
+                                        if let appState {
+                                            applyLLMToRecord(record, using: appState)
+                                        }
+                                    },
+                                    onPromoteToBenchmark: { recordForBenchmarkPromotion = record },
+                                    onDelete: { recordToDelete = record }
+                                )
+                                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                             }
                         } header: {
                             Text(bucket.group.title)
@@ -207,7 +308,7 @@ struct HistoryView: View {
 
                     // Rodapé de paginação: só aparece se houver mais pra mostrar
                     // OU se já estivermos mostrando tudo acima de pageSize (feedback "Mostrando todos")
-                    paginationFooter(filteredTotal: filteredTotal)
+                    paginationFooter(filteredTotal: cachedFilteredTotal)
                 }
             }
 
@@ -218,17 +319,28 @@ struct HistoryView: View {
         .navigationTitle("Histórico")
         .navigationSubtitle("Transcrições recentes com áudio, app destino e ações rápidas")
         .searchable(text: $searchText, placement: .toolbar, prompt: "Buscar texto, app ou dispositivo")
-        .onDisappear { stopAudio() }
-        .onChange(of: store.records.count) { _, newCount in
-            // Mantém o contador saudável se o usuário apagar itens
-            if visibleCount > newCount {
-                visibleCount = max(pageSize, newCount)
-            }
+        .onAppear {
+            refreshDerivedCache()
         }
-        .onChange(of: originFilter) { _, _ in visibleCount = pageSize }
-        .onChange(of: searchText) { _, _ in
-            // Reset paginação ao mudar busca; hover e expansão seguem vivos.
+        .onDisappear { stopAudio() }
+        .onChange(of: recordsRevisionToken) { _, _ in
+            // Mantém o contador saudável se o usuário apagar itens
+            if visibleCount > store.records.count {
+                visibleCount = max(pageSize, store.records.count)
+            }
+            refreshDerivedCache()
+        }
+        .onChange(of: originFilter) { _, _ in
             visibleCount = pageSize
+            refreshDerivedCache(includeMetrics: false)
+        }
+        .onChange(of: searchText) { _, _ in
+            // Reset paginação ao mudar busca; expansão segue viva.
+            visibleCount = pageSize
+            refreshDerivedCache(includeMetrics: false)
+        }
+        .onChange(of: visibleCount) { _, _ in
+            refreshDerivedCache(includeMetrics: false)
         }
         .sheet(item: $recordForVocabularyCorrection) { record in
             if let vocabularyStore {
@@ -293,25 +405,25 @@ struct HistoryView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
                 ZSMetricTile(
                     title: "Transcrições",
-                    value: "\(store.records.count)",
+                    value: "\(cachedMetrics.totalCount)",
                     systemImage: "text.bubble.fill",
                     tone: .info
                 )
                 ZSMetricTile(
                     title: "Tempo falado",
-                    value: formattedTotalDuration,
+                    value: cachedMetrics.formattedTotalDuration,
                     systemImage: "waveform",
                     tone: .accent
                 )
                 ZSMetricTile(
                     title: "Hoje",
-                    value: "\(todayCount)",
+                    value: "\(cachedMetrics.todayCount)",
                     systemImage: "sun.max.fill",
                     tone: .warning
                 )
                 ZSMetricTile(
                     title: "Mobile",
-                    value: "\(mobileCount)",
+                    value: "\(cachedMetrics.mobileCount)",
                     systemImage: "iphone",
                     tone: .success
                 )
@@ -321,17 +433,8 @@ struct HistoryView: View {
         }
     }
 
-    private var todayCount: Int {
-        store.records.filter { Calendar.current.isDateInToday($0.timestamp) }.count
-    }
-
-    private var mobileCount: Int {
-        store.records.filter { $0.origin == .mobile }.count
-    }
-
     /// Duração somada de todas as gravações, em formato humano curto.
-    private var formattedTotalDuration: String {
-        let total = store.records.reduce(0) { $0 + $1.duration }
+    private static func formatTotalDuration(_ total: TimeInterval) -> String {
         if total < 60 { return String(format: "%.0fs", total) }
         let minutes = Int(total) / 60
         if minutes < 60 { return "\(minutes) min" }
@@ -363,210 +466,6 @@ struct HistoryView: View {
                 }
             }
         }
-    }
-
-    // MARK: - Linha compacta de cada registro
-
-    @ViewBuilder
-    private func recordRow(_ record: TranscriptionRecord) -> some View {
-        let isExpanded = expandedRecordId == record.id
-        let isHovered = hoveredRecordId == record.id
-        let isPlaying = playingRecordId == record.id
-
-        HStack(alignment: .top, spacing: 10) {
-            // Play/stop circular em destaque quando o registro tem áudio
-            if record.audioFileName != nil {
-                Button {
-                    if isPlaying {
-                        stopAudio()
-                    } else {
-                        playAudio(for: record)
-                    }
-                } label: {
-                    Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 26))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(isPlaying ? Color.red : Color.accentColor)
-                }
-                .buttonStyle(.plain)
-                .help(isPlaying ? "Parar áudio" : "Ouvir áudio")
-                .accessibilityLabel(isPlaying ? "Parar áudio" : "Ouvir áudio")
-            } else {
-                Image(systemName: "text.alignleft")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 26, height: 26)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                // Texto principal selecionável (clique duplo ou botão expande)
-                Text(record.text)
-                    .lineLimit(isExpanded ? nil : 3)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            expandedRecordId = isExpanded ? nil : record.id
-                        }
-                    }
-
-                if record.text.count > 140 {
-                    Button(isExpanded ? "Mostrar menos" : "Mostrar tudo") {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            expandedRecordId = isExpanded ? nil : record.id
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(ZSDesign.accent)
-                }
-
-                // Badge "Corrigido de" — caption2, opacidade 0.7
-                if let sourceID = record.sourceRecordID,
-                   let original = store.recordsByID[sourceID] {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.uturn.backward")
-                        Text("Corrigido de: \(original.text.prefix(40))\(original.text.count > 40 ? "…" : "")")
-                            .lineLimit(1)
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .opacity(0.7)
-                }
-
-                // Metadata + ações na mesma linha compacta
-                HStack(spacing: 8) {
-                    metadataLine(record)
-                    Spacer(minLength: 8)
-                    actionButtons(record)
-                        .opacity(isHovered ? 1 : 0.55)
-                }
-                .padding(.top, 2)
-            }
-        }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
-        )
-        .overlay(alignment: .bottom) {
-            // Separador sutil; não aparece no hover pra reforçar o destaque
-            Divider().opacity(isHovered ? 0 : 0.4)
-        }
-        .onHover { hovering in
-            hoveredRecordId = hovering ? record.id : (hoveredRecordId == record.id ? nil : hoveredRecordId)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityLabel(for: record))
-    }
-
-    // MARK: - Metadata compacta
-
-    @ViewBuilder
-    private func metadataLine(_ record: TranscriptionRecord) -> some View {
-        HStack(spacing: 10) {
-            if record.origin == .mobile {
-                Label(record.deviceName ?? "Mobile", systemImage: "iphone")
-                    .foregroundStyle(ZSDesign.accent)
-                    .lineLimit(1)
-            } else if record.origin == .file {
-                Label("Arquivo", systemImage: "waveform.badge.plus")
-                    .foregroundStyle(ZSDesign.successAccent)
-                    .lineLimit(1)
-            }
-            Label(formattedTimestamp(record.timestamp), systemImage: "clock")
-            Label(String(format: "%.1fs", record.duration), systemImage: "waveform")
-            if let app = record.targetAppName {
-                Label(app, systemImage: "app")
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-    }
-
-    // MARK: - Botões de ação
-
-    @ViewBuilder
-    private func actionButtons(_ record: TranscriptionRecord) -> some View {
-        let isCopied = copiedRecordId == record.id
-        let isRetranscribing = retranscribingRecordId == record.id
-
-        HStack(spacing: 8) {
-            Button {
-                copyRecordText(record)
-            } label: {
-                if isCopied {
-                    Label("Copiado", systemImage: "checkmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(ZSDesign.successAccent)
-                } else {
-                    Image(systemName: "doc.on.doc")
-                }
-            }
-            .help("Copiar texto")
-            .accessibilityLabel("Copiar texto da transcrição")
-
-            if vocabularyStore != nil {
-                Button {
-                    recordForVocabularyCorrection = record
-                } label: {
-                    Image(systemName: "text.book.closed")
-                }
-                .help("Corrigir no Vocabulário")
-                .accessibilityLabel("Corrigir termo no vocabulário")
-            }
-
-            if record.audioFileName != nil, appState != nil {
-                Button {
-                    retranscribeRecord(record)
-                } label: {
-                    if isRetranscribing {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                .disabled(retranscribingRecordId != nil)
-                .help("Re-transcrever com vocabulário atual")
-                .accessibilityLabel("Re-transcrever áudio salvo")
-            }
-
-            if let appState {
-                Button {
-                    applyLLMToRecord(record, using: appState)
-                } label: {
-                    Image(systemName: "sparkles")
-                }
-                .disabled(appState.isApplyingPrompt)
-                .help("Aplicar prompt LLM (copia resultado para o clipboard)")
-                .accessibilityLabel("Aplicar prompt LLM nesta transcrição")
-            }
-
-            if record.audioFileName != nil, benchmarkStore != nil {
-                Button {
-                    recordForBenchmarkPromotion = record
-                } label: {
-                    Image(systemName: "gauge.with.needle")
-                }
-                .help("Promover para Benchmark (com revisão do gabarito)")
-                .accessibilityLabel("Promover transcrição para benchmark")
-            }
-
-            Button(role: .destructive) {
-                recordToDelete = record
-            } label: {
-                Image(systemName: "trash")
-            }
-            .help("Apagar transcrição")
-            .accessibilityLabel("Apagar transcrição")
-        }
-        .buttonStyle(.borderless)
-        .font(.callout)
     }
 
     // MARK: - Ações de produtividade
@@ -669,16 +568,204 @@ struct HistoryView: View {
         playingRecordId = nil
     }
 
-    // MARK: - Formatação
+}
 
-    private func formattedTimestamp(_ date: Date) -> String {
+// MARK: - Linha isolada de histórico (evita re-render global no hover)
+
+private struct HistoryRecordRow: View {
+    let record: TranscriptionRecord
+    let originalText: String?
+    let isExpanded: Bool
+    let isPlaying: Bool
+    let isCopied: Bool
+    let isRetranscribing: Bool
+    let isAnyRetranscribing: Bool
+    let canCorrectVocabulary: Bool
+    let canRetranscribe: Bool
+    let canApplyLLM: Bool
+    let isApplyingPrompt: Bool
+    let canPromoteToBenchmark: Bool
+    let onTogglePlay: () -> Void
+    let onToggleExpand: () -> Void
+    let onCopy: () -> Void
+    let onCorrectVocabulary: () -> Void
+    let onRetranscribe: () -> Void
+    let onApplyLLM: () -> Void
+    let onPromoteToBenchmark: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
+
+    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: "pt-BR")
         formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return formatter
+    }()
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if record.audioFileName != nil {
+                Button(action: onTogglePlay) {
+                    Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 26))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(isPlaying ? Color.red : Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help(isPlaying ? "Parar áudio" : "Ouvir áudio")
+                .accessibilityLabel(isPlaying ? "Parar áudio" : "Ouvir áudio")
+            } else {
+                Image(systemName: "text.alignleft")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 26, height: 26)
+                    .accessibilityHidden(true)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(record.text)
+                    .lineLimit(isExpanded ? nil : 3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2, perform: onToggleExpand)
+
+                if record.text.count > 140 {
+                    Button(isExpanded ? "Mostrar menos" : "Mostrar tudo", action: onToggleExpand)
+                        .buttonStyle(.plain)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(ZSDesign.accent)
+                }
+
+                if let originalText {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .accessibilityHidden(true)
+                        Text("Corrigido de: \(originalText.prefix(40))\(originalText.count > 40 ? "…" : "")")
+                            .lineLimit(1)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .opacity(0.7)
+                }
+
+                HStack(spacing: 8) {
+                    metadataLine
+                    Spacer(minLength: 8)
+                    actionButtons
+                        .opacity(isHovered ? 1 : 0.55)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
+        )
+        .overlay(alignment: .bottom) {
+            Divider().opacity(isHovered ? 0 : 0.4)
+        }
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(rowAccessibilityLabel)
     }
 
-    private func accessibilityLabel(for record: TranscriptionRecord) -> String {
+    private var metadataLine: some View {
+        HStack(spacing: 10) {
+            if record.origin == .mobile {
+                Label(record.deviceName ?? "Mobile", systemImage: "iphone")
+                    .foregroundStyle(ZSDesign.accent)
+                    .lineLimit(1)
+            } else if record.origin == .file {
+                Label("Arquivo", systemImage: "waveform.badge.plus")
+                    .foregroundStyle(ZSDesign.successAccent)
+                    .lineLimit(1)
+            }
+            Label(formattedTimestamp(record.timestamp), systemImage: "clock")
+            Label(String(format: "%.1fs", record.duration), systemImage: "waveform")
+            if let app = record.targetAppName {
+                Label(app, systemImage: "app")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: 8) {
+            Button(action: onCopy) {
+                if isCopied {
+                    Label("Copiado", systemImage: "checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ZSDesign.successAccent)
+                } else {
+                    Image(systemName: "doc.on.doc")
+                }
+            }
+            .help("Copiar texto")
+            .accessibilityLabel("Copiar texto da transcrição")
+
+            if canCorrectVocabulary {
+                Button(action: onCorrectVocabulary) {
+                    Image(systemName: "text.book.closed")
+                }
+                .help("Corrigir no Vocabulário")
+                .accessibilityLabel("Corrigir termo no vocabulário")
+            }
+
+            if canRetranscribe {
+                Button(action: onRetranscribe) {
+                    if isRetranscribing {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .disabled(isAnyRetranscribing)
+                .help("Re-transcrever com vocabulário atual")
+                .accessibilityLabel("Re-transcrever áudio salvo")
+            }
+
+            if canApplyLLM {
+                Button(action: onApplyLLM) {
+                    Image(systemName: "sparkles")
+                }
+                .disabled(isApplyingPrompt)
+                .help("Aplicar prompt LLM (copia resultado para o clipboard)")
+                .accessibilityLabel("Aplicar prompt LLM nesta transcrição")
+            }
+
+            if canPromoteToBenchmark {
+                Button(action: onPromoteToBenchmark) {
+                    Image(systemName: "gauge.with.needle")
+                }
+                .help("Promover para Benchmark (com revisão do gabarito)")
+                .accessibilityLabel("Promover transcrição para benchmark")
+            }
+
+            Button(role: .destructive, action: onDelete) {
+                Image(systemName: "trash")
+            }
+            .help("Apagar transcrição")
+            .accessibilityLabel("Apagar transcrição")
+        }
+        .buttonStyle(.borderless)
+        .font(.callout)
+    }
+
+    private func formattedTimestamp(_ date: Date) -> String {
+        Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    private var rowAccessibilityLabel: String {
         let snippet = record.text.count > 120
             ? "\(record.text.prefix(120))…"
             : record.text
