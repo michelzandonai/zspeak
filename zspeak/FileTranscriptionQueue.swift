@@ -106,9 +106,17 @@ final class FileTranscriptionQueue {
     /// de um lote anterior.
     var onQueueFinished: (@MainActor (_ succeededIDs: [UUID], _ failed: Int) -> Void)?
 
+    /// Costuras injetáveis para testar prefetch/cancelamento sem executar ffmpeg real.
+    var isFFmpegAvailable: () -> Bool = { FFmpegTranscoder.isAvailable }
+    var prefetchTranscoder: @Sendable (URL) async -> URL? = { url in
+        try? await FFmpegTranscoder.shared.transcodeToWAV(inputURL: url)
+    }
+
     private var runnerTask: Task<Void, Never>?
     private var activeTask: Task<Outcome, Error>?
     private var prefetchTask: Task<Void, Never>?
+    private(set) var prefetchItemID: UUID?
+    private var prefetchGeneration: UInt64 = 0
     /// Arquivos emprestados à task ativa. Reset pode tirar os itens da UI,
     /// mas só libera esses recursos depois que a leitura realmente termina.
     private var activeFileURLs: Set<URL> = []
@@ -241,9 +249,13 @@ final class FileTranscriptionQueue {
     // MARK: - Cancelamento e limpeza
 
     /// Cancela um item específico. Se for o que está rodando, aborta a task ativa.
+    /// Se for o item atualmente em prefetch, cancela também o ffmpeg em background.
     func cancel(itemID: UUID) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         guard !items[index].status.isFinished else { return }
+
+        let cancelledPrefetched = prefetchItemID == itemID
+        cancelPrefetchIfMatching(itemID)
 
         if items[index].status.isRunning {
             activeTask?.cancel()
@@ -252,12 +264,14 @@ final class FileTranscriptionQueue {
 
         discardPrepared(at: index)
         items[index].status = .cancelled
+        if cancelledPrefetched && runnerTask != nil {
+            schedulePrefetch()
+        }
     }
 
     /// Cancela tudo — item ativo, pendentes e o prefetch em voo.
     func cancelAll() {
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        cancelPrefetch()
 
         for index in items.indices where !items[index].status.isFinished {
             discardPrepared(at: index)
@@ -278,6 +292,7 @@ final class FileTranscriptionQueue {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         // Item em execução não sai da lista: quem quer parar usa `cancel`.
         guard items[index].status.isFinished else { return }
+        cancelPrefetchIfMatching(itemID)
         discardPrepared(at: index)
         discardSourceIfOwned(at: index)
         items.remove(at: index)
@@ -315,6 +330,7 @@ final class FileTranscriptionQueue {
             items[index].phase = .loadingSamples
             activeItemID = item.id
             activeFileURLs = [item.url]
+            cancelPrefetchIfMatching(item.id)
 
             // Enquanto este item ocupa o ANE, o próximo já é transcodificado na CPU.
             schedulePrefetch()
@@ -358,8 +374,7 @@ final class FileTranscriptionQueue {
             }
         }
 
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        cancelPrefetch()
 
         if !succeededIDs.isEmpty || failed > 0 {
             onQueueFinished?(succeededIDs, failed)
@@ -398,23 +413,45 @@ final class FileTranscriptionQueue {
     /// Transcodifica o próximo item que precisa de ffmpeg, em paralelo ao ASR.
     /// Roda um por vez: mais que isso enche o disco de WAV temporário sem ganho,
     /// já que o gargalo é o ANE.
+    private func cancelPrefetch() {
+        prefetchGeneration &+= 1
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetchItemID = nil
+    }
+
+    private func cancelPrefetchIfMatching(_ itemID: UUID) {
+        guard prefetchItemID == itemID else { return }
+        cancelPrefetch()
+    }
+
     private func schedulePrefetch() {
         guard prefetchTask == nil else { return }
-        guard FFmpegTranscoder.isAvailable else { return }
+        guard isFFmpegAvailable() else { return }
         guard let index = items.firstIndex(where: {
             $0.status.isPending && $0.preparedURL == nil && Self.needsTranscoding($0.url)
         }) else { return }
 
         let itemID = items[index].id
         let url = items[index].url
+        prefetchGeneration &+= 1
+        let generation = prefetchGeneration
+        prefetchItemID = itemID
+        let transcoder = prefetchTranscoder
 
         prefetchTask = Task { [weak self] in
-            let prepared = try? await FFmpegTranscoder.shared.transcodeToWAV(inputURL: url)
+            let prepared = await transcoder(url)
             guard let self else {
                 if let prepared { FFmpegTranscoder.shared.cleanup(prepared) }
                 return
             }
+            // Geração alterada indica cancelamento/reagendamento antes da conclusão.
+            guard self.prefetchGeneration == generation else {
+                if let prepared { FFmpegTranscoder.shared.cleanup(prepared) }
+                return
+            }
             self.prefetchTask = nil
+            self.prefetchItemID = nil
             guard let prepared else { return }
             self.attach(prepared: prepared, to: itemID)
         }

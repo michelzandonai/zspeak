@@ -133,11 +133,34 @@ actor Transcriber {
         try await transcribe(samples, vocabularyScope: .global)
     }
 
+    /// Chave em UserDefaults para ativar o filtro de script `.portuguese` (`TokenLanguageFilter`)
+    /// no decoder TDT v3 do Parakeet Ultra:
+    /// `defaults write com.zspeak.app asrScriptFilterPortugueseEnabled -bool YES`.
+    ///
+    /// Avaliação (FluidAudio 0.18.3, `TokenLanguageFilter.swift` + `TdtDecoderV3.swift`):
+    /// - Compatível com PT-BR acentuado (Latin-1 `0x00A0...0x00FF`) e termos em inglês (ASCII `0x0020...0x007F`),
+    ///   além de ignorar `blankId` e suportar `.ultra`.
+    /// - Risco sem benchmark A/B de áudio real: `matches(_:script: .latin)` rejeita pontuação
+    ///   tipográfica fora de Latin-1 (ex.: `’` U+2019, `–`/`—` U+2013/U+2014, `…` U+2026), podendo
+    ///   substituir esses tokens por outro candidato do top-K. Default seguro: `nil` (desligado).
+    static let scriptFilterDefaultsKey = "asrScriptFilterPortugueseEnabled"
+
+    nonisolated static func preferredLanguageHint(defaults: UserDefaults = .standard) -> Language? {
+        defaults.bool(forKey: scriptFilterDefaultsKey) ? .portuguese : nil
+    }
+
+    private let languageHintProvider: @Sendable () -> Language?
+
+    init(languageHintProvider: @escaping @Sendable () -> Language? = { Transcriber.preferredLanguageHint() }) {
+        self.languageHintProvider = languageHintProvider
+    }
+
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String {
         guard let manager = asrManager else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
 
         let result = try await modelGate.withLock(priority: .high) {
-            try await Self.decode(samples, using: manager)
+            try await Self.decode(samples, using: manager, language: language)
         }
         return await applyCTCRescoringIfEligible(
             result: result,
@@ -154,12 +177,13 @@ actor Transcriber {
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
         guard let manager = resolvedLongFormManager() else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
 
         let progressTask = await startProgressForwarding(for: manager, onProgress: onProgress)
         defer { progressTask?.cancel() }
 
         let result = try await modelGate.withLock(priority: .high) {
-            try await Self.decode(samples, using: manager)
+            try await Self.decode(samples, using: manager, language: language)
         }
         progressTask?.cancel()
         onProgress?(1.0)
@@ -185,13 +209,14 @@ actor Transcriber {
     ) async throws -> String {
         _ = vocabularyScope
         guard let manager = resolvedLongFormManager() else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
 
         let progressTask = await startProgressForwarding(for: manager, onProgress: onProgress)
         defer { progressTask?.cancel() }
 
         let result = try await modelGate.withLock(priority: .high) {
             var decoder = try TdtDecoderState(decoderLayers: await manager.decoderLayerCount)
-            return try await manager.transcribeDiskBacked(url, decoderState: &decoder)
+            return try await manager.transcribeDiskBacked(url, decoderState: &decoder, language: language)
         }
         progressTask?.cancel()
         onProgress?(1.0)
@@ -201,8 +226,9 @@ actor Transcriber {
     /// Prévia ao vivo sem rescoring CTC para manter latência mínima durante a fala.
     func transcribePreview(_ samples: [Float]) async throws -> String {
         guard let manager = resolvedPreviewManager() else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
         return try await modelGate.withLock(priority: .preview, checkCancellation: true) {
-            try await Self.decode(samples, using: manager).text
+            try await Self.decode(samples, using: manager, language: language).text
         }
     }
 
@@ -211,6 +237,7 @@ actor Transcriber {
     ) async throws -> any LiveTranscriptionSession {
         guard let manager = resolvedPreviewManager() else { throw TranscriberError.notInitialized }
         let gate = modelGate
+        let language = languageHintProvider()
 
         // Reutiliza o mesmo `AsrManager` entre gravações (evita re-prewarm a cada ditado).
         // Cada prévia reprocessa a janela ativa; o CTC roda uma vez no resultado final.
@@ -218,7 +245,7 @@ actor Transcriber {
         return CumulativeLiveTranscriptionSession(
             transcribePreview: { samples in
                 try await gate.withLock(priority: .preview, checkCancellation: true) {
-                    try await Self.decode(samples, using: manager).text
+                    try await Self.decode(samples, using: manager, language: language).text
                 }
             },
             onUpdate: onUpdate
@@ -823,9 +850,13 @@ actor Transcriber {
         }
     }
 
-    private static func decode(_ samples: [Float], using manager: AsrManager) async throws -> ASRResult {
+    private static func decode(
+        _ samples: [Float],
+        using manager: AsrManager,
+        language: Language? = nil
+    ) async throws -> ASRResult {
         var decoder = try TdtDecoderState(decoderLayers: await manager.decoderLayerCount)
-        return try await manager.transcribe(samples, decoderState: &decoder)
+        return try await manager.transcribe(samples, decoderState: &decoder, language: language)
     }
 
     private func loadCtcModelsIfNeeded() async throws -> CtcModels {

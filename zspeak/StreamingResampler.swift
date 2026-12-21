@@ -25,12 +25,20 @@ enum StreamingResamplerError: LocalizedError {
 /// Parakeet (ruído espectral que degrada WER) além de pagar alocação e
 /// negociação de formato por callback.
 final class StreamingResampler: @unchecked Sendable {
-    private let lock = NSLock()
+    private var lock = os_unfair_lock()
     private var converter: AVAudioConverter?
     private var inputFormat: AVAudioFormat?
     private var outputBuffer: AVAudioPCMBuffer?
+    private var _resetCount: Int = 0
     private let outputFormat: AVAudioFormat?
     private let targetSampleRate: Double
+
+    /// Contagem de chamadas a `reset()` (útil para diagnóstico e testes).
+    var resetCount: Int {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return _resetCount
+    }
 
     init(targetSampleRate: Double = 16_000) {
         self.targetSampleRate = targetSampleRate
@@ -40,12 +48,25 @@ final class StreamingResampler: @unchecked Sendable {
         )
     }
 
-    /// Converte um buffer do tap para 16 kHz mono float32.
+    /// Converte um buffer do tap para 16 kHz mono float32 devolvendo uma cópia própria.
     /// Seguro para chamar da render thread — sem I/O, lock apenas contra
     /// `reset()` (que roda fora do hotpath).
     func process(_ buffer: AVAudioPCMBuffer) throws -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
+        try process(buffer) { span in
+            Array(span)
+        }
+    }
+
+    /// Converte o buffer do tap para 16 kHz mono float32 e empresta os samples
+    /// diretamente do storage nativo reutilizado durante o escopo de `body`.
+    /// Evita alocar um `[Float]` temporário por callback (~94 Hz).
+    /// Atenção: não invoque `reset()` nem callbacks externos reentrantes dentro de `body`.
+    func process<R>(
+        _ buffer: AVAudioPCMBuffer,
+        consuming body: (UnsafeBufferPointer<Float>) -> R
+    ) throws -> R {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
 
         let format = buffer.format
 
@@ -54,7 +75,7 @@ final class StreamingResampler: @unchecked Sendable {
            format.channelCount == 1,
            format.commonFormat == .pcmFormatFloat32,
            let channel = buffer.floatChannelData?[0] {
-            return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            return body(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
         }
 
         guard let outputFormat else {
@@ -77,8 +98,7 @@ final class StreamingResampler: @unchecked Sendable {
         let ratio = targetSampleRate / format.sampleRate
         let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64
         // O tap chama este método ~94 vezes/s a 48 kHz. Reaproveita o buffer
-        // nativo sem recriar formato/storage a cada callback. O array devolvido
-        // continua sendo uma cópia independente para consumidores assíncronos.
+        // nativo sem recriar formato/storage a cada callback.
         if outputBuffer == nil || outputBuffer!.frameCapacity < capacity {
             outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity)
         }
@@ -106,18 +126,21 @@ final class StreamingResampler: @unchecked Sendable {
             throw conversionError ?? StreamingResamplerError.conversionFailed
         }
 
-        guard let channel = outBuffer.floatChannelData?[0] else { return [] }
-        return Array(UnsafeBufferPointer(start: channel, count: Int(outBuffer.frameLength)))
+        guard let channel = outBuffer.floatChannelData?[0] else {
+            return body(UnsafeBufferPointer(start: nil, count: 0))
+        }
+        return body(UnsafeBufferPointer(start: channel, count: Int(outBuffer.frameLength)))
     }
 
     /// Descarta o estado do filtro. Chamado quando o engine é desmontado para
     /// que a próxima sessão não herde a cauda da anterior.
     func reset() {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         converter?.reset()
         converter = nil
         inputFormat = nil
         outputBuffer = nil
+        _resetCount &+= 1
     }
 }
