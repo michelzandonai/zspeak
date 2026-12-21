@@ -325,7 +325,7 @@ actor Transcriber {
 
         let allGroups = Self.nonEmptyWordGroups(from: timings)
         let aligned = Self.alignedWordSpans(in: result.text, tokenTimings: timings)
-        let hasExactAlignment = aligned.count == allGroups.count
+        guard aligned.count == allGroups.count else { return result.text }
 
         var pendingEdits: [IndexedEdit] = []
         var acceptedCount = 0
@@ -365,9 +365,7 @@ actor Transcriber {
             let tagged = applied.map { item in
                 (item: item, isBlocked: PTBRVocabularyGuard.shouldExcludeSpanFromEnglishCTC(item.originalWord))
             }
-            let targetSpans = hasExactAlignment
-                ? Array(aligned[span.wordRange])
-                : aligned
+            let targetSpans = Array(aligned[span.wordRange])
             let spanEdits = Self.computePendingEdits(
                 tagged: tagged,
                 origSpans: targetSpans,
