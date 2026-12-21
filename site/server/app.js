@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hashPassword, verifyPassword } from './password.js';
@@ -239,6 +239,12 @@ export async function createApp(options = {}) {
 
   const downloadDirectory = path.resolve(options.downloadDirectory ?? path.resolve(SERVER_DIRECTORY, '../downloads'));
   const rateLimiter = options.rateLimiter ?? new FixedWindowRateLimiter(options.rateLimit);
+  const loginIpRateLimiter = options.loginIpRateLimiter
+    ?? options.rateLimiter
+    ?? new FixedWindowRateLimiter(options.loginIpRateLimit ?? options.rateLimit);
+  const loginEmailRateLimiter = options.loginEmailRateLimiter
+    ?? options.rateLimiter
+    ?? new FixedWindowRateLimiter(options.loginEmailRateLimit ?? options.rateLimit);
   const sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const production = options.production ?? process.env.NODE_ENV === 'production';
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === 'true';
@@ -527,7 +533,7 @@ export async function createApp(options = {}) {
         }
 
         const address = clientAddress(request, trustProxy);
-        const ipAttempt = rateLimiter.consume(`login-ip:${address}`);
+        const ipAttempt = loginIpRateLimiter.consume(`login-ip:${address}`);
         if (!ipAttempt.allowed) {
           return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
             'Retry-After': ipAttempt.retryAfterSeconds,
@@ -539,7 +545,7 @@ export async function createApp(options = {}) {
         if (!validation.valid) return sendJson(response, 401, { error: 'E-mail ou senha inválidos' });
 
         // Limite por e-mail sem IP impede bypass por rotação de IPs e evita chaves inválidas.
-        const emailAttempt = rateLimiter.consume(`login-email:${validation.value.email}`);
+        const emailAttempt = loginEmailRateLimiter.consume(`login-email:${validation.value.email}`);
         if (!emailAttempt.allowed) {
           return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
             'Retry-After': emailAttempt.retryAfterSeconds,
@@ -650,14 +656,27 @@ export async function createApp(options = {}) {
         const filePath = path.resolve(downloadDirectory, artifact);
         if (path.dirname(filePath) !== downloadDirectory) return sendJson(response, 404, { error: 'Download não encontrado' });
 
+        let fileHandle;
         let metadata;
         try {
-          metadata = await stat(filePath);
+          // lstat + O_NOFOLLOW recusam symlinks em downloadDirectory e evitam TOCTOU na abertura.
+          metadata = await lstat(filePath);
+          if (metadata.isSymbolicLink() || !metadata.isFile()) {
+            return sendJson(response, 404, { error: 'Download não encontrado' });
+          }
+          fileHandle = await open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+          metadata = await fileHandle.stat();
+          if (!metadata.isFile()) {
+            await fileHandle.close();
+            return sendJson(response, 404, { error: 'Download não encontrado' });
+          }
         } catch (error) {
-          if (error.code === 'ENOENT') return sendJson(response, 404, { error: 'Download não encontrado' });
+          await fileHandle?.close().catch(() => {});
+          if (error.code === 'ENOENT' || error.code === 'ELOOP') {
+            return sendJson(response, 404, { error: 'Download não encontrado' });
+          }
           throw error;
         }
-        if (!metadata.isFile()) return sendJson(response, 404, { error: 'Download não encontrado' });
 
         response.writeHead(200, {
           'Content-Type': 'application/octet-stream',
@@ -665,7 +684,18 @@ export async function createApp(options = {}) {
           'Content-Disposition': `attachment; filename="${artifact}"`,
           'Cache-Control': 'private, no-store',
         });
-        return createReadStream(filePath).pipe(response);
+        const stream = fileHandle.createReadStream({ autoClose: true });
+        response.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
+        stream.on('error', () => {
+          if (!response.headersSent) {
+            sendJson(response, 500, { error: 'Erro interno' });
+          } else {
+            response.destroy();
+          }
+        });
+        return stream.pipe(response);
       }
 
       if (url.pathname.startsWith('/api/')) return sendJson(response, 404, { error: 'Endpoint não encontrado' });

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, test } from 'node:test';
-import { createCloudApp } from '../src/app.js';
+import { createCloudApp, resolveAllowedHosts } from '../src/app.js';
 import { resolvePoolConfig } from '../src/db.js';
 import { createConcurrencyLimiter, getScryptConcurrencyStats, hashPassword, verifyPassword } from '../src/password.js';
 import { FixedWindowRateLimiter } from '../src/rate-limiter.js';
@@ -30,6 +34,34 @@ async function jsonRequest(baseUrl, pathname, { method = 'GET', token = null, bo
   });
   const payload = await response.json().catch(() => ({}));
   return { status: response.status, payload, headers: response.headers };
+}
+
+function rawHttpRequest(baseUrl, { path: reqPath = '/api/health', method = 'GET', headers = {} } = {}) {
+  const parsed = new URL(baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: reqPath,
+      method,
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let payload = {};
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = {};
+        }
+        resolve({ status: res.statusCode, payload, headers: res.headers });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 function createStubRepo() {
@@ -91,6 +123,30 @@ describe('FixedWindowRateLimiter (LRU sem lockout global)', () => {
     assert.equal(limiter.consume('nova').allowed, true);
     // 'ativa' não deveria ter sido evictada porque 'expira' já tinha vencido.
     assert.equal(limiter.consume('ativa').allowed, false);
+  });
+
+  test('isola Maps LRU de login-ip e login-email contra evicção cruzada', () => {
+    const limiter = new FixedWindowRateLimiter({ limit: 2, windowMs: 60_000, maxEntries: 2 });
+
+    // Atinge limite da conta vítima e do IP atacante.
+    assert.equal(limiter.consume('login-email:vitima@example.com').allowed, true);
+    assert.equal(limiter.consume('login-email:vitima@example.com').allowed, true);
+    assert.equal(limiter.consume('login-ip:198.51.100.1').allowed, true);
+    assert.equal(limiter.consume('login-ip:198.51.100.1').allowed, true);
+
+    // Rajada de novos IPs não pode evictar throttle da conta vítima.
+    for (let i = 2; i <= 10; i += 1) {
+      assert.equal(limiter.consume(`login-ip:198.51.100.${i}`).allowed, true);
+    }
+    assert.equal(limiter.consume('login-email:vitima@example.com').allowed, false);
+
+    // Rajada de novos e-mails não pode evictar throttle do IP atacante.
+    assert.equal(limiter.consume('login-ip:203.0.113.1').allowed, true);
+    assert.equal(limiter.consume('login-ip:203.0.113.1').allowed, true);
+    for (let i = 1; i <= 10; i += 1) {
+      assert.equal(limiter.consume(`login-email:user${i}@example.com`).allowed, true);
+    }
+    assert.equal(limiter.consume('login-ip:203.0.113.1').allowed, false);
   });
 });
 
@@ -178,6 +234,72 @@ describe('createCloudApp rate limits (SC-2)', () => {
         body: { email: 'legit@example.com', password: 'WrongPassword1' },
       });
       assert.equal(other.status, 401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('rajadas de IPs não expulsam throttle de login-email e vice-versa (Maps separados)', async () => {
+    const app = await startTempServer({
+      repo: createStubRepo(),
+      production: false,
+      trustProxy: true,
+      loginIpRateLimit: { limit: 10, windowMs: 60_000, maxEntries: 2 },
+      loginEmailRateLimit: { limit: 2, windowMs: 60_000, maxEntries: 2 },
+      rateLimit: { limit: 100, windowMs: 60_000, maxEntries: 2 },
+    });
+    try {
+      for (let i = 1; i <= 2; i += 1) {
+        const res = await jsonRequest(app.baseUrl, '/api/auth/login', {
+          method: 'POST',
+          headers: { 'X-Forwarded-For': `198.51.100.${i}` },
+          body: { email: 'vitima@example.com', password: 'WrongPassword1' },
+        });
+        assert.equal(res.status, 401);
+      }
+
+      // Rajada de vários IPs no mesmo e-mail de ruído preenche e evicta login-ip sem tocar em vitima@example.com.
+      for (let i = 10; i <= 16; i += 1) {
+        const res = await jsonRequest(app.baseUrl, '/api/auth/login', {
+          method: 'POST',
+          headers: { 'X-Forwarded-For': `192.0.2.${i}` },
+          body: { email: 'noise@example.com', password: 'WrongPassword1' },
+        });
+        assert.ok(res.status === 401 || res.status === 429);
+      }
+
+      // Mesmo após saturação de IPs, vitima@example.com continua em 429.
+      const stillBlockedEmail = await jsonRequest(app.baseUrl, '/api/auth/login', {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': '203.0.113.250' },
+        body: { email: 'vitima@example.com', password: 'WrongPassword1' },
+      });
+      assert.equal(stillBlockedEmail.status, 429);
+
+      // Agora satura IP atacante (limit=10) e dispara rajada de e-mails de um único outro IP (sem evictar login-ip).
+      for (let i = 1; i <= 10; i += 1) {
+        const res = await jsonRequest(app.baseUrl, '/api/auth/login', {
+          method: 'POST',
+          headers: { 'X-Forwarded-For': '203.0.113.77' },
+          body: { email: `ip-hit-${i}@example.com`, password: 'WrongPassword1' },
+        });
+        assert.equal(res.status, 401);
+      }
+      for (let i = 1; i <= 6; i += 1) {
+        const res = await jsonRequest(app.baseUrl, '/api/auth/login', {
+          method: 'POST',
+          headers: { 'X-Forwarded-For': '198.51.100.50' },
+          body: { email: `flood-${i}@example.com`, password: 'WrongPassword1' },
+        });
+        assert.equal(res.status, 401);
+      }
+
+      const stillBlockedIp = await jsonRequest(app.baseUrl, '/api/auth/login', {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': '203.0.113.77' },
+        body: { email: 'fresh@example.com', password: 'WrongPassword1' },
+      });
+      assert.equal(stillBlockedIp.status, 429);
     } finally {
       await app.close();
     }
@@ -385,5 +507,85 @@ describe('validateSyncPushPayload / pushSync limits (SC-6)', () => {
       );
     }
     assert.equal(connectCalled, false);
+  });
+});
+
+describe('SC-8 resiliência operacional (OTA corrompido e allowlist de Host)', () => {
+  test('GET /api/ota/latest retorna 503 limpo quando JSON está corrompido ou inválido', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'zspeak-ota-corrupt-'));
+    const otaFile = path.join(tmpDir, 'latest.json');
+    const app = await startTempServer({
+      repo: createStubRepo(),
+      production: false,
+      otaLatestFile: otaFile,
+    });
+    try {
+      await writeFile(otaFile, '{"version":"1.0.109",'); // arquivo parcial
+      const partial = await jsonRequest(app.baseUrl, '/api/ota/latest', { token: 'valid-token' });
+      assert.equal(partial.status, 503);
+      assert.equal(partial.payload.code, 'OTA_METADATA_INVALID');
+
+      await writeFile(otaFile, 'null'); // JSON primitivo inválido para metadados
+      const primitive = await jsonRequest(app.baseUrl, '/api/ota/latest', { token: 'valid-token' });
+      assert.equal(primitive.status, 503);
+      assert.equal(primitive.payload.code, 'OTA_METADATA_INVALID');
+
+      await writeFile(otaFile, JSON.stringify({ ok: true, version: '1.0.109' }));
+      const valid = await jsonRequest(app.baseUrl, '/api/ota/latest', { token: 'valid-token' });
+      assert.equal(valid.status, 200);
+      assert.equal(valid.payload.version, '1.0.109');
+    } finally {
+      await app.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('requestOrigin aplica allowlist de Host e bloqueia spoofing e URL protocol-relative', async () => {
+    assert.equal(resolveAllowedHosts('   /invalid/host   ').length, 0);
+    assert.equal(resolveAllowedHosts('::1, [::1]:4174').length, 2);
+
+    const app = await startTempServer({
+      repo: createStubRepo(),
+      production: false,
+      trustProxy: true,
+      allowedHosts: ['zspeak.example.com:8444', '127.0.0.1'],
+    });
+    try {
+      const okDefault = await rawHttpRequest(app.baseUrl, { path: '/api/health' });
+      assert.equal(okDefault.status, 200);
+
+      const okConfigured = await rawHttpRequest(app.baseUrl, {
+        path: '/api/health',
+        headers: {
+          Host: 'zspeak.example.com:8444',
+          'X-Forwarded-Proto': 'https',
+          Origin: 'https://zspeak.example.com:8444',
+        },
+      });
+      assert.equal(okConfigured.status, 200);
+
+      const wrongPort = await rawHttpRequest(app.baseUrl, {
+        path: '/api/health',
+        headers: { Host: 'zspeak.example.com:9999' },
+      });
+      assert.equal(wrongPort.status, 400);
+
+      const spoofed = await rawHttpRequest(app.baseUrl, {
+        path: '/api/health',
+        headers: {
+          Host: 'evil.example',
+          Origin: 'https://evil.example',
+          'X-Forwarded-Proto': 'https',
+        },
+      });
+      assert.equal(spoofed.status, 400);
+
+      const protocolRelative = await rawHttpRequest(app.baseUrl, {
+        path: '//evil.example/api/health',
+      });
+      assert.equal(protocolRelative.status, 400);
+    } finally {
+      await app.close();
+    }
   });
 });
