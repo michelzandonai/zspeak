@@ -72,6 +72,22 @@ final class SelectionTranslationCoordinator {
         isEnabled && !isEventTapActive
     }
 
+    /// Reabilita o tap global sempre que o sistema o desativa por timeout ou entrada do usuário.
+    nonisolated static func shouldReenableEventTap(for type: CGEventType) -> Bool {
+        type == .tapDisabledByTimeout || type == .tapDisabledByUserInput
+    }
+
+    /// Remove source do RunLoop principal, desabilita e invalida o `CFMachPort`.
+    nonisolated static func tearDownEventTap(tap: CFMachPort?, source: CFRunLoopSource?) {
+        if let source {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+    }
+
     init(
         llmManager: any LLMCorrecting,
         selectionReader: any SelectedTextReading,
@@ -96,13 +112,7 @@ final class SelectionTranslationCoordinator {
         ambientPollingTask?.cancel()
         ambientLookupTask?.cancel()
         ambientDismissTask?.cancel()
-        if let source = ambientRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        if let tap = ambientEventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-        }
+        Self.tearDownEventTap(tap: ambientEventTap, source: ambientRunLoopSource)
     }
 
     func translateSelection(targetLanguage: String = "português brasileiro") {
@@ -432,7 +442,7 @@ final class SelectionTranslationCoordinator {
                     .fromOpaque(refcon)
                     .takeUnretainedValue()
 
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if SelectionTranslationCoordinator.shouldReenableEventTap(for: type) {
                     if let eventTap = coordinator.ambientEventTap {
                         CGEvent.tapEnable(tap: eventTap, enable: true)
                     }
@@ -456,27 +466,27 @@ final class SelectionTranslationCoordinator {
             return
         }
 
-        ambientEventTap = tap
-        ambientRunLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        if let ambientRunLoopSource {
-            CFRunLoopAddSource(CFRunLoopGetMain(), ambientRunLoopSource, .commonModes)
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            Self.tearDownEventTap(tap: tap, source: nil)
+            isAmbientEventTapActive = false
+            selectionTranslationLogger.error("Não foi possível criar run loop source do Modo Tradução")
+            return
         }
+
+        ambientEventTap = tap
+        ambientRunLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         isAmbientEventTapActive = true
         selectionTranslationLogger.debug("Event tap do Modo Tradução criado")
     }
 
     private func removeAmbientLookupEventTap() {
-        if let source = ambientRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            ambientRunLoopSource = nil
-        }
-
-        if let tap = ambientEventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-            ambientEventTap = nil
-        }
+        let tap = ambientEventTap
+        let source = ambientRunLoopSource
+        ambientRunLoopSource = nil
+        ambientEventTap = nil
+        Self.tearDownEventTap(tap: tap, source: source)
         isAmbientEventTapActive = false
     }
 

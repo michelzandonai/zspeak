@@ -79,6 +79,8 @@ struct CorrectionPromptsView: View {
     @State private var modelState: LLMCorrectionManager.ModelState = .notDownloaded
     @State private var downloadProgress: LLMDownloadProgressSnapshot?
     @State private var downloadTask: Task<Void, Never>?
+    @State private var cancelTask: Task<Void, Never>?
+    @State private var operationGeneration: UInt64 = 0
     @State private var selectedModelID = LLMModelOption.defaultID
     @State private var modelSizeOnDisk: Int64?
     @State private var cachedModels: [LLMCorrectionManager.CachedModelInfo] = []
@@ -829,6 +831,7 @@ struct CorrectionPromptsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(cancelTask != nil)
                 .accessibilityIdentifier("cancelDownloadModelButton")
             }
 
@@ -1123,7 +1126,10 @@ struct CorrectionPromptsView: View {
     }
 
     private func downloadModel() {
-        downloadTask?.cancel()
+        guard downloadTask == nil, cancelTask == nil else { return }
+        operationGeneration &+= 1
+        let generation = operationGeneration
+
         downloadTask = Task { @MainActor in
             isBusy = true
             modelState = .downloading(progress: 0)
@@ -1135,37 +1141,57 @@ struct CorrectionPromptsView: View {
 
             let progressTask = Task { @MainActor in
                 while !Task.isCancelled {
-                    modelState = await appState.llmModelState()
-                    downloadProgress = await appState.llmDownloadProgressSnapshot()
+                    guard generation == operationGeneration else { break }
+                    let snapshotState = await appState.llmModelState()
+                    let snapshotProgress = await appState.llmDownloadProgressSnapshot()
+                    guard !Task.isCancelled, generation == operationGeneration else { break }
+                    modelState = snapshotState
+                    downloadProgress = snapshotProgress
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
             }
 
             let finalState = await appState.downloadLLMModel()
             progressTask.cancel()
+            await progressTask.value
+
+            // Se outra geração (ex.: cancelDownload) assumiu, não toca em estado nem isBusy.
+            guard generation == operationGeneration else { return }
+
             if Task.isCancelled {
                 await appState.cancelLLMModelDownload()
-                modelState = .notDownloaded
+                guard generation == operationGeneration else { return }
+                modelState = await appState.llmModelState()
             } else {
                 modelState = finalState
             }
             downloadProgress = await appState.llmDownloadProgressSnapshot()
             await refreshModelMetadata()
+            guard generation == operationGeneration else { return }
             isBusy = false
             downloadTask = nil
         }
     }
 
     private func cancelDownload() {
-        downloadTask?.cancel()
-        Task { @MainActor in
+        guard cancelTask == nil else { return }
+        operationGeneration &+= 1
+        let generation = operationGeneration
+        let activeDownload = downloadTask
+        downloadTask = nil
+        activeDownload?.cancel()
+
+        cancelTask = Task { @MainActor in
             isBusy = true
             await appState.cancelLLMModelDownload()
+            await activeDownload?.value
+            guard generation == operationGeneration else { return }
             modelState = await appState.llmModelState()
             downloadProgress = await appState.llmDownloadProgressSnapshot()
             await refreshModelMetadata()
+            guard generation == operationGeneration else { return }
             isBusy = false
-            downloadTask = nil
+            cancelTask = nil
         }
     }
 

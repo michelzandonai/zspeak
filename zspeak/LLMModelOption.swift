@@ -244,11 +244,31 @@ struct LLMModelOption: Identifiable, Hashable, Codable, Sendable {
         }
     }
 
-    private static func looksLikeRemoteModelID(_ id: String) -> Bool {
-        id.contains("/")
-            && id.contains(" ") == false
-            && id.contains("\n") == false
-            && id.split(separator: "/").count == 2
+    static func looksLikeRemoteModelID(_ id: String) -> Bool {
+        guard !id.isEmpty,
+              !id.hasPrefix("/"),
+              !id.hasSuffix("/"),
+              !id.contains("\\"),
+              !id.contains("\0")
+        else {
+            return false
+        }
+
+        // Rejeita espaços, quebras de linha e caracteres de controle em qualquer posição.
+        guard id.unicodeScalars.allSatisfy({ scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !CharacterSet.controlCharacters.contains(scalar)
+        }) else {
+            return false
+        }
+
+        // Mantém segmentos vazios para rejeitar barras extras (`org//repo`, `/org/repo`, `org/repo/`).
+        let parts = id.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+
+        return parts.allSatisfy { part in
+            !part.isEmpty && part != "." && part != ".."
+        }
     }
 
     private static func inferredDisplayName(from id: String) -> String {

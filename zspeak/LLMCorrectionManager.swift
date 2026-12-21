@@ -236,12 +236,17 @@ struct LLMStreamingSanitizer {
     private static let closeTag = "</think>"
     private static let maxPreambleWindowChars = 96
 
+    private let stripOrphanCloseThink: Bool
     private var inThinkBlock = false
     private var tagCarry = ""
     private var leadingBuffer = ""
     private var hasResolvedLeadingPreamble = false
     private var strippedPreambleCount = 0
     private var committedOutput = ""
+
+    init(stripOrphanCloseThink: Bool = false) {
+        self.stripOrphanCloseThink = stripOrphanCloseThink
+    }
 
     /// Processa um novo chunk e retorna o preview atual se houve avanço visível.
     mutating func append(_ chunk: String) -> String? {
@@ -289,8 +294,9 @@ struct LLMStreamingSanitizer {
                     return
                 }
             } else {
-                // Ignora `</think>` órfão no começo da resposta
-                if let orphanClose = working.range(of: Self.closeTag, options: .caseInsensitive),
+                // Ignora `</think>` órfão no começo da resposta apenas em modelos thinking.
+                if stripOrphanCloseThink,
+                   let orphanClose = working.range(of: Self.closeTag, options: .caseInsensitive),
                    committedOutput.isEmpty && leadingBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     working = String(working[orphanClose.upperBound...])
                     continue
@@ -304,7 +310,8 @@ struct LLMStreamingSanitizer {
                 } else if let ltIndex = working.lastIndex(of: "<") {
                     let tail = String(working[ltIndex...])
                     let loweredTail = tail.lowercased()
-                    if Self.openTag.hasPrefix(loweredTail) || Self.closeTag.hasPrefix(loweredTail) {
+                    if Self.openTag.hasPrefix(loweredTail)
+                        || (stripOrphanCloseThink && Self.closeTag.hasPrefix(loweredTail)) {
                         appendVisibleText(String(working[..<ltIndex]))
                         tagCarry = tail
                         return
@@ -453,14 +460,36 @@ actor LLMCorrectionManager {
         let promptID: UUID?
     }
 
+    enum CachePathError: LocalizedError, Equatable {
+        case invalidModelID(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidModelID(let modelID):
+                return "Identificador de modelo inválido: \(modelID)"
+            }
+        }
+    }
+
+    typealias ContainerLoader = @Sendable (
+        ModelConfiguration,
+        @escaping @Sendable (LLMDownloadProgressSnapshot) -> Void
+    ) async throws -> ModelContainer
+
     private(set) var modelState: ModelState = .notDownloaded
     private(set) var selectedModel: LLMModelOption
     private var modelContainer: ModelContainer?
     private var downloadProgress: LLMDownloadProgressSnapshot?
+    private var activeDownloadTask: Task<ModelContainer, Error>?
+    private var downloadGeneration: UInt64 = 0
+    private var activeLoadTask: Task<ModelContainer, Error>?
+    private var loadGeneration: UInt64 = 0
     private var idleTimer: Task<Void, Never>?
     private var keepAlive: Bool = false
     private let userDefaults: UserDefaults
     private let cacheBaseDirectory: URL
+    private let runtimeResourceValidator: @Sendable () throws -> Void
+    private let containerLoader: ContainerLoader
 
     /// Quando true, cancela o idle timer e impede que o modelo seja descarregado.
     /// Usado enquanto o Modo Prompt está ativo — evita cold starts repetidos.
@@ -518,8 +547,7 @@ actor LLMCorrectionManager {
     nonisolated static func formattedContextBlock(for context: LLMCorrectionContext) -> String {
         var lines: [String] = []
 
-        if let appName = context.focusedAppName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !appName.isEmpty {
+        if let appName = Self.sanitizeSingleLineContextValue(context.focusedAppName) {
             if context.isDevContext {
                 lines.append("- App de destino: \(appName) (ambiente de desenvolvimento — preserve comandos, identificadores e termos técnicos).")
             } else {
@@ -532,8 +560,7 @@ actor LLMCorrectionManager {
         var seen = Set<String>()
         var compactTerms: [String] = []
         for rawTerm in context.vocabularyTerms {
-            let trimmed = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+            guard let trimmed = Self.sanitizeSingleLineContextValue(rawTerm) else { continue }
             let key = trimmed.lowercased()
             guard seen.insert(key).inserted else { continue }
             compactTerms.append(trimmed)
@@ -550,6 +577,28 @@ actor LLMCorrectionManager {
         return "CONTEXTO ADICIONAL:\n" + lines.joined(separator: "\n")
     }
 
+    /// Escapa delimitadores estruturais `<<<`/`>>>` vindos do texto do usuário ou contexto.
+    nonisolated static func escapePromptDelimiters(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "<<<", with: #"\<\<\<"#)
+            .replacingOccurrences(of: ">>>", with: #"\>\>\>"#)
+    }
+
+    /// Mantém valores de contexto em linha única e sem caracteres de controle no system prompt.
+    private nonisolated static func sanitizeSingleLineContextValue(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let scalars = raw.unicodeScalars.map { scalar -> Unicode.Scalar in
+            if CharacterSet.newlines.contains(scalar) || CharacterSet.controlCharacters.contains(scalar) {
+                return " "
+            }
+            return scalar
+        }
+        let cleaned = String(String.UnicodeScalarView(scalars))
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
     /// Diretório base onde o defaultHubApi armazena modelos baixados:
     /// ~/Library/Caches/models
     private static func defaultModelCacheBaseDirectory() -> URL {
@@ -558,9 +607,55 @@ actor LLMCorrectionManager {
             .appendingPathComponent("models", isDirectory: true)
     }
 
-    /// Diretório do cache local de um modelo.
-    private func modelCacheDirectory(for modelID: String) -> URL {
-        cacheBaseDirectory.appendingPathComponent(modelID, isDirectory: true)
+    /// Valida `modelID` e garante contenção canônica (2 níveis `org/repo`) dentro de `cacheBaseDirectory`.
+    static func validatedModelCacheDirectory(
+        for modelID: String,
+        cacheBaseDirectory: URL
+    ) -> URL? {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == modelID, LLMModelOption.looksLikeRemoteModelID(trimmed) else {
+            return nil
+        }
+
+        let canonicalBase = cacheBaseDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let basePath = canonicalBase.path.hasSuffix("/") ? canonicalBase.path : canonicalBase.path + "/"
+        let candidate = canonicalBase.appendingPathComponent(trimmed, isDirectory: true)
+        let canonicalCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard canonicalCandidate.path.hasPrefix(basePath) else {
+            return nil
+        }
+
+        let relative = String(canonicalCandidate.path.dropFirst(basePath.count))
+        let components = relative.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count == 2,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+        else {
+            return nil
+        }
+
+        return canonicalCandidate
+    }
+
+    /// Diretório do cache local de um modelo (somente quando validado).
+    private func modelCacheDirectory(for modelID: String) -> URL? {
+        Self.validatedModelCacheDirectory(for: modelID, cacheBaseDirectory: cacheBaseDirectory)
+    }
+
+    private static func defaultRuntimeResourceValidator() throws {
+        guard MLXRuntimeResources.loadableMetallibURL() != nil else {
+            throw LLMError.runtimeUnavailable(MLXRuntimeResources.missingMetallibMessage)
+        }
+    }
+
+    private static let defaultContainerLoader: ContainerLoader = { configuration, onProgress in
+        try await LLMModelFactory.shared.loadContainer(configuration: configuration) { progress in
+            let snapshot = LLMDownloadProgressSnapshot(
+                fraction: progress.fractionCompleted,
+                completedBytes: progress.completedUnitCount,
+                totalBytes: progress.totalUnitCount
+            )
+            onProgress(snapshot)
+        }
     }
 
     // MARK: - Inicialização
@@ -573,8 +668,24 @@ actor LLMCorrectionManager {
         userDefaults: UserDefaults,
         cacheBaseDirectory: URL? = nil
     ) {
+        self.init(
+            userDefaults: userDefaults,
+            cacheBaseDirectory: cacheBaseDirectory,
+            runtimeResourceValidator: Self.defaultRuntimeResourceValidator,
+            containerLoader: Self.defaultContainerLoader
+        )
+    }
+
+    init(
+        userDefaults: UserDefaults,
+        cacheBaseDirectory: URL? = nil,
+        runtimeResourceValidator: @escaping @Sendable () throws -> Void,
+        containerLoader: @escaping ContainerLoader
+    ) {
         self.userDefaults = userDefaults
         self.cacheBaseDirectory = cacheBaseDirectory ?? Self.defaultModelCacheBaseDirectory()
+        self.runtimeResourceValidator = runtimeResourceValidator
+        self.containerLoader = containerLoader
 
         let storedID = Self.resolvedInitialModelID(
             storedID: self.userDefaults.string(forKey: Self.selectedModelDefaultsKey),
@@ -617,8 +728,13 @@ actor LLMCorrectionManager {
 
     // MARK: - Download
 
-    /// Baixa o modelo do HuggingFace com progresso.
+    /// Baixa o modelo do HuggingFace com progresso e controle de geração para evitar corridas.
     func downloadModel() async throws {
+        if let existingDownload = activeDownloadTask {
+            _ = try await existingDownload.value
+            return
+        }
+
         switch modelState {
         case .downloaded, .ready, .downloading, .loading:
             return
@@ -629,6 +745,11 @@ actor LLMCorrectionManager {
         try ensureRuntimeResourcesAvailable()
 
         let model = selectedModel
+        let configuration = modelConfiguration
+        let loader = containerLoader
+        downloadGeneration &+= 1
+        let generation = downloadGeneration
+
         Self.logger.info("Iniciando download do modelo \(model.id)")
         modelState = .downloading(progress: 0)
         downloadProgress = LLMDownloadProgressSnapshot(
@@ -637,22 +758,38 @@ actor LLMCorrectionManager {
             totalBytes: nil
         )
 
+        let progressCallback: @Sendable (LLMDownloadProgressSnapshot) -> Void = { [weak self] snapshot in
+            Task { [weak self] in
+                await self?.updateDownloadProgress(snapshot, generation: generation)
+            }
+        }
+        let task = Task<ModelContainer, Error> {
+            try await loader(configuration, progressCallback)
+        }
+        activeDownloadTask = task
+
         do {
-            let container = try await LLMModelFactory.shared.loadContainer(
-                configuration: modelConfiguration
-            ) { [weak self] progress in
-                Task { [weak self] in
-                    await self?.updateDownloadProgress(progress)
-                }
+            let container = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
             }
 
+            guard generation == downloadGeneration else {
+                throw CancellationError()
+            }
             try Task.checkCancellation()
+            activeDownloadTask = nil
             modelContainer = container
             downloadProgress = nil
             modelState = .ready
             startIdleTimer()
             Self.logger.info("Modelo \(model.id) baixado e carregado com sucesso")
         } catch is CancellationError {
+            guard generation == downloadGeneration else {
+                throw CancellationError()
+            }
+            activeDownloadTask = nil
             modelContainer = nil
             downloadProgress = nil
             try? cleanupSelectedModelCache()
@@ -660,7 +797,18 @@ actor LLMCorrectionManager {
             Self.logger.info("Download do modelo \(model.id) cancelado")
             throw CancellationError()
         } catch {
+            guard generation == downloadGeneration else {
+                throw CancellationError()
+            }
+            activeDownloadTask = nil
             downloadProgress = nil
+            if Task.isCancelled {
+                modelContainer = nil
+                try? cleanupSelectedModelCache()
+                modelState = .notDownloaded
+                Self.logger.info("Download do modelo \(model.id) cancelado")
+                throw CancellationError()
+            }
             modelState = .error(error.localizedDescription)
             Self.logger.error("Erro no download do modelo: \(error.localizedDescription)")
             throw error
@@ -672,43 +820,84 @@ actor LLMCorrectionManager {
     }
 
     func cancelDownloadAndCleanup() throws {
+        downloadGeneration &+= 1
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+
+        loadGeneration &+= 1
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
+
         modelContainer = nil
         downloadProgress = nil
         try cleanupSelectedModelCache()
         modelState = .notDownloaded
     }
 
-    private func updateDownloadProgress(_ progress: Progress) {
-        let snapshot = LLMDownloadProgressSnapshot(
-            fraction: progress.fractionCompleted,
-            completedBytes: progress.completedUnitCount,
-            totalBytes: progress.totalUnitCount
-        )
+    private func updateDownloadProgress(_ snapshot: LLMDownloadProgressSnapshot, generation: UInt64) {
+        guard generation == downloadGeneration, activeDownloadTask != nil else { return }
+        guard case .downloading = modelState else { return }
         downloadProgress = snapshot
         modelState = .downloading(progress: snapshot.fraction)
     }
 
     // MARK: - Carregamento / Descarregamento
 
-    /// Carrega o modelo na memória (se já foi baixado).
+    /// Carrega o modelo na memória coalescendo chamadas concorrentes em uma única operação.
     func loadModel() async throws {
-        if case .ready = modelState { return }
+        if case .ready = modelState, modelContainer != nil { return }
+
+        if let existingDownload = activeDownloadTask {
+            _ = try await existingDownload.value
+            try Task.checkCancellation()
+            return
+        }
+
+        if let existingLoad = activeLoadTask {
+            _ = try await existingLoad.value
+            try Task.checkCancellation()
+            return
+        }
 
         try ensureRuntimeResourcesAvailable()
+
+        let configuration = modelConfiguration
+        let loader = containerLoader
+        loadGeneration &+= 1
+        let generation = loadGeneration
 
         Self.logger.info("Carregando modelo na memória")
         modelState = .loading
 
-        do {
-            let container = try await LLMModelFactory.shared.loadContainer(
-                configuration: modelConfiguration
-            ) { _ in }
+        let task = Task<ModelContainer, Error> {
+            try await loader(configuration) { _ in }
+        }
+        activeLoadTask = task
 
+        do {
+            let container = try await task.value
+            guard generation == loadGeneration else {
+                throw CancellationError()
+            }
+            activeLoadTask = nil
             modelContainer = container
             modelState = .ready
             startIdleTimer()
             Self.logger.info("Modelo carregado com sucesso")
+        } catch is CancellationError {
+            guard generation == loadGeneration else {
+                throw CancellationError()
+            }
+            activeLoadTask = nil
+            if case .loading = modelState {
+                modelState = Self.cachedState(for: selectedModel, cacheBaseDirectory: cacheBaseDirectory)
+            }
+            throw CancellationError()
         } catch {
+            guard generation == loadGeneration else {
+                throw CancellationError()
+            }
+            activeLoadTask = nil
             modelState = .error(error.localizedDescription)
             Self.logger.error("Erro ao carregar modelo: \(error.localizedDescription)")
             throw error
@@ -717,11 +906,19 @@ actor LLMCorrectionManager {
 
     /// Descarrega o modelo da memória para liberar RAM.
     func unloadModel() {
+        loadGeneration &+= 1
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
         modelContainer = nil
         idleTimer?.cancel()
         idleTimer = nil
-        if case .ready = modelState {
+        switch modelState {
+        case .ready:
             modelState = .downloaded
+        case .loading:
+            modelState = Self.cachedState(for: selectedModel, cacheBaseDirectory: cacheBaseDirectory)
+        case .notDownloaded, .downloading, .downloaded, .error:
+            break
         }
         Self.logger.info("Modelo descarregado da memória")
     }
@@ -755,7 +952,7 @@ actor LLMCorrectionManager {
         // Lazy load do disco se já baixado — NUNCA faz download aqui
         if modelContainer == nil {
             switch modelState {
-            case .downloaded:
+            case .downloaded, .loading:
                 try await loadModel()
             case .error(let description):
                 throw LLMError.runtimeUnavailable(description)
@@ -779,11 +976,13 @@ actor LLMCorrectionManager {
         \(promptWithContext)
         """
 
+        let stripOrphanCloseThink = LLMGenerationProfile.supportsThinkingToggle(modelID: selectedModel.id)
         let nonThinkingSuffix = LLMGenerationProfile.nonThinkingPromptSuffix(modelID: selectedModel.id)
+        let escapedText = Self.escapePromptDelimiters(text)
         let transcriptionTask = """
         TRANSCRIÇÃO BRUTA:
         <<<
-        \(text)
+        \(escapedText)
         >>>
 
         Edite somente o texto entre os delimitadores e devolva apenas a versão final editada.\(nonThinkingSuffix)
@@ -805,7 +1004,7 @@ actor LLMCorrectionManager {
 
         // Gera resposta token a token usando sanitizador incremental O(N)
         var result = ""
-        var streamingSanitizer = LLMStreamingSanitizer()
+        var streamingSanitizer = LLMStreamingSanitizer(stripOrphanCloseThink: stripOrphanCloseThink)
         let stream = try await container.generate(
             input: input,
             parameters: parameters
@@ -828,7 +1027,11 @@ actor LLMCorrectionManager {
 
         try Task.checkCancellation()
 
-        let trimmed = Self.sanitizedLLMOutput(result, fallback: text)
+        let trimmed = Self.sanitizedLLMOutput(
+            result,
+            fallback: text,
+            stripOrphanCloseThink: stripOrphanCloseThink
+        )
         Self.logger.info("Correção concluída: \(trimmed.count) chars")
         return trimmed
     }
@@ -841,10 +1044,12 @@ actor LLMCorrectionManager {
         onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
         if modelContainer == nil {
-            guard case .downloaded = modelState else {
+            switch modelState {
+            case .downloaded, .loading:
+                try await loadModel()
+            default:
                 throw LLMError.modelNotReady
             }
-            try await loadModel()
         }
 
         guard case .ready = modelState, let container = modelContainer else {
@@ -854,6 +1059,7 @@ actor LLMCorrectionManager {
         resetIdleTimer()
         Self.logger.info("Iniciando tradução de seleção (\(text.count) chars)")
 
+        let stripOrphanCloseThink = LLMGenerationProfile.supportsThinkingToggle(modelID: selectedModel.id)
         let systemPrompt = """
         Você é um tradutor profissional local para desenvolvedores.
 
@@ -863,10 +1069,11 @@ actor LLMCorrectionManager {
         Retorne somente a tradução final.
         """
 
+        let escapedText = Self.escapePromptDelimiters(text)
         let translationTask = """
         TEXTO SELECIONADO:
         <<<
-        \(text)
+        \(escapedText)
         >>>
 
         Traduza somente o texto dentro dos delimitadores.
@@ -888,7 +1095,7 @@ actor LLMCorrectionManager {
         )
 
         var result = ""
-        var streamingSanitizer = LLMStreamingSanitizer()
+        var streamingSanitizer = LLMStreamingSanitizer(stripOrphanCloseThink: stripOrphanCloseThink)
         let stream = try await container.generate(
             input: input,
             parameters: parameters
@@ -911,7 +1118,11 @@ actor LLMCorrectionManager {
 
         try Task.checkCancellation()
 
-        let trimmed = Self.sanitizedLLMOutput(result, fallback: text)
+        let trimmed = Self.sanitizedLLMOutput(
+            result,
+            fallback: text,
+            stripOrphanCloseThink: stripOrphanCloseThink
+        )
         Self.logger.info("Tradução concluída: \(trimmed.count) chars")
         return trimmed
     }
@@ -925,10 +1136,12 @@ actor LLMCorrectionManager {
         onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
         if modelContainer == nil {
-            guard case .downloaded = modelState else {
+            switch modelState {
+            case .downloaded, .loading:
+                try await loadModel()
+            default:
                 throw LLMError.modelNotReady
             }
-            try await loadModel()
         }
 
         guard case .ready = modelState, let container = modelContainer else {
@@ -938,6 +1151,7 @@ actor LLMCorrectionManager {
         resetIdleTimer()
         Self.logger.info("Iniciando tradução de termo (\(term.count) chars)")
 
+        let stripOrphanCloseThink = LLMGenerationProfile.supportsThinkingToggle(modelID: selectedModel.id)
         let systemPrompt = """
         Você é um dicionário rápido para estudo de inglês.
 
@@ -948,21 +1162,23 @@ actor LLMCorrectionManager {
 
         let contextBlock: String
         if let context, !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let escapedContext = Self.escapePromptDelimiters(context)
             contextBlock = """
 
             CONTEXTO:
             <<<
-            \(context)
+            \(escapedContext)
             >>>
             """
         } else {
             contextBlock = ""
         }
 
+        let escapedTerm = Self.escapePromptDelimiters(term)
         let termTask = """
         TERMO:
         <<<
-        \(term)
+        \(escapedTerm)
         >>>\(contextBlock)
 
         Retorne somente a tradução curta do termo.\(LLMGenerationProfile.nonThinkingPromptSuffix(modelID: selectedModel.id))
@@ -983,7 +1199,7 @@ actor LLMCorrectionManager {
         )
 
         var result = ""
-        var streamingSanitizer = LLMStreamingSanitizer()
+        var streamingSanitizer = LLMStreamingSanitizer(stripOrphanCloseThink: stripOrphanCloseThink)
         let stream = try await container.generate(
             input: input,
             parameters: parameters
@@ -1006,7 +1222,11 @@ actor LLMCorrectionManager {
 
         try Task.checkCancellation()
 
-        let trimmed = Self.sanitizedLLMOutput(result, fallback: term)
+        let trimmed = Self.sanitizedLLMOutput(
+            result,
+            fallback: term,
+            stripOrphanCloseThink: stripOrphanCloseThink
+        )
             .trimmingCharacters(in: .whitespacesAndNewlines)
         Self.logger.info("Tradução de termo concluída: \(trimmed.count) chars")
         return trimmed
@@ -1073,7 +1293,12 @@ actor LLMCorrectionManager {
 
     /// Remove vazamento de raciocínio (`<think>...</think>`), preâmbulos de assistente
     /// em PT-BR/EN e cercas/aspas externas indevidas da saída final do LLM.
-    nonisolated static func sanitizedLLMOutput(_ raw: String, fallback: String? = nil) -> String {
+    /// `</think>` órfão só é removido quando `stripOrphanCloseThink` está ativo (modelos thinking).
+    nonisolated static func sanitizedLLMOutput(
+        _ raw: String,
+        fallback: String? = nil,
+        stripOrphanCloseThink: Bool = false
+    ) -> String {
         var cleaned = raw
 
         while let start = cleaned.range(of: "<think>", options: .caseInsensitive) {
@@ -1085,8 +1310,10 @@ actor LLMCorrectionManager {
             }
         }
 
-        while let end = cleaned.range(of: "</think>", options: .caseInsensitive) {
-            cleaned.removeSubrange(cleaned.startIndex..<end.upperBound)
+        if stripOrphanCloseThink {
+            while let end = cleaned.range(of: "</think>", options: .caseInsensitive) {
+                cleaned.removeSubrange(cleaned.startIndex..<end.upperBound)
+            }
         }
 
         var trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1258,14 +1485,14 @@ actor LLMCorrectionManager {
     // MARK: - Gerenciamento do Modelo
 
     private func ensureRuntimeResourcesAvailable() throws {
-        guard let url = MLXRuntimeResources.loadableMetallibURL() else {
-            let message = MLXRuntimeResources.missingMetallibMessage
+        do {
+            try runtimeResourceValidator()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             modelState = .error(message)
             Self.logger.error("\(message, privacy: .public)")
-            throw LLMError.runtimeUnavailable(message)
+            throw error
         }
-
-        Self.logger.debug("MLX metallib validado em \(url.path, privacy: .public)")
     }
 
     /// Troca o modelo usado pelo pipeline de correção.
@@ -1275,6 +1502,11 @@ actor LLMCorrectionManager {
         guard nextModel.id != selectedModel.id else {
             return modelState
         }
+
+        downloadGeneration &+= 1
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        downloadProgress = nil
 
         unloadModel()
         selectedModel = nextModel
@@ -1286,7 +1518,7 @@ actor LLMCorrectionManager {
 
     /// Verifica se o modelo já foi baixado localmente.
     func checkModelExists() -> Bool {
-        let dir = modelCacheDirectory(for: selectedModel.id)
+        guard let dir = modelCacheDirectory(for: selectedModel.id) else { return false }
         let exists = FileManager.default.fileExists(atPath: dir.path)
         if exists {
             Self.logger.debug("Modelo encontrado em cache: \(dir.path)")
@@ -1299,14 +1531,21 @@ actor LLMCorrectionManager {
         try deleteModel(id: selectedModel.id)
     }
 
-    /// Remove um modelo específico do disco.
+    /// Remove um modelo específico do disco após validar contenção canônica no diretório de cache.
     func deleteModel(id modelID: String) throws {
+        guard let dir = modelCacheDirectory(for: modelID) else {
+            throw CachePathError.invalidModelID(modelID)
+        }
+
         let isSelectedModel = modelID == selectedModel.id
         if isSelectedModel {
+            downloadGeneration &+= 1
+            activeDownloadTask?.cancel()
+            activeDownloadTask = nil
+            downloadProgress = nil
             unloadModel()
         }
 
-        let dir = modelCacheDirectory(for: modelID)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
             Self.logger.info("Modelo removido do disco: \(modelID)")
@@ -1381,8 +1620,9 @@ actor LLMCorrectionManager {
         for modelID: String,
         cacheBaseDirectory: URL
     ) -> Int64? {
-        let dir = cacheBaseDirectory.appendingPathComponent(modelID, isDirectory: true)
-        guard FileManager.default.fileExists(atPath: dir.path) else { return nil }
+        guard let dir = validatedModelCacheDirectory(for: modelID, cacheBaseDirectory: cacheBaseDirectory),
+              FileManager.default.fileExists(atPath: dir.path)
+        else { return nil }
 
         let enumerator = FileManager.default.enumerator(
             at: dir, includingPropertiesForKeys: [.fileSizeKey]
@@ -1402,7 +1642,9 @@ actor LLMCorrectionManager {
     func cleanupSelectedModelCache() throws {
         unloadModel()
 
-        let dir = modelCacheDirectory(for: selectedModel.id)
+        guard let dir = modelCacheDirectory(for: selectedModel.id) else {
+            throw CachePathError.invalidModelID(selectedModel.id)
+        }
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
             Self.logger.info("Cache do modelo selecionado removido")
@@ -1433,7 +1675,9 @@ actor LLMCorrectionManager {
         for model: LLMModelOption,
         cacheBaseDirectory: URL
     ) -> ModelState {
-        let dir = cacheBaseDirectory.appendingPathComponent(model.id, isDirectory: true)
+        guard let dir = validatedModelCacheDirectory(for: model.id, cacheBaseDirectory: cacheBaseDirectory) else {
+            return .notDownloaded
+        }
         return FileManager.default.fileExists(atPath: dir.path) ? .downloaded : .notDownloaded
     }
 }

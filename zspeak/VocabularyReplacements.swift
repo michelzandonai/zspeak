@@ -44,6 +44,14 @@ struct VocabularyReplacements {
                 switch scalar.value {
                 case 65...90: bytes.append(UInt8(scalar.value) + 32)
                 case 0...127: bytes.append(UInt8(scalar.value))
+                case 0x2014: bytes.append(128) // — (travessão)
+                case 0x2013: bytes.append(129) // – (meia-risca)
+                case 0x2026: bytes.append(130) // … (reticências)
+                case 0x2019: bytes.append(131) // ’ (aspas simples direita)
+                case 0x201C: bytes.append(132) // “ (aspas duplas esquerda)
+                case 0x201D: bytes.append(133) // ” (aspas duplas direita)
+                case 0x00BA: bytes.append(134) // º (ordinal masculino; categoria Unicode Lo)
+                case 0x00AA: bytes.append(135) // ª (ordinal feminino; categoria Unicode Lo)
                 default:
                     guard ignoringAccents else { return nil }
                     switch scalar {
@@ -82,7 +90,10 @@ struct VocabularyReplacements {
         }
 
         func matches(_ bytes: [UInt8]) -> [Match] {
-            func word(_ b: UInt8) -> Bool { (97...122).contains(b) || (48...57).contains(b) || b == 95 }
+            // `º` (134) e `ª` (135) pertencem a `\p{L}` (Lo) em Unicode; mantêm paridade com o plano ICU.
+            func word(_ b: UInt8) -> Bool {
+                (97...122).contains(b) || (48...57).contains(b) || b == 95 || b == 134 || b == 135
+            }
             var result: [Match] = []
             var start = 0
             while start < bytes.count {
@@ -127,6 +138,31 @@ struct VocabularyReplacements {
         }
     }
 
+    /// Cache pre-compilado e thread-safe para as regexes de fallback de `resolveReplacement`.
+    private final class CompiledFallbackRules: @unchecked Sendable {
+        private let lock = NSLock()
+        private let patterns: [(pattern: String, replacement: Replacement)]
+        private var cached: [(regex: NSRegularExpression, replacement: Replacement)]?
+
+        init(patterns: [(pattern: String, replacement: Replacement)]) {
+            self.patterns = patterns
+        }
+
+        func rules() -> [(regex: NSRegularExpression, replacement: Replacement)] {
+            lock.withLock {
+                if let cached { return cached }
+                let compiled = patterns.compactMap { entry -> (regex: NSRegularExpression, replacement: Replacement)? in
+                    guard let regex = try? NSRegularExpression(pattern: entry.pattern, options: [.caseInsensitive]) else {
+                        return nil
+                    }
+                    return (regex, entry.replacement)
+                }
+                cached = compiled
+                return compiled
+            }
+        }
+    }
+
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let inlinePunctuationCharacters = CharacterSet(charactersIn: "-/.")
 
@@ -136,7 +172,7 @@ struct VocabularyReplacements {
     private let regex: NSRegularExpression?
     private let termsByAlias: [String: Replacement]
     private let unicodeRules: [(regex: NSRegularExpression, replacement: Replacement)]
-    private let fallbackPatterns: [(pattern: String, replacement: Replacement)]
+    private let fallbackRules: CompiledFallbackRules
 
     init(
         entries: [VocabularyEntry],
@@ -185,7 +221,7 @@ struct VocabularyReplacements {
                 regex = nil
                 termsByAlias = [:]
                 unicodeRules = []
-                fallbackPatterns = []
+                fallbackRules = CompiledFallbackRules(patterns: [])
                 return
             }
         }
@@ -227,7 +263,7 @@ struct VocabularyReplacements {
         }
         termsByAlias = replacements
         self.unicodeRules = unicodeRules
-        self.fallbackPatterns = fallbackPatterns
+        self.fallbackRules = CompiledFallbackRules(patterns: fallbackPatterns)
         guard !alternatives.isEmpty else {
             regex = nil
             return
@@ -341,11 +377,10 @@ struct VocabularyReplacements {
             }
         }
 
-        // Caminho raro: resolve via fallback ICU quando Foundation diverge.
+        // Caminho raro: usa regexes pré-compiladas fora do loop quando Foundation diverge.
         let range = NSRange(location: 0, length: (matchedAlias as NSString).length)
-        for rule in fallbackPatterns {
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]),
-                  regex.firstMatch(in: matchedAlias, range: range) != nil else { continue }
+        for rule in fallbackRules.rules() {
+            guard rule.regex.firstMatch(in: matchedAlias, range: range) != nil else { continue }
             let isPlural = rule.replacement.allowsPluralSuffix
                 && (matchedAlias.last == "s" || matchedAlias.last == "S")
                 && lookupExactReplacement(for: matchedAlias) == nil

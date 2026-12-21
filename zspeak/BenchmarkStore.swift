@@ -188,7 +188,6 @@ final class BenchmarkStore {
     /// não referenciados por nenhuma fixture em `fixtures.json`.
     func orphanAudioFilesStats() -> (count: Int, totalBytes: Int64) {
         ensureFixturesLoaded()
-        persistQueue.sync { }
 
         let referenced = Set(fixtures.map(\.audioFileName))
         let fm = FileManager.default
@@ -217,7 +216,6 @@ final class BenchmarkStore {
     @discardableResult
     func cleanupOrphanAudioFiles() -> Int {
         ensureFixturesLoaded()
-        persistQueue.sync { }
 
         let referenced = Set(fixtures.map(\.audioFileName))
         let fm = FileManager.default
@@ -284,9 +282,8 @@ final class BenchmarkStore {
         return fileName
     }
 
-    /// Retorna URL do arquivo WAV se existir.
+    /// Retorna URL do arquivo WAV se existir (sem bloquear `@MainActor` na fila de JSON).
     func audioURL(for fixture: BenchmarkFixture) -> URL? {
-        persistQueue.sync { }
         let url = audioDir.appendingPathComponent(fixture.audioFileName)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
@@ -300,77 +297,95 @@ final class BenchmarkStore {
 
     // Função pura — nonisolated para poder decodificar fora da main thread.
     nonisolated static func decodeWAV(_ data: Data) throws -> [Float] {
-        guard data.count >= 44,
-              data[0..<4].elementsEqual("RIFF".utf8),
-              data[8..<12].elementsEqual("WAVE".utf8) else {
-            throw BenchmarkError.invalidWAV
-        }
-
-        func readUInt32(_ offset: Int) -> UInt32 {
-            UInt32(data[offset]) | UInt32(data[offset + 1]) << 8
-                | UInt32(data[offset + 2]) << 16 | UInt32(data[offset + 3]) << 24
-        }
-        func readUInt16(_ offset: Int) -> UInt16 {
-            UInt16(data[offset]) | UInt16(data[offset + 1]) << 8
-        }
-
-        var audioFormat: UInt16 = 0
-        var channels: Int = 0
-        var sampleRate: Int = 0
-        var bitsPerSample: Int = 0
-        var pcmRange: Range<Int>?
-
-        var offset = 12
-        while offset + 8 <= data.count {
-            let chunkID = data[offset..<(offset + 4)]
-            let chunkSize = Int(readUInt32(offset + 4))
-            let body = offset + 8
-            guard chunkSize >= 0, body <= data.count else { break }
-            let bodyEnd = min(body + chunkSize, data.count)
-
-            if chunkID.elementsEqual("fmt ".utf8), bodyEnd - body >= 16 {
-                audioFormat = readUInt16(body)
-                channels = Int(readUInt16(body + 2))
-                sampleRate = Int(readUInt32(body + 4))
-                bitsPerSample = Int(readUInt16(body + 14))
-            } else if chunkID.elementsEqual("data".utf8) {
-                pcmRange = body..<bodyEnd
+        try data.withUnsafeBytes { raw in
+            guard raw.count >= 44,
+                  raw[0] == 0x52, raw[1] == 0x49, raw[2] == 0x46, raw[3] == 0x46, // RIFF
+                  raw[8] == 0x57, raw[9] == 0x41, raw[10] == 0x56, raw[11] == 0x45 // WAVE
+            else {
+                throw BenchmarkError.invalidWAV
             }
 
-            offset = body + chunkSize + (chunkSize % 2)
-        }
+            func readUInt32(_ offset: Int) -> UInt32 {
+                UInt32(raw[offset])
+                    | (UInt32(raw[offset + 1]) << 8)
+                    | (UInt32(raw[offset + 2]) << 16)
+                    | (UInt32(raw[offset + 3]) << 24)
+            }
+            func readUInt16(_ offset: Int) -> UInt16 {
+                UInt16(raw[offset]) | (UInt16(raw[offset + 1]) << 8)
+            }
+            func matchesChunkID(_ offset: Int, _ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+                raw[offset] == a && raw[offset + 1] == b && raw[offset + 2] == c && raw[offset + 3] == d
+            }
 
-        guard let pcmRange, channels > 0 else {
-            throw BenchmarkError.invalidWAV
-        }
-        guard audioFormat == 1 || audioFormat == 0xFFFE, bitsPerSample == 16 else {
-            throw BenchmarkError.unsupportedFormat(
-                detail: "formato \(audioFormat), \(bitsPerSample)-bit — o benchmark aceita PCM 16-bit"
-            )
-        }
-        guard sampleRate == 16_000 else {
-            throw BenchmarkError.unsupportedFormat(
-                detail: "\(sampleRate) Hz — converta para 16 kHz (ex.: afconvert -d LEI16@16000 -c 1)"
-            )
-        }
+            var audioFormat: UInt16 = 0
+            var channels = 0
+            var sampleRate = 0
+            var bitsPerSample = 0
+            var pcmRange: Range<Int>?
 
-        let pcmData = data[pcmRange]
-        let frameCount = pcmData.count / (2 * channels)
-        var samples = [Float](repeating: 0, count: frameCount)
-        pcmData.withUnsafeBytes { rawBuffer in
-            let scale = Float(1.0 / 32767.0)
-            for frame in 0..<frameCount {
-                var sum: Float = 0
-                for channel in 0..<channels {
-                    let byteIndex = (frame * channels + channel) * 2
-                    let raw = UInt16(rawBuffer[byteIndex]) | (UInt16(rawBuffer[byteIndex + 1]) << 8)
-                    sum += Float(Int16(bitPattern: raw))
+            var offset = 12
+            while offset + 8 <= raw.count {
+                let chunkSize = Int(readUInt32(offset + 4))
+                let body = offset + 8
+                guard chunkSize >= 0, body <= raw.count else { break }
+                let remaining = raw.count - body
+                let bodyEnd = body + min(chunkSize, remaining)
+
+                if matchesChunkID(offset, 0x66, 0x6D, 0x74, 0x20), bodyEnd - body >= 16 { // "fmt "
+                    audioFormat = readUInt16(body)
+                    channels = Int(readUInt16(body + 2))
+                    sampleRate = Int(readUInt32(body + 4))
+                    bitsPerSample = Int(readUInt16(body + 14))
+                } else if matchesChunkID(offset, 0x64, 0x61, 0x74, 0x61) { // "data"
+                    pcmRange = body..<bodyEnd
                 }
-                samples[frame] = (sum / Float(channels)) * scale
+
+                guard chunkSize <= remaining else { break }
+                offset = body + chunkSize + (chunkSize & 1)
+            }
+
+            guard let pcmRange, channels > 0 else {
+                throw BenchmarkError.invalidWAV
+            }
+            guard audioFormat == 1 || audioFormat == 0xFFFE, bitsPerSample == 16 else {
+                throw BenchmarkError.unsupportedFormat(
+                    detail: "formato \(audioFormat), \(bitsPerSample)-bit — o benchmark aceita PCM 16-bit"
+                )
+            }
+            guard sampleRate == 16_000 else {
+                throw BenchmarkError.unsupportedFormat(
+                    detail: "\(sampleRate) Hz — converta para 16 kHz (ex.: afconvert -d LEI16@16000 -c 1)"
+                )
+            }
+
+            let pcmStart = pcmRange.lowerBound
+            let frameCount = pcmRange.count / (2 * channels)
+            let scale = Float(1.0 / 32767.0)
+
+            return [Float](unsafeUninitializedCapacity: frameCount) { outBuffer, initializedCount in
+                if channels == 1 {
+                    for frame in 0..<frameCount {
+                        let byteOffset = pcmStart + frame * 2
+                        let bits = UInt16(raw[byteOffset]) | (UInt16(raw[byteOffset + 1]) << 8)
+                        outBuffer[frame] = Float(Int16(bitPattern: bits)) * scale
+                    }
+                } else {
+                    let invChannels = scale / Float(channels)
+                    for frame in 0..<frameCount {
+                        var sum: Float = 0
+                        let frameBase = pcmStart + frame * channels * 2
+                        for channel in 0..<channels {
+                            let byteOffset = frameBase + channel * 2
+                            let bits = UInt16(raw[byteOffset]) | (UInt16(raw[byteOffset + 1]) << 8)
+                            sum += Float(Int16(bitPattern: bits))
+                        }
+                        outBuffer[frame] = sum * invChannels
+                    }
+                }
+                initializedCount = frameCount
             }
         }
-
-        return samples
     }
 
     /// Executa benchmark para uma fixture usando closure de transcrição.
@@ -669,6 +684,16 @@ final class BenchmarkStore {
 
     func waitForPendingSaves() {
         persistQueue.sync { }
+    }
+
+    /// Aguarda gravações pendentes de `fixtures.json` sem bloquear o `@MainActor`.
+    func waitForPendingSavesAsync() async {
+        let queue = persistQueue
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
     }
 
     /// Captura snapshot no main e enfileira encode+write no background.
