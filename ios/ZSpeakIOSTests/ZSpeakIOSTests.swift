@@ -4173,8 +4173,8 @@ final class LocalLiveTranscriptionSessionTests: XCTestCase {
         // Envia 1,5 s para disparar a primeira prévia.
         let activeChunk = [Float](repeating: 0.2, count: 24_000)
         await session.append(activeChunk)
-        try? await waitUntil("primeira prévia executada") {
-            await capture.calls >= 1
+        try? await waitUntil("primeira prévia publicada") {
+            await capture.updates.contains { $0.text == "primeira janela" }
         }
 
         // Envia silêncio entre 8s..12s e mais áudio para cruzar a janela de 12s.
@@ -4182,8 +4182,8 @@ final class LocalLiveTranscriptionSessionTests: XCTestCase {
         let quietBand = [Float](repeating: 0.001, count: 32_000)
         let tail = [Float](repeating: 0.2, count: 40_000)
         await session.append(middleActive + quietBand + tail)
-        try? await waitUntil("commit do bloco de 12s executado") {
-            await capture.calls >= 2
+        try? await waitUntil("commit do bloco de 12s e cauda publicados") {
+            await capture.updates.contains { $0.text == "bloco confirmado cauda atual" }
         }
 
         let finalPreview = await session.finish()
