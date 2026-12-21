@@ -381,9 +381,20 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
         _warningTimer.Stop();
         _targetWindow = TextInserter.CaptureForegroundWindow();
-        _capture = new WasapiMicrophoneCapture();
-        _capture.LevelChanged += OnCaptureLevelChanged;
-        _capture.Start(SelectedMicrophone.Id);
+        var capture = new WasapiMicrophoneCapture();
+        capture.LevelChanged += OnCaptureLevelChanged;
+        try
+        {
+            capture.Start(SelectedMicrophone.Id);
+            _capture = capture;
+        }
+        catch
+        {
+            capture.LevelChanged -= OnCaptureLevelChanged;
+            capture.Dispose();
+            _capture = null;
+            throw;
+        }
         if (_settings.EscapeCancelsRecording)
         {
             try
@@ -410,10 +421,17 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         StatusMessage = "Transcrevendo localmente…";
         if (_settings.ShowOverlay) _overlay.ShowTranscribing();
         var capture = _capture ?? throw new InvalidOperationException("A captura não está ativa.");
-        var samples = await capture.StopAsync();
-        capture.LevelChanged -= OnCaptureLevelChanged;
-        capture.Dispose();
         _capture = null;
+        float[] samples;
+        try
+        {
+            samples = await capture.StopAsync();
+        }
+        finally
+        {
+            capture.LevelChanged -= OnCaptureLevelChanged;
+            capture.Dispose();
+        }
         if (_settings.SoundFeedback) SystemSounds.Asterisk.Play();
         if (samples.Length < 1_600)
         {

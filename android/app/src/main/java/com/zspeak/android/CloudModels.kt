@@ -279,8 +279,14 @@ data class CloudSyncPushRequest(
         }
     }
 
-    /** O limite inclui o envelope, os separadores e os caracteres escapados em UTF-8. */
-    fun batches(maxBytes: Int = 3 * 1024 * 1024): List<CloudSyncPushRequest> {
+    /** O limite inclui o envelope em UTF-8 e os caps de contagem do servidor. */
+    fun batches(
+        maxBytes: Int = DEFAULT_MAX_BATCH_BYTES,
+        maxTotalItems: Int = DEFAULT_MAX_TOTAL_ITEMS,
+        maxVocabularyItems: Int = DEFAULT_MAX_VOCABULARY_ITEMS,
+        maxTranscriptionItems: Int = DEFAULT_MAX_TRANSCRIPTION_ITEMS,
+        maxPromptItems: Int = DEFAULT_MAX_PROMPT_ITEMS,
+    ): List<CloudSyncPushRequest> {
         val batches = mutableListOf<CloudSyncPushRequest>()
         val terms = mutableListOf<CloudVocabularyItem>()
         val texts = mutableListOf<CloudTranscriptionItem>()
@@ -300,6 +306,14 @@ data class CloudSyncPushRequest(
                 "Um item excede o limite de sincronização e continua salvo neste aparelho.",
             )
         }
+        fun ensureCountCapacity(bucketCount: Int, bucketLimit: Int) {
+            val totalCount = terms.size + texts.size
+            if (totalCount >= maxTotalItems || bucketCount >= bucketLimit) {
+                if (totalCount > 0 || prefs != null) {
+                    flush()
+                }
+            }
+        }
         checkSize(bytes)
         fun reserve(json: JSONObject, items: List<*>) {
             val size = json.toString().toByteArray().size
@@ -308,10 +322,12 @@ data class CloudSyncPushRequest(
             checkSize(bytes)
         }
         for (term in vocabulary) {
+            ensureCountCapacity(terms.size, maxVocabularyItems)
             reserve(term.toJson(), terms)
             terms.add(term)
         }
         for (text in transcriptions) {
+            ensureCountCapacity(texts.size, maxTranscriptionItems)
             reserve(text.toJson(), texts)
             texts.add(text)
         }
@@ -320,6 +336,11 @@ data class CloudSyncPushRequest(
     }
 
     companion object {
+        const val DEFAULT_MAX_BATCH_BYTES = 3 * 1024 * 1024
+        const val DEFAULT_MAX_TOTAL_ITEMS = 5_000
+        const val DEFAULT_MAX_VOCABULARY_ITEMS = 3_000
+        const val DEFAULT_MAX_TRANSCRIPTION_ITEMS = 3_000
+        const val DEFAULT_MAX_PROMPT_ITEMS = 500
         fun fromArchive(json: JSONObject): CloudSyncPushRequest {
             val terms = json.getJSONArray("vocabulary")
             val texts = json.getJSONArray("transcriptions")

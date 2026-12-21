@@ -12,6 +12,8 @@ public sealed class WasapiMicrophoneCapture : IDisposable
     private readonly object _sync = new();
     private readonly MemoryStream _rawAudio = new();
     private WasapiCapture? _capture;
+    private MMDevice? _device;
+    private bool _disposed;
     private TaskCompletionSource<Exception?>? _stopped;
     private WaveFormat? _sourceFormat;
     public event EventHandler<float>? LevelChanged;
@@ -22,16 +24,24 @@ public sealed class WasapiMicrophoneCapture : IDisposable
         string? defaultId = null;
         try
         {
-            defaultId = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications).ID;
+            using var defaultDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+            defaultId = defaultDevice.ID;
         }
         catch
         {
             // Um computador sem microfone continua podendo abrir o app.
         }
 
-        return enumerator
-            .EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active)
-            .Select(device => new MicrophoneDevice(device.ID, device.FriendlyName, device.ID == defaultId))
+        var list = new List<MicrophoneDevice>();
+        foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
+        {
+            using (device)
+            {
+                list.Add(new MicrophoneDevice(device.ID, device.FriendlyName, device.ID == defaultId));
+            }
+        }
+
+        return list
             .OrderByDescending(device => device.IsDefault)
             .ThenBy(device => device.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToArray();
@@ -39,22 +49,53 @@ public sealed class WasapiMicrophoneCapture : IDisposable
 
     public void Start(string? deviceId = null)
     {
-        if (_capture is not null)
+        lock (_sync)
         {
-            throw new InvalidOperationException("A captura já está ativa.");
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_capture is not null)
+            {
+                throw new InvalidOperationException("A captura já está ativa.");
+            }
         }
 
         using var enumerator = new MMDeviceEnumerator();
         var device = deviceId is null
             ? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications)
             : enumerator.GetDevice(deviceId);
-        _capture = new WasapiCapture(device);
-        _sourceFormat = _capture.WaveFormat;
-        _rawAudio.SetLength(0);
-        _stopped = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _capture.DataAvailable += OnDataAvailable;
-        _capture.RecordingStopped += OnRecordingStopped;
-        _capture.StartRecording();
+        WasapiCapture? capture = null;
+        try
+        {
+            capture = new WasapiCapture(device);
+            var sourceFormat = capture.WaveFormat;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _device = device;
+                _capture = capture;
+                _sourceFormat = sourceFormat;
+                _rawAudio.SetLength(0);
+                _stopped = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            capture.DataAvailable += OnDataAvailable;
+            capture.RecordingStopped += OnRecordingStopped;
+            capture.StartRecording();
+        }
+        catch
+        {
+            if (capture is not null)
+            {
+                capture.DataAvailable -= OnDataAvailable;
+                capture.RecordingStopped -= OnRecordingStopped;
+                capture.Dispose();
+            }
+            device.Dispose();
+            lock (_sync)
+            {
+                if (ReferenceEquals(_capture, capture)) _capture = null;
+                if (ReferenceEquals(_device, device)) _device = null;
+            }
+            throw;
+        }
     }
 
     public async Task<float[]> StopAsync(CancellationToken cancellationToken = default)
@@ -74,14 +115,20 @@ public sealed class WasapiMicrophoneCapture : IDisposable
 
     private void OnDataAvailable(object? sender, WaveInEventArgs args)
     {
+        WaveFormat? format;
         lock (_sync)
         {
+            if (_disposed)
+            {
+                return;
+            }
             _rawAudio.Write(args.Buffer, 0, args.BytesRecorded);
+            format = _sourceFormat;
         }
 
-        if (_sourceFormat is not null && args.BytesRecorded > 0)
+        if (format is not null && args.BytesRecorded > 0)
         {
-            LevelChanged?.Invoke(this, EstimateLevel(args.Buffer, args.BytesRecorded, _sourceFormat));
+            LevelChanged?.Invoke(this, EstimateLevel(args.Buffer, args.BytesRecorded, format));
         }
     }
 
@@ -116,17 +163,23 @@ public sealed class WasapiMicrophoneCapture : IDisposable
     private float[] ConvertToMono16Khz()
     {
         byte[] bytes;
+        WaveFormat? sourceFormat;
         lock (_sync)
         {
+            if (_disposed)
+            {
+                return Array.Empty<float>();
+            }
             bytes = _rawAudio.ToArray();
+            sourceFormat = _sourceFormat;
         }
 
-        if (bytes.Length == 0 || _sourceFormat is null)
+        if (bytes.Length == 0 || sourceFormat is null)
         {
             return Array.Empty<float>();
         }
 
-        using var raw = new RawSourceWaveStream(new MemoryStream(bytes, writable: false), _sourceFormat);
+        using var raw = new RawSourceWaveStream(new MemoryStream(bytes, writable: false), sourceFormat);
         ISampleProvider provider = raw.ToSampleProvider();
         if (provider.WaveFormat.Channels > 1)
         {
@@ -138,7 +191,7 @@ public sealed class WasapiMicrophoneCapture : IDisposable
             provider = new WdlResamplingSampleProvider(provider, 16_000);
         }
 
-        var output = new List<float>(Math.Max(16_000, bytes.Length / Math.Max(1, _sourceFormat.BlockAlign)));
+        var output = new List<float>(Math.Max(16_000, bytes.Length / Math.Max(1, sourceFormat.BlockAlign)));
         var buffer = new float[16_000];
         int read;
         while ((read = provider.Read(buffer, 0, buffer.Length)) > 0)
@@ -151,22 +204,42 @@ public sealed class WasapiMicrophoneCapture : IDisposable
 
     private void CleanupCapture()
     {
-        if (_capture is null)
+        WasapiCapture? capture;
+        MMDevice? device;
+        lock (_sync)
         {
-            return;
+            capture = _capture;
+            device = _device;
+            _capture = null;
+            _device = null;
         }
 
-        _capture.DataAvailable -= OnDataAvailable;
-        _capture.RecordingStopped -= OnRecordingStopped;
-        _capture.Dispose();
-        _capture = null;
+        if (capture is not null)
+        {
+            capture.DataAvailable -= OnDataAvailable;
+            capture.RecordingStopped -= OnRecordingStopped;
+            capture.Dispose();
+        }
+
+        device?.Dispose();
     }
 
     public void Dispose()
     {
+        WasapiCapture? captureToStop;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            captureToStop = _capture;
+        }
+
         try
         {
-            _capture?.StopRecording();
+            captureToStop?.StopRecording();
         }
         catch
         {
@@ -174,7 +247,10 @@ public sealed class WasapiMicrophoneCapture : IDisposable
         }
 
         CleanupCapture();
-        _rawAudio.Dispose();
+        lock (_sync)
+        {
+            _rawAudio.Dispose();
+        }
     }
 
     private sealed class AverageChannelsSampleProvider(ISampleProvider source) : ISampleProvider

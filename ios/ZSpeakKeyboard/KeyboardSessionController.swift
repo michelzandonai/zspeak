@@ -2023,16 +2023,46 @@ public final class KeyboardSessionController {
     /// Sem efeito quando a prévia vive no compositor próprio do teclado (zero IPC durante digitação).
     public func notifyManualEdit() {}
 
+    /// Limite seguro para carregar áudio PCM em memória dentro da keyboard extension (Jetsam).
+    /// Áudios maiores que ~2 MB (~65s PCM16 16 kHz) são delegados ao app companheiro.
+    public static let maxExtensionRetryBytes: Int = 2 * 1_024 * 1_024
+
+    /// Libera buffers transientes de UI/caches em resposta a aviso de memória do sistema.
+    public func handleMemoryWarning() {
+        historyLoadTask?.cancel()
+        historyLoadTask = nil
+        clipboardOCRTask?.cancel()
+        clipboardOCRTask = nil
+        historyItems.removeAll(keepingCapacity: false)
+        selectedHistoryItem = nil
+        localHistoryOffset = 0
+        localHasMore = false
+        remoteHistoryOffset = 0
+        remoteHasMore = false
+        isLoadingHistory = false
+        clipboardItem = nil
+        insertedLivePreview = ""
+        inlineBaseContext = nil
+        if case .recording = state {
+            return
+        }
+        if case .transcribing = state {
+            return
+        }
+        activeTask?.cancel()
+        activeTask = nil
+    }
+
     public func retryPendingAudio() {
         closeClipboardPreview()
         guard let reqID = retryStore.metadata?.requestId.nilIfEmpty,
-              let pcmData = retryStore.load(ifMatching: reqID) else {
+              let pendingBytes = retryStore.fileSize(ifMatching: reqID), pendingBytes > 0 else {
             refreshPendingRetryState()
             return
         }
         dictationTarget = documentIdentifier?().map { (reqID, $0) }
 
-        if engineMode == .local {
+        if engineMode == .local || pendingBytes > Self.maxExtensionRetryBytes {
             finishAction = .pasteOnly
             if store.isCompanionLocallyAlive() || store.hasLocalHeartbeatBridge {
                 store.setLocalControl(action: "retry", requestId: reqID)
@@ -2044,9 +2074,17 @@ public final class KeyboardSessionController {
                 }
             } else if let url = URL(string: "zspeak://activate") {
                 onOpenURL(url)
+                if pendingBytes > Self.maxExtensionRetryBytes && engineMode == .remote {
+                    state = .error("Áudio grande salvo — abra o app zspeak para reenviar.")
+                }
             } else {
                 state = .error("Abra o app zspeak para reprocessar o áudio salvo.")
             }
+            return
+        }
+
+        guard let pcmData = retryStore.load(ifMatching: reqID) else {
+            refreshPendingRetryState()
             return
         }
 

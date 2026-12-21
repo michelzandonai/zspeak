@@ -291,7 +291,16 @@ class CloudSyncClient : CloudSyncClientApi {
     ): HttpURLConnection {
         val normalized = PairingConfig.normalizeBaseUrl(baseUrl)
         val url = try {
-            URL("$normalized$path")
+            val parsed = URL("$normalized$path")
+            val scheme = parsed.protocol.lowercase()
+            val host = parsed.host.lowercase().removePrefix("[").removeSuffix("]")
+            val isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
+            if (scheme != "https" && !(scheme == "http" && isLoopback)) {
+                throw CloudApiException.NetworkError("A nuvem exige HTTPS fora de loopback.")
+            }
+            parsed
+        } catch (e: CloudApiException) {
+            throw e
         } catch (_: Exception) {
             throw CloudApiException.NetworkError("URL da nuvem inválida")
         }

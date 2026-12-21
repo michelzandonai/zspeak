@@ -28,7 +28,13 @@ public partial class App : System.Windows.Application
         }
 
         _controller = new AppController();
-        _controller.PropertyChanged += (_, _) => Dispatcher.Invoke(UpdateTray);
+        _controller.PropertyChanged += (_, _) =>
+        {
+            if (!Dispatcher.HasShutdownStarted)
+            {
+                Dispatcher.BeginInvoke(UpdateTray);
+            }
+        };
         CreateTray();
         _ = InitializeAsync();
         var settingsPath = Path.Combine(
