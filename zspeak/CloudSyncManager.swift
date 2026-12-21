@@ -46,6 +46,8 @@ final class CloudSyncManager {
     private(set) var pendingResync = false
     /// Contador de falhas transitórias consecutivas (controla backoff exponencial).
     private(set) var consecutiveSyncFailures = 0
+    /// Quantidade de itens do último ciclo que perderam LWW (sem abortar o lote inteiro).
+    private(set) var lastStaleConflictCount = 0
 
     private let accountStore: MacCloudAccountStore
     private let client: any MacCloudSyncClientProtocol
@@ -628,6 +630,8 @@ final class CloudSyncManager {
                 : nil
 
             var finalDisplaySyncTime = latestPullServerTime ?? CloudISO8601.string(from: Date())
+            var staleConflictCount = 0
+            var hasRejectedItems = false
             if !dirtyVocab.isEmpty || !dirtyTranscriptions.isEmpty || !dirtyPrompts.isEmpty || localPrefs != nil {
                 let request = MacCloudSyncPushRequest(
                     vocabulary: dirtyVocab, transcriptions: dirtyTranscriptions,
@@ -638,10 +642,37 @@ final class CloudSyncManager {
                     guard sameSession() else { return false }
                     let pushRes = try await client.pushSync(baseURL: accountStore.baseURL, token: token, payload: batch)
                     guard sameSession() else { return false }
-                    guard batch.confirmed(by: pushRes) else {
-                        throw MacCloudAPIError.serverError("Parte do envio ficou pendente. Sincronize novamente.")
+
+                    let appliedVocab: [MacCloudVocabularyDTO]
+                    let appliedTrans: [MacCloudTranscriptionDTO]
+                    let appliedPrompts: [MacCloudPromptDTO]
+                    let rekeyed: [String: String]
+                    let prefsApplied: Bool
+
+                    if let reconciliation = batch.reconcile(with: pushRes) {
+                        appliedVocab = batch.vocabulary.filter { reconciliation.appliedVocabularyIDs.contains($0.id.lowercased()) }
+                        appliedTrans = batch.transcriptions.filter { reconciliation.appliedTranscriptionIDs.contains($0.id.lowercased()) }
+                        appliedPrompts = batch.correctionPrompts.filter { reconciliation.appliedPromptIDs.contains($0.id.lowercased()) }
+                        rekeyed = reconciliation.rekeyedVocabularyIDs
+                        prefsApplied = reconciliation.preferencesApplied
+                        staleConflictCount += reconciliation.staleCount
+                        if reconciliation.rejectedCount > 0 {
+                            hasRejectedItems = true
+                        }
+                    } else {
+                        guard batch.confirmed(by: pushRes) else {
+                            throw MacCloudAPIError.serverError("Parte do envio ficou pendente. Sincronize novamente.")
+                        }
+                        appliedVocab = batch.vocabulary
+                        appliedTrans = batch.transcriptions
+                        appliedPrompts = batch.correctionPrompts
+                        rekeyed = Dictionary(
+                            (pushRes.rekeyedVocabularyIds ?? [:]).map { ($0.key.lowercased(), $0.value.lowercased()) },
+                            uniquingKeysWith: { _, latest in latest }
+                        )
+                        prefsApplied = batch.preferences != nil
                     }
-                    let rekeyed = pushRes.rekeyedVocabularyIds ?? [:]
+
                     if !rekeyed.isEmpty {
                         let rekeyChanged = vocabularyStore?.applyRemoteDelta([], rekeyedIds: rekeyed) ?? false
                         if rekeyChanged {
@@ -650,11 +681,11 @@ final class CloudSyncManager {
                         }
                     }
 
-                    // Confirma no manifesto apenas os digests exatos que foram enviados com sucesso.
-                    for word in batch.vocabulary {
+                    // Confirma no manifesto apenas os digests exatos que foram aceitos pelo servidor.
+                    for word in appliedVocab {
                         let sentID = word.id
                         let sentDigest = sentVocabDigests[sentID]
-                        if let canonicalID = rekeyed[sentID] {
+                        if let canonicalID = rekeyed[sentID.lowercased()] {
                             manifest.vocabulary.removeValue(forKey: sentID)
                             let sentCanonical = MacCloudVocabularyDTO(
                                 id: canonicalID, term: word.term, aliases: word.aliases, weight: word.weight,
@@ -666,15 +697,17 @@ final class CloudSyncManager {
                             manifest.vocabulary[sentID] = sentDigest
                         }
                     }
-                    transcriptionStore?.confirmUploaded(batch.transcriptions)
-                    for text in batch.transcriptions {
+                    if !appliedTrans.isEmpty {
+                        transcriptionStore?.confirmUploaded(appliedTrans)
+                    }
+                    for text in appliedTrans {
                         manifest.transcriptions[text.id] = sentTransDigests[text.id]
                     }
-                    for prompt in batch.correctionPrompts {
+                    for prompt in appliedPrompts {
                         manifest.prompts[prompt.id] = sentPromptDigests[prompt.id]
                     }
 
-                    if batch.preferences != nil {
+                    if prefsApplied {
                         accountStore.lastSyncedPreferences = currentPrefs
                         if currentPreferencesValues() == currentPrefs {
                             preferencesDirty = false
@@ -684,16 +717,21 @@ final class CloudSyncManager {
                     }
 
                     finalDisplaySyncTime = pushRes.serverTime
-                    if index + 1 < batches.count {
+                    if hasRejectedItems || index + 1 < batches.count {
                         syncedManifest = manifest
                         manifestLoadedFromPersistence = true
                         saveSyncedManifest(manifest)
+                    }
+                    if hasRejectedItems {
+                        lastStaleConflictCount = staleConflictCount
+                        throw MacCloudAPIError.serverError("Parte do envio ficou pendente. Sincronize novamente.")
                     }
                 }
             } else if accountStore.lastSyncedPreferences == nil {
                 accountStore.lastSyncedPreferences = currentPrefs
                 lastObservedPreferencesValues = currentPrefs
             }
+            lastStaleConflictCount = staleConflictCount
 
             // Compacta o manifesto removendo IDs que não existem mais nos stores locais.
             pruneManifest(&manifest)
@@ -1141,16 +1179,34 @@ final class CloudSyncManager {
         manifest.prompts = manifest.prompts.filter { validPromptIDs.contains($0.key) }
     }
 
-    private static func vocabularyMatchesRemote(local: MacCloudVocabularyDTO, remote: MacCloudVocabularyDTO) -> Bool {
-        local.term == remote.term
+    static func vocabularyMatchesRemote(local: MacCloudVocabularyDTO, remote: MacCloudVocabularyDTO) -> Bool {
+        let localWeight = local.weight ?? 10.0
+        let remoteWeight = remote.weight ?? 10.0
+        return local.term == remote.term
             && Set(local.aliases) == Set(remote.aliases)
+            && abs(localWeight - remoteWeight) < 0.001
             && local.isEnabled == remote.isEnabled
             && (local.context ?? "global") == (remote.context ?? "global")
             && (local.deletedAt != nil) == (remote.deletedAt != nil)
     }
 
-    private static func transcriptionMatchesRemote(local: MacCloudTranscriptionDTO, remote: MacCloudTranscriptionDTO) -> Bool {
-        local.text == remote.text
+    static func transcriptionMatchesRemote(local: MacCloudTranscriptionDTO, remote: MacCloudTranscriptionDTO) -> Bool {
+        let normalizeApp: (String?) -> String? = { value in
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+        let durationMatches: Bool
+        switch (local.durationSeconds, remote.durationSeconds) {
+        case (nil, nil): durationMatches = true
+        case (let lhs?, let rhs?): durationMatches = abs(lhs - rhs) < 0.001
+        default: durationMatches = false
+        }
+        return local.text == remote.text
+            && local.modelName == remote.modelName
+            && normalizeApp(local.targetAppName) == normalizeApp(remote.targetAppName)
+            && durationMatches
             && local.speakerNames == remote.speakerNames
             && (local.deletedAt != nil) == (remote.deletedAt != nil)
     }

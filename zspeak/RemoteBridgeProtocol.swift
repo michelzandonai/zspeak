@@ -122,33 +122,231 @@ enum RemoteHTTPParseResult: Sendable, Equatable {
     case invalid(statusCode: Int, message: String)
 }
 
-/// Parser HTTP/1.1 incremental sem dependências externas.
-enum RemoteHTTPParser {
-    static let defaultMaxBodyBytes = 25 * 1024 * 1024
-    private static let maxHeaderBytes = 64 * 1024
-    private static let maxChunkLineBytes = 1024
-    private static let headerSeparator = Data("\r\n\r\n".utf8)
-    private static let crlf = Data("\r\n".utf8)
+/// Cabeçalho HTTP/1.1 validado antes da leitura do corpo da requisição.
+struct RemoteHTTPHead: Sendable, Equatable {
+    let method: String
+    let path: String
+    let queryItems: [String: String]
+    let headers: [String: String]
+    /// Deslocamento em bytes a partir do início do buffer de cabeçalho onde começa o corpo.
+    let bodyStartOffset: Int
+    let isChunked: Bool
+    /// `nil` quando `Transfer-Encoding: chunked` está ativo.
+    let contentLength: Int?
+}
 
-    private enum ChunkedBodyParseResult {
+/// Resultado do parsing incremental apenas do cabeçalho HTTP (até `\r\n\r\n`).
+enum RemoteHTTPHeadParseResult: Sendable, Equatable {
+    case incomplete
+    case complete(RemoteHTTPHead)
+    case invalid(statusCode: Int, message: String)
+}
+
+/// Decodificador incremental O(n) para corpo HTTP `Transfer-Encoding: chunked` (RFC 9112).
+/// Processa cada byte recebido no máximo uma vez, sem `subdata` nem re-parsing de cabeçalho.
+struct RemoteChunkedBodyDecoder: Sendable {
+    enum FeedResult: Sendable, Equatable {
         case incomplete
         case complete(Data)
         case invalid(statusCode: Int, message: String)
     }
 
-    static func parse(
-        _ buffer: Data,
-        maxBodyBytes: Int = defaultMaxBodyBytes
-    ) -> RemoteHTTPParseResult {
-        guard let separatorRange = buffer.range(of: headerSeparator) else {
+    private enum State: Sendable {
+        case sizeLine
+        case sizeLineExpectLF
+        case chunkData(remaining: Int)
+        case chunkTerminatorCR
+        case chunkTerminatorLF
+        case trailers(bytesRead: Int, lineLength: Int, sawCR: Bool)
+        case finished
+    }
+
+    let maxBodyBytes: Int
+    let maxChunkLineBytes: Int
+    let maxTrailerBytes: Int
+
+    private var state: State = .sizeLine
+    private var lineBuffer = Data()
+    private var decoded = Data()
+
+    init(
+        maxBodyBytes: Int = RemoteHTTPParser.defaultMaxBodyBytes,
+        maxChunkLineBytes: Int = 1024,
+        maxTrailerBytes: Int = 64 * 1024
+    ) {
+        self.maxBodyBytes = max(0, maxBodyBytes)
+        self.maxChunkLineBytes = max(16, maxChunkLineBytes)
+        self.maxTrailerBytes = max(2, maxTrailerBytes)
+    }
+
+    mutating func feed(_ chunk: Data.SubSequence) -> FeedResult {
+        var index = chunk.startIndex
+        let end = chunk.endIndex
+
+        while index < end {
+            switch state {
+            case .sizeLine:
+                if let crIndex = chunk[index..<end].firstIndex(of: 0x0D) {
+                    let pieceCount = chunk.distance(from: index, to: crIndex)
+                    if lineBuffer.count + pieceCount > maxChunkLineBytes {
+                        return .invalid(statusCode: 400, message: "Linha de tamanho de chunk HTTP excedeu o limite.")
+                    }
+                    lineBuffer.append(chunk[index..<crIndex])
+                    let afterCR = chunk.index(after: crIndex)
+                    if afterCR == end {
+                        state = .sizeLineExpectLF
+                        index = end
+                        return .incomplete
+                    }
+                    guard chunk[afterCR] == 0x0A else {
+                        return .invalid(statusCode: 400, message: "Linha de tamanho de chunk HTTP inválida.")
+                    }
+                    if let error = consumeSizeLine() {
+                        return error
+                    }
+                    index = chunk.index(after: afterCR)
+                } else {
+                    let pieceCount = chunk.distance(from: index, to: end)
+                    if lineBuffer.count + pieceCount > maxChunkLineBytes {
+                        return .invalid(statusCode: 400, message: "Linha de tamanho de chunk HTTP excedeu o limite.")
+                    }
+                    lineBuffer.append(chunk[index..<end])
+                    index = end
+                    return .incomplete
+                }
+
+            case .sizeLineExpectLF:
+                guard chunk[index] == 0x0A else {
+                    return .invalid(statusCode: 400, message: "Linha de tamanho de chunk HTTP inválida.")
+                }
+                if let error = consumeSizeLine() {
+                    return error
+                }
+                index = chunk.index(after: index)
+
+            case .chunkData(let remaining):
+                let available = chunk.distance(from: index, to: end)
+                let toTake = min(remaining, available)
+                let sliceEnd = chunk.index(index, offsetBy: toTake)
+                decoded.append(chunk[index..<sliceEnd])
+                index = sliceEnd
+                if toTake == remaining {
+                    state = .chunkTerminatorCR
+                } else {
+                    state = .chunkData(remaining: remaining - toTake)
+                    return .incomplete
+                }
+
+            case .chunkTerminatorCR:
+                guard chunk[index] == 0x0D else {
+                    return .invalid(statusCode: 400, message: "Delimitador de chunk HTTP inválido.")
+                }
+                index = chunk.index(after: index)
+                state = .chunkTerminatorLF
+
+            case .chunkTerminatorLF:
+                guard chunk[index] == 0x0A else {
+                    return .invalid(statusCode: 400, message: "Delimitador de chunk HTTP inválido.")
+                }
+                index = chunk.index(after: index)
+                state = .sizeLine
+
+            case .trailers(var bytesRead, var lineLength, var sawCR):
+                let byte = chunk[index]
+                bytesRead += 1
+                if bytesRead > maxTrailerBytes {
+                    return .invalid(statusCode: 400, message: "Trailers HTTP excederam o limite permitido.")
+                }
+                index = chunk.index(after: index)
+
+                if sawCR {
+                    guard byte == 0x0A else {
+                        return .invalid(statusCode: 400, message: "Trailers HTTP inválidos.")
+                    }
+                    if lineLength == 0 {
+                        state = .finished
+                        let result = decoded
+                        decoded = Data()
+                        return .complete(result)
+                    }
+                    state = .trailers(bytesRead: bytesRead, lineLength: 0, sawCR: false)
+                } else if byte == 0x0D {
+                    state = .trailers(bytesRead: bytesRead, lineLength: lineLength, sawCR: true)
+                } else {
+                    state = .trailers(bytesRead: bytesRead, lineLength: lineLength + 1, sawCR: false)
+                }
+
+            case .finished:
+                return .complete(decoded)
+            }
+        }
+
+        return .incomplete
+    }
+
+    private mutating func consumeSizeLine() -> FeedResult? {
+        guard let sizeLine = String(data: lineBuffer, encoding: .utf8) else {
+            return .invalid(statusCode: 400, message: "Linha de chunk HTTP inválida.")
+        }
+        lineBuffer.removeAll(keepingCapacity: true)
+
+        // Remove extensões opcionais de chunk após `;` (ex.: `4;ext=1`).
+        let sizeToken = sizeLine
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+
+        guard !sizeToken.isEmpty,
+              sizeToken.unicodeScalars.allSatisfy({
+                  ($0 >= "0" && $0 <= "9")
+                      || ($0 >= "a" && $0 <= "f")
+                      || ($0 >= "A" && $0 <= "F")
+              }),
+              let chunkSize = Int(sizeToken, radix: 16),
+              chunkSize >= 0 else {
+            return .invalid(statusCode: 400, message: "Tamanho de chunk HTTP inválido.")
+        }
+
+        if chunkSize == 0 {
+            state = .trailers(bytesRead: 0, lineLength: 0, sawCR: false)
+            return nil
+        }
+
+        if chunkSize > maxBodyBytes || decoded.count > maxBodyBytes - chunkSize {
+            return .invalid(statusCode: 413, message: "Áudio excede o limite de \(maxBodyBytes / (1024 * 1024)) MB.")
+        }
+
+        state = .chunkData(remaining: chunkSize)
+        return nil
+    }
+}
+
+/// Parser HTTP/1.1 incremental sem dependências externas.
+enum RemoteHTTPParser {
+    static let defaultMaxBodyBytes = 25 * 1024 * 1024
+    static let maxHeaderBytes = 64 * 1024
+    private static let maxChunkLineBytes = 1024
+    private static let headerSeparator = Data("\r\n\r\n".utf8)
+
+    /// Faz o parsing apenas do cabeçalho HTTP até `\r\n\r\n` para validar auth, rota e limites antes de buffar o body.
+    static func parseHead(_ buffer: Data, searchFromOffset: Int = 0) -> RemoteHTTPHeadParseResult {
+        let clampedOffset = max(0, min(searchFromOffset, buffer.count))
+        let searchStart = buffer.index(buffer.startIndex, offsetBy: clampedOffset)
+
+        guard let separatorRange = buffer.range(of: headerSeparator, options: [], in: searchStart..<buffer.endIndex) else {
             if buffer.count > maxHeaderBytes {
                 return .invalid(statusCode: 400, message: "Cabeçalho HTTP excedeu o limite permitido.")
             }
             return .incomplete
         }
 
-        let headerData = buffer.subdata(in: buffer.startIndex..<separatorRange.lowerBound)
-        guard let headerString = String(data: headerData, encoding: .utf8) else {
+        let headerLength = buffer.distance(from: buffer.startIndex, to: separatorRange.lowerBound)
+        if headerLength > maxHeaderBytes {
+            return .invalid(statusCode: 400, message: "Cabeçalho HTTP excedeu o limite permitido.")
+        }
+
+        let headerSlice = buffer[buffer.startIndex..<separatorRange.lowerBound]
+        guard let headerString = String(bytes: headerSlice, encoding: .utf8) else {
             return .invalid(statusCode: 400, message: "Cabeçalho HTTP inválido.")
         }
 
@@ -166,6 +364,8 @@ enum RemoteHTTPParser {
         let rawTarget = String(parts[1])
 
         var headers: [String: String] = [:]
+        var parsedContentLength: Int?
+
         for line in lines.dropFirst() {
             guard !line.isEmpty else { continue }
             guard let colon = line.firstIndex(of: ":") else {
@@ -175,15 +375,28 @@ enum RemoteHTTPParser {
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             if name == "transfer-encoding", let existing = headers[name], !existing.isEmpty {
                 headers[name] = "\(existing), \(value)"
+            } else if name == "content-length" {
+                guard !value.isEmpty,
+                      value.unicodeScalars.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                      let parsed = Int(value),
+                      parsed >= 0 else {
+                    return .invalid(statusCode: 400, message: "Content-Length inválido.")
+                }
+                if let previous = parsedContentLength, previous != parsed {
+                    return .invalid(statusCode: 400, message: "Content-Length conflitante.")
+                }
+                parsedContentLength = parsed
+                headers[name] = value
             } else {
                 headers[name] = value
             }
         }
 
-        let bodyStart = separatorRange.upperBound
-        let body: Data
-
+        let isChunked: Bool
         if let rawTransferEncoding = headers["transfer-encoding"] {
+            if parsedContentLength != nil {
+                return .invalid(statusCode: 400, message: "Cabeçalhos Transfer-Encoding e Content-Length conflitantes.")
+            }
             let codings = rawTransferEncoding
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
@@ -191,7 +404,51 @@ enum RemoteHTTPParser {
             guard codings == ["chunked"] else {
                 return .invalid(statusCode: 400, message: "Transfer-Encoding não suportado.")
             }
-            switch parseChunkedBody(buffer, from: bodyStart, maxBodyBytes: maxBodyBytes) {
+            isChunked = true
+        } else {
+            isChunked = false
+        }
+
+        let bodyStartOffset = buffer.distance(from: buffer.startIndex, to: separatorRange.upperBound)
+        let (path, queryItems) = splitTarget(rawTarget)
+        return .complete(
+            RemoteHTTPHead(
+                method: method,
+                path: path,
+                queryItems: queryItems,
+                headers: headers,
+                bodyStartOffset: bodyStartOffset,
+                isChunked: isChunked,
+                contentLength: isChunked ? nil : (parsedContentLength ?? 0)
+            )
+        )
+    }
+
+    static func parse(
+        _ buffer: Data,
+        maxBodyBytes: Int = defaultMaxBodyBytes
+    ) -> RemoteHTTPParseResult {
+        let head: RemoteHTTPHead
+        switch parseHead(buffer) {
+        case .incomplete:
+            return .incomplete
+        case .invalid(let statusCode, let message):
+            return .invalid(statusCode: statusCode, message: message)
+        case .complete(let parsedHead):
+            head = parsedHead
+        }
+
+        let bodyStart = buffer.index(buffer.startIndex, offsetBy: head.bodyStartOffset)
+        let bodySlice = buffer[bodyStart..<buffer.endIndex]
+        let body: Data
+
+        if head.isChunked {
+            var decoder = RemoteChunkedBodyDecoder(
+                maxBodyBytes: maxBodyBytes,
+                maxChunkLineBytes: maxChunkLineBytes,
+                maxTrailerBytes: maxHeaderBytes
+            )
+            switch decoder.feed(bodySlice) {
             case .incomplete:
                 return .incomplete
             case .invalid(let statusCode, let message):
@@ -200,119 +457,26 @@ enum RemoteHTTPParser {
                 body = decodedBody
             }
         } else {
-            let contentLength: Int
-            if let rawLength = headers["content-length"] {
-                guard let parsed = Int(rawLength), parsed >= 0 else {
-                    return .invalid(statusCode: 400, message: "Content-Length inválido.")
-                }
-                contentLength = parsed
-            } else {
-                contentLength = 0
-            }
-
+            let contentLength = head.contentLength ?? 0
             if contentLength > maxBodyBytes {
                 return .invalid(statusCode: 413, message: "Áudio excede o limite de \(maxBodyBytes / (1024 * 1024)) MB.")
             }
-
-            let availableBody = buffer.endIndex - bodyStart
-            guard availableBody >= contentLength else {
+            guard bodySlice.count >= contentLength else {
                 return .incomplete
             }
-
-            body = buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
+            let bodyEnd = buffer.index(bodyStart, offsetBy: contentLength)
+            body = Data(buffer[bodyStart..<bodyEnd])
         }
 
-        let (path, queryItems) = splitTarget(rawTarget)
         return .complete(
             RemoteHTTPRequest(
-                method: method,
-                path: path,
-                queryItems: queryItems,
-                headers: headers,
+                method: head.method,
+                path: head.path,
+                queryItems: head.queryItems,
+                headers: head.headers,
                 body: body
             )
         )
-    }
-
-    /// Decodifica incrementalmente corpo HTTP `Transfer-Encoding: chunked` conforme RFC 9112.
-    private static func parseChunkedBody(
-        _ buffer: Data,
-        from startIndex: Data.Index,
-        maxBodyBytes: Int
-    ) -> ChunkedBodyParseResult {
-        var cursor = startIndex
-        var decoded = Data()
-
-        while true {
-            guard let sizeLineRange = buffer.range(of: crlf, options: [], in: cursor..<buffer.endIndex) else {
-                if buffer.endIndex - cursor > maxChunkLineBytes {
-                    return .invalid(statusCode: 400, message: "Linha de tamanho de chunk HTTP excedeu o limite.")
-                }
-                return .incomplete
-            }
-
-            let sizeLineData = buffer.subdata(in: cursor..<sizeLineRange.lowerBound)
-            guard let sizeLine = String(data: sizeLineData, encoding: .utf8) else {
-                return .invalid(statusCode: 400, message: "Linha de chunk HTTP inválida.")
-            }
-
-            // Remove extensões opcionais de chunk após `;` (ex.: `4;ext=1`).
-            let sizeToken = sizeLine
-                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
-                .first?
-                .trimmingCharacters(in: .whitespaces) ?? ""
-
-            guard !sizeToken.isEmpty,
-                  sizeToken.unicodeScalars.allSatisfy({
-                      ($0 >= "0" && $0 <= "9")
-                          || ($0 >= "a" && $0 <= "f")
-                          || ($0 >= "A" && $0 <= "F")
-                  }),
-                  let chunkSize = Int(sizeToken, radix: 16),
-                  chunkSize >= 0 else {
-                return .invalid(statusCode: 400, message: "Tamanho de chunk HTTP inválido.")
-            }
-
-            cursor = sizeLineRange.upperBound
-
-            if chunkSize == 0 {
-                // Consome eventuais trailer headers até a linha vazia terminadora (`\r\n`).
-                var trailerBytes = 0
-                while true {
-                    guard let trailerRange = buffer.range(of: crlf, options: [], in: cursor..<buffer.endIndex) else {
-                        if trailerBytes + (buffer.endIndex - cursor) > maxHeaderBytes {
-                            return .invalid(statusCode: 400, message: "Trailers HTTP excederam o limite permitido.")
-                        }
-                        return .incomplete
-                    }
-                    let lineLength = trailerRange.lowerBound - cursor
-                    trailerBytes += lineLength + 2
-                    if trailerBytes > maxHeaderBytes {
-                        return .invalid(statusCode: 400, message: "Trailers HTTP excederam o limite permitido.")
-                    }
-                    cursor = trailerRange.upperBound
-                    if lineLength == 0 {
-                        return .complete(decoded)
-                    }
-                }
-            }
-
-            if chunkSize > maxBodyBytes || decoded.count > maxBodyBytes - chunkSize {
-                return .invalid(statusCode: 413, message: "Áudio excede o limite de \(maxBodyBytes / (1024 * 1024)) MB.")
-            }
-
-            guard buffer.endIndex - cursor >= chunkSize + 2 else {
-                return .incomplete
-            }
-
-            let dataEnd = cursor + chunkSize
-            guard buffer[dataEnd] == 0x0D, buffer[dataEnd + 1] == 0x0A else {
-                return .invalid(statusCode: 400, message: "Delimitador de chunk HTTP inválido.")
-            }
-
-            decoded.append(buffer[cursor..<dataEnd])
-            cursor = dataEnd + 2
-        }
     }
 
     private static func splitTarget(_ target: String) -> (String, [String: String]) {

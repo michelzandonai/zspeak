@@ -193,42 +193,46 @@ private final class RemoteConnectionCounter: @unchecked Sendable {
     }
 }
 
-/// Armazenamento abstrato do token Bearer do Remote Bridge (Keychain em produção, memória em testes).
+/// Armazenamento abstrato do token Bearer e tokens por dispositivo do Remote Bridge
+/// (Keychain em produção, memória em testes).
 protocol RemoteBridgeTokenStorageProtocol: Sendable {
     func readToken() -> String?
     @discardableResult
     func saveToken(_ token: String) -> Bool
     func clearToken()
+    func readDeviceTokens() -> [String: String]
+    @discardableResult
+    func saveDeviceTokens(_ tokens: [String: String]) -> Bool
 }
 
-/// Armazena o token Bearer do Remote Bridge no Keychain do macOS.
+extension RemoteBridgeTokenStorageProtocol {
+    func readDeviceTokens() -> [String: String] { [:] }
+    @discardableResult
+    func saveDeviceTokens(_ tokens: [String: String]) -> Bool { true }
+}
+
+/// Armazena o token Bearer legado e os tokens revogáveis por dispositivo no Keychain do macOS.
 final class KeychainRemoteBridgeTokenStorage: RemoteBridgeTokenStorageProtocol, @unchecked Sendable {
     static let defaultService = "com.zspeak.app.remoteBridge"
     static let defaultAccount = "authToken"
+    static let defaultDeviceTokensAccount = "deviceTokens"
 
     private let service: String
     private let account: String
+    private let deviceTokensAccount: String
 
     init(
         service: String = KeychainRemoteBridgeTokenStorage.defaultService,
-        account: String = KeychainRemoteBridgeTokenStorage.defaultAccount
+        account: String = KeychainRemoteBridgeTokenStorage.defaultAccount,
+        deviceTokensAccount: String = KeychainRemoteBridgeTokenStorage.defaultDeviceTokensAccount
     ) {
         self.service = service
         self.account = account
+        self.deviceTokensAccount = deviceTokensAccount
     }
 
     func readToken() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess,
-              let data = result as? Data,
+        guard let data = readData(forAccount: account),
               let token = String(data: data, encoding: .utf8),
               !token.isEmpty else {
             return nil
@@ -238,11 +242,52 @@ final class KeychainRemoteBridgeTokenStorage: RemoteBridgeTokenStorageProtocol, 
 
     @discardableResult
     func saveToken(_ token: String) -> Bool {
-        let data = Data(token.utf8)
+        saveData(Data(token.utf8), forAccount: account)
+    }
+
+    func clearToken() {
+        deleteData(forAccount: account)
+    }
+
+    func readDeviceTokens() -> [String: String] {
+        guard let data = readData(forAccount: deviceTokensAccount),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    @discardableResult
+    func saveDeviceTokens(_ tokens: [String: String]) -> Bool {
+        if tokens.isEmpty {
+            let status = deleteData(forAccount: deviceTokensAccount)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        guard let data = try? JSONEncoder().encode(tokens) else { return false }
+        return saveData(data, forAccount: deviceTokensAccount)
+    }
+
+    private func readData(forAccount targetAccount: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: targetAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return data
+    }
+
+    private func saveData(_ data: Data, forAccount targetAccount: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: targetAccount,
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -261,23 +306,26 @@ final class KeychainRemoteBridgeTokenStorage: RemoteBridgeTokenStorageProtocol, 
         return false
     }
 
-    func clearToken() {
+    @discardableResult
+    private func deleteData(forAccount targetAccount: String) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: targetAccount,
         ]
-        SecItemDelete(query as CFDictionary)
+        return SecItemDelete(query as CFDictionary)
     }
 }
 
-/// Armazenamento em memória do token Bearer para testes isolados sem tocar o Keychain do usuário.
+/// Armazenamento em memória do token Bearer e tokens por dispositivo para testes isolados.
 final class InMemoryRemoteBridgeTokenStorage: RemoteBridgeTokenStorageProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var token: String?
+    private var deviceTokens: [String: String] = [:]
 
-    init(initialToken: String? = nil) {
+    init(initialToken: String? = nil, initialDeviceTokens: [String: String] = [:]) {
         self.token = initialToken
+        self.deviceTokens = initialDeviceTokens
     }
 
     func readToken() -> String? {
@@ -299,20 +347,274 @@ final class InMemoryRemoteBridgeTokenStorage: RemoteBridgeTokenStorageProtocol, 
         self.token = nil
         lock.unlock()
     }
+
+    func readDeviceTokens() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return deviceTokens
+    }
+
+    @discardableResult
+    func saveDeviceTokens(_ tokens: [String: String]) -> Bool {
+        lock.lock()
+        self.deviceTokens = tokens
+        lock.unlock()
+        return true
+    }
 }
 
-/// Coordena ciclo de vida único por conexão TCP (resposta única, cancelamento de timeout/long-poll e liberação de slot).
+/// Contexto autenticado já validado na etapa de cabeçalho (antes de buffar o body).
+private struct RemoteValidatedAuthContext: Sendable {
+    let clientKey: String
+    let authenticatedDeviceID: String?
+    let usedLegacyToken: Bool
+}
+
+/// Resultado da validação antecipada de cabeçalho HTTP na fila de rede.
+private enum RemoteHeaderValidationOutcome: Sendable {
+    case proceed(auth: RemoteValidatedAuthContext, maxBodyBytes: Int, requiresUploadSlot: Bool)
+    case reject(response: RemoteHTTPResponse, blockedIncremented: Bool)
+}
+
+/// Estado thread-safe de segurança para validar auth, rota e Content-Length antes de buffar o body.
+private final class RemoteBridgeSecurityState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var legacyToken: String
+    private var deviceTokens: [String: String]
+    private var revokedDeviceIDs: Set<String>
+    private var bindScope: RemoteBindScope
+    private let authRateLimiter: RemoteAuthRateLimiter
+    private var blockedAttempts: Int = 0
+
+    init(
+        legacyToken: String,
+        deviceTokens: [String: String],
+        revokedDeviceIDs: Set<String>,
+        bindScope: RemoteBindScope,
+        authRateLimiter: RemoteAuthRateLimiter
+    ) {
+        self.legacyToken = legacyToken
+        self.deviceTokens = deviceTokens
+        self.revokedDeviceIDs = revokedDeviceIDs
+        self.bindScope = bindScope
+        self.authRateLimiter = authRateLimiter
+    }
+
+    func update(
+        legacyToken: String? = nil,
+        deviceTokens: [String: String]? = nil,
+        revokedDeviceIDs: Set<String>? = nil,
+        bindScope: RemoteBindScope? = nil
+    ) {
+        lock.lock()
+        if let legacyToken { self.legacyToken = legacyToken }
+        if let deviceTokens { self.deviceTokens = deviceTokens }
+        if let revokedDeviceIDs { self.revokedDeviceIDs = revokedDeviceIDs }
+        if let bindScope { self.bindScope = bindScope }
+        lock.unlock()
+    }
+
+    func currentBlockedAttemptsCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return blockedAttempts
+    }
+
+    func validate(
+        head: RemoteHTTPHead,
+        socketKey: String,
+        allowedMethodsByPath: [String: [String]],
+        maxControlBodyBytes: Int
+    ) -> RemoteHeaderValidationOutcome {
+        lock.lock()
+        let currentLegacy = legacyToken
+        let currentDeviceTokens = deviceTokens
+        let currentRevoked = revokedDeviceIDs
+        let currentScope = bindScope
+        lock.unlock()
+
+        let clientKey = resolveClientKey(socketKey: socketKey, headers: head.headers, bindScope: currentScope)
+
+        if let retryAfter = authRateLimiter.retryAfterSeconds(for: clientKey) {
+            incrementBlockedAttempts()
+            return .reject(
+                response: .error(
+                    "Muitas tentativas inválidas. Aguarde \(retryAfter)s.",
+                    statusCode: 429,
+                    additionalHeaders: ["Retry-After": "\(retryAfter)"]
+                ),
+                blockedIncremented: true
+            )
+        }
+
+        let bearer = RemoteTokenAuth.extractBearerToken(from: head.headers)
+        var matchedDeviceID: String?
+        var matchesLegacy = false
+        if let bearer {
+            // Compara todos os tokens em tempo constante sem early-exit.
+            for (deviceID, token) in currentDeviceTokens {
+                if RemoteTokenAuth.constantTimeEquals(bearer, token) {
+                    matchedDeviceID = deviceID
+                }
+            }
+            matchesLegacy = RemoteTokenAuth.constantTimeEquals(bearer, currentLegacy)
+        }
+
+        let authContext: RemoteValidatedAuthContext
+        if let matchedDeviceID, !currentRevoked.contains(matchedDeviceID) {
+            authRateLimiter.recordSuccess(for: clientKey)
+            authContext = RemoteValidatedAuthContext(
+                clientKey: clientKey,
+                authenticatedDeviceID: matchedDeviceID,
+                usedLegacyToken: false
+            )
+        } else if matchesLegacy {
+            if let headerDeviceID = RemoteHeaderSanitizer.sanitize(head.headers["x-device-id"], maxLength: 64),
+               currentRevoked.contains(headerDeviceID) {
+                incrementBlockedAttempts()
+                if let lockout = authRateLimiter.recordFailure(for: clientKey) {
+                    return .reject(
+                        response: .error(
+                            "Muitas tentativas inválidas. Aguarde \(lockout)s.",
+                            statusCode: 429,
+                            additionalHeaders: ["Retry-After": "\(lockout)"]
+                        ),
+                        blockedIncremented: true
+                    )
+                }
+                return .reject(
+                    response: .error("Dispositivo revogado. Pareie novamente.", statusCode: 401),
+                    blockedIncremented: true
+                )
+            }
+            authRateLimiter.recordSuccess(for: clientKey)
+            authContext = RemoteValidatedAuthContext(
+                clientKey: clientKey,
+                authenticatedDeviceID: nil,
+                usedLegacyToken: true
+            )
+        } else {
+            incrementBlockedAttempts()
+            if let lockout = authRateLimiter.recordFailure(for: clientKey) {
+                return .reject(
+                    response: .error(
+                        "Muitas tentativas inválidas. Aguarde \(lockout)s.",
+                        statusCode: 429,
+                        additionalHeaders: ["Retry-After": "\(lockout)"]
+                    ),
+                    blockedIncremented: true
+                )
+            }
+            return .reject(
+                response: .error("Token inválido ou ausente.", statusCode: 401),
+                blockedIncremented: true
+            )
+        }
+
+        guard let allowedMethods = allowedMethodsByPath[head.path] else {
+            return .reject(response: .error("Endpoint não encontrado.", statusCode: 404), blockedIncremented: false)
+        }
+
+        guard allowedMethods.contains(head.method) else {
+            return .reject(
+                response: .error(
+                    "Método não permitido.",
+                    statusCode: 405,
+                    additionalHeaders: ["Allow": allowedMethods.joined(separator: ", ")]
+                ),
+                blockedIncremented: false
+            )
+        }
+
+        if head.method == "GET" {
+            if head.isChunked || (head.contentLength ?? 0) > 0 {
+                return .reject(
+                    response: .error("Requisições GET não aceitam corpo.", statusCode: 400),
+                    blockedIncremented: false
+                )
+            }
+            return .proceed(auth: authContext, maxBodyBytes: 0, requiresUploadSlot: false)
+        }
+
+        if head.path == "/v1/remote/command" || head.path == "/v1/remote/status" {
+            if let contentLength = head.contentLength, contentLength > maxControlBodyBytes {
+                return .reject(
+                    response: .error("Corpo da requisição excede o limite de controle.", statusCode: 413),
+                    blockedIncremented: false
+                )
+            }
+            return .proceed(auth: authContext, maxBodyBytes: maxControlBodyBytes, requiresUploadSlot: false)
+        }
+
+        if head.path == "/v1/transcribe" {
+            let maxUploadBytes = RemoteHTTPParser.defaultMaxBodyBytes
+            if let contentLength = head.contentLength, contentLength > maxUploadBytes {
+                return .reject(
+                    response: .error("Áudio excede o limite de \(maxUploadBytes / (1024 * 1024)) MB.", statusCode: 413),
+                    blockedIncremented: false
+                )
+            }
+            return .proceed(auth: authContext, maxBodyBytes: maxUploadBytes, requiresUploadSlot: true)
+        }
+
+        return .proceed(auth: authContext, maxBodyBytes: maxControlBodyBytes, requiresUploadSlot: false)
+    }
+
+    private func incrementBlockedAttempts() {
+        lock.lock()
+        blockedAttempts += 1
+        lock.unlock()
+    }
+
+    private func resolveClientKey(socketKey: String, headers: [String: String], bindScope: RemoteBindScope) -> String {
+        guard bindScope == .loopbackOnly else {
+            return socketKey
+        }
+        if let realIP = RemoteHeaderSanitizer.sanitize(headers["x-real-ip"], maxLength: 64) {
+            return realIP
+        }
+        if let forwarded = RemoteHeaderSanitizer.sanitize(headers["x-forwarded-for"], maxLength: 128),
+           let first = forwarded.split(separator: ",").first {
+            let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return socketKey
+    }
+}
+
+/// Estado mutável de leitura incremental por conexão TCP (acessado somente na `connectionQueue`).
+private final class RemoteReceiveState: @unchecked Sendable {
+    enum Phase {
+        case idle
+        case readingHeaders(buffer: Data, scannedOffset: Int)
+        case readingFixedBody(head: RemoteHTTPHead, auth: RemoteValidatedAuthContext, expectedLength: Int, body: Data)
+        case readingChunkedBody(head: RemoteHTTPHead, auth: RemoteValidatedAuthContext, decoder: RemoteChunkedBodyDecoder)
+    }
+
+    var phase: Phase = .readingHeaders(buffer: Data(), scannedOffset: 0)
+}
+
+/// Coordena ciclo de vida único por conexão TCP (resposta única, cancelamento de timeout/long-poll e liberação de slots).
 private final class RemoteConnectionLifecycle: @unchecked Sendable {
     private let lock = NSLock()
     private var responded = false
     private var closed = false
     private var slotReleased = false
+    private var uploadSlotHeld = false
     private var readTimeoutTask: Task<Void, Never>?
     private var requestTask: Task<Void, Never>?
     private let counter: RemoteConnectionCounter
+    private let uploadCounter: RemoteConnectionCounter
 
-    init(counter: RemoteConnectionCounter, slotAcquired: Bool) {
+    init(
+        counter: RemoteConnectionCounter,
+        uploadCounter: RemoteConnectionCounter,
+        slotAcquired: Bool
+    ) {
         self.counter = counter
+        self.uploadCounter = uploadCounter
         self.slotReleased = !slotAcquired
     }
 
@@ -320,6 +622,20 @@ private final class RemoteConnectionLifecycle: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return responded
+    }
+
+    func markUploadSlotAcquired() {
+        var releaseImmediately = false
+        lock.lock()
+        if closed {
+            releaseImmediately = true
+        } else {
+            uploadSlotHeld = true
+        }
+        lock.unlock()
+        if releaseImmediately {
+            uploadCounter.release()
+        }
     }
 
     func setReadTimeoutTask(_ task: Task<Void, Never>) {
@@ -389,6 +705,8 @@ private final class RemoteConnectionLifecycle: @unchecked Sendable {
         closed = true
         let shouldRelease = !slotReleased
         slotReleased = true
+        let shouldReleaseUpload = uploadSlotHeld
+        uploadSlotHeld = false
         let readTask = readTimeoutTask
         let reqTask = requestTask
         readTimeoutTask = nil
@@ -396,6 +714,9 @@ private final class RemoteConnectionLifecycle: @unchecked Sendable {
         lock.unlock()
         readTask?.cancel()
         reqTask?.cancel()
+        if shouldReleaseUpload {
+            uploadCounter.release()
+        }
         if shouldRelease {
             counter.release()
         }
@@ -408,6 +729,7 @@ private final class RemoteConnectionLifecycle: @unchecked Sendable {
 final class RemoteBridgeServer {
 
     static let defaultPort: UInt16 = 48731
+    static let defaultMaxConcurrentUploads = 4
     /// Tempo máximo de inatividade para remover automaticamente dispositivos fantasma (`transcriptionCount == 0`).
     static let ghostDeviceMaxAgeSeconds: TimeInterval = 24 * 60 * 60
     /// Intervalo mínimo entre gravações de `lastSeenAt` no `UserDefaults` quando não há mudança estrutural.
@@ -418,6 +740,7 @@ final class RemoteBridgeServer {
         static let port = "remoteBridge.port"
         static let token = "remoteBridge.token"
         static let devices = "remoteBridge.devices"
+        static let revokedDeviceIDs = "remoteBridge.revokedDeviceIDs"
         static let bindScope = "remoteBridge.bindScope"
         static let customExternalURL = "remoteBridge.customExternalURL"
     }
@@ -438,6 +761,10 @@ final class RemoteBridgeServer {
     var bindScope: RemoteBindScope {
         didSet {
             userDefaults.set(bindScope.rawValue, forKey: DefaultsKey.bindScope)
+            securityState.update(bindScope: bindScope)
+            if bindScope == .localNetwork {
+                logger.warning("Servidor remoto em modo Rede local/Tailscale opera em HTTP sem TLS; prefira Tailscale ou túnel VPS (HTTPS).")
+            }
             guard oldValue != bindScope else { return }
             if isEnabled {
                 stop()
@@ -460,14 +787,28 @@ final class RemoteBridgeServer {
     private(set) var isRunning = false
     private(set) var activePort: UInt16 = RemoteBridgeServer.defaultPort
     private(set) var lastError: String?
+    /// Erro explícito quando a gravação do token no armazenamento seguro (Keychain) retorna `false`.
+    private(set) var tokenPersistenceError: String?
     private(set) var isCompanionConnected = false
     private(set) var companionState: String = "offline"
     private(set) var lastRemoteTranscriptionAt: Date?
     private(set) var lastRemoteProcessingMs: Int?
     private(set) var lastRemoteSourceApp: String?
     private(set) var connectedDevices: [RemoteDeviceInfo] = []
+    private(set) var revokedDeviceIDs: Set<String> = []
     private(set) var blockedAttemptsCount: Int = 0
     private(set) var authToken: String
+
+    /// Indica exposição HTTP sem TLS em rede local (Wi-Fi/LAN).
+    var isPlaintextLANExposureActive: Bool {
+        bindScope == .localNetwork
+    }
+
+    /// Aviso explícito de segurança quando o servidor aceita conexões HTTP sem TLS na LAN.
+    var transportSecurityWarning: String? {
+        guard bindScope == .localNetwork else { return nil }
+        return "Modo Rede local / Tailscale usa HTTP sem TLS na rede local. Prefira Tailscale ou Túnel VPS (HTTPS) para proteger áudio, histórico e tokens Bearer."
+    }
 
     /// Quantidade de dispositivos registrados que nunca concluíram transcrição.
     var ghostDevicesCount: Int {
@@ -504,9 +845,12 @@ final class RemoteBridgeServer {
     private let tokenStorage: any RemoteBridgeTokenStorageProtocol
     private let deviceSaveMinInterval: TimeInterval
     private let maxConcurrentConnections: Int
+    private let maxConcurrentUploads: Int
     private let requestReadTimeoutSeconds: TimeInterval
-    private let authRateLimiter: RemoteAuthRateLimiter
     private let connectionCounter = RemoteConnectionCounter()
+    private let uploadCounter = RemoteConnectionCounter()
+    private let securityState: RemoteBridgeSecurityState
+    private var deviceTokens: [String: String] = [:]
     var transcribeSamples: @MainActor ([Float], String) async throws -> RemoteTranscriptionOutcome
     var transcribeDeviceSamples: (@MainActor ([Float], String, RemoteRequestDevice) async throws -> RemoteTranscriptionOutcome)?
     var transcribePreviewSamples: (@MainActor ([Float]) async throws -> RemoteTranscriptionOutcome)?
@@ -527,6 +871,7 @@ final class RemoteBridgeServer {
         tokenStorage: (any RemoteBridgeTokenStorageProtocol)? = nil,
         deviceSaveMinInterval: TimeInterval = RemoteBridgeServer.defaultDeviceSaveMinIntervalSeconds,
         maxConcurrentConnections: Int = 32,
+        maxConcurrentUploads: Int = RemoteBridgeServer.defaultMaxConcurrentUploads,
         requestReadTimeoutSeconds: TimeInterval = 15,
         authRateLimiter: RemoteAuthRateLimiter = RemoteAuthRateLimiter(),
         transcribeSamples: @escaping @MainActor ([Float], String) async throws -> RemoteTranscriptionOutcome = { _, _ in
@@ -542,17 +887,19 @@ final class RemoteBridgeServer {
         }
     ) {
         self.userDefaults = userDefaults
+        let resolvedTokenStorage: any RemoteBridgeTokenStorageProtocol
         if let tokenStorage {
-            self.tokenStorage = tokenStorage
+            resolvedTokenStorage = tokenStorage
         } else if userDefaults === UserDefaults.standard && !Self.isRunningUnderUnitTests {
-            self.tokenStorage = KeychainRemoteBridgeTokenStorage()
+            resolvedTokenStorage = KeychainRemoteBridgeTokenStorage()
         } else {
-            self.tokenStorage = InMemoryRemoteBridgeTokenStorage()
+            resolvedTokenStorage = InMemoryRemoteBridgeTokenStorage()
         }
+        self.tokenStorage = resolvedTokenStorage
         self.deviceSaveMinInterval = max(0, deviceSaveMinInterval)
         self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.maxConcurrentUploads = max(1, maxConcurrentUploads)
         self.requestReadTimeoutSeconds = max(0.1, requestReadTimeoutSeconds)
-        self.authRateLimiter = authRateLimiter
         self.transcribeSamples = transcribeSamples
         self.statusProvider = statusProvider
 
@@ -569,6 +916,13 @@ final class RemoteBridgeServer {
         }
         self.connectedDevices = loadedDevices
 
+        let loadedRevoked = Set(userDefaults.stringArray(forKey: DefaultsKey.revokedDeviceIDs) ?? [])
+        self.revokedDeviceIDs = loadedRevoked
+
+        let loadedDeviceTokens = resolvedTokenStorage.readDeviceTokens()
+            .filter { !loadedRevoked.contains($0.key) && !$0.value.isEmpty }
+        self.deviceTokens = loadedDeviceTokens
+
         if userDefaults.object(forKey: DefaultsKey.enabled) != nil {
             self.isEnabled = userDefaults.bool(forKey: DefaultsKey.enabled)
         } else {
@@ -577,12 +931,14 @@ final class RemoteBridgeServer {
             self.isEnabled = hasExistingSetup
         }
 
+        let resolvedBindScope: RemoteBindScope
         if let rawScope = userDefaults.string(forKey: DefaultsKey.bindScope),
            let parsedScope = RemoteBindScope(rawValue: rawScope) {
-            self.bindScope = parsedScope
+            resolvedBindScope = parsedScope
         } else {
-            self.bindScope = .loopbackOnly
+            resolvedBindScope = .loopbackOnly
         }
+        self.bindScope = resolvedBindScope
 
         let storedPort = userDefaults.integer(forKey: DefaultsKey.port)
         if storedPort > 0 && storedPort <= Int(UInt16.max) {
@@ -592,24 +948,42 @@ final class RemoteBridgeServer {
         }
 
         // Migração transparente do token de UserDefaults (texto puro) para o Keychain.
-        let keychainToken = self.tokenStorage.readToken()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keychainToken = resolvedTokenStorage.readToken()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let legacyDefaultsToken = userDefaults.string(forKey: DefaultsKey.token)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedToken: String
+        var initialSaveError: String?
 
         if let existing = keychainToken, !existing.isEmpty {
-            self.authToken = existing
+            resolvedToken = existing
             if userDefaults.object(forKey: DefaultsKey.token) != nil {
                 userDefaults.removeObject(forKey: DefaultsKey.token)
             }
         } else if let legacy = legacyDefaultsToken, !legacy.isEmpty {
-            self.authToken = legacy
-            if self.tokenStorage.saveToken(legacy) {
+            resolvedToken = legacy
+            if resolvedTokenStorage.saveToken(legacy) {
                 userDefaults.removeObject(forKey: DefaultsKey.token)
+            } else {
+                initialSaveError = "Não foi possível salvar o token remoto no Keychain durante a migração. A cópia legada foi mantida temporariamente."
             }
         } else {
             let generated = Self.generateToken()
-            _ = self.tokenStorage.saveToken(generated)
+            if !resolvedTokenStorage.saveToken(generated) {
+                initialSaveError = "Não foi possível salvar o token de acesso no Keychain. O pareamento pode mudar após reiniciar o app."
+            }
             userDefaults.removeObject(forKey: DefaultsKey.token)
-            self.authToken = generated
+            resolvedToken = generated
+        }
+        self.authToken = resolvedToken
+        self.securityState = RemoteBridgeSecurityState(
+            legacyToken: resolvedToken,
+            deviceTokens: loadedDeviceTokens,
+            revokedDeviceIDs: loadedRevoked,
+            bindScope: resolvedBindScope,
+            authRateLimiter: authRateLimiter
+        )
+
+        if let initialSaveError {
+            handleTokenSaveFailure(initialSaveError)
         }
 
         // Limpa automaticamente entradas fantasma (count == 0) inativas há mais de 24h.
@@ -704,6 +1078,10 @@ final class RemoteBridgeServer {
             self?.handleConnection(connection)
         }
 
+        if bindScope == .localNetwork {
+            logger.warning("Servidor remoto iniciado em Rede local/Tailscale (HTTP sem TLS). Prefira Tailscale ou túnel VPS (HTTPS).")
+        }
+
         self.listener = nwListener
         nwListener.start(queue: queue)
         startStatusMonitor()
@@ -739,11 +1117,71 @@ final class RemoteBridgeServer {
         }
     }
 
-    func regenerateToken() {
+    func regenerateToken(revokeDeviceTokens: Bool = false) {
         let fresh = Self.generateToken()
-        _ = tokenStorage.saveToken(fresh)
+        let legacySaved = tokenStorage.saveToken(fresh)
         userDefaults.removeObject(forKey: DefaultsKey.token)
         authToken = fresh
+        revokedDeviceIDs.removeAll()
+        userDefaults.removeObject(forKey: DefaultsKey.revokedDeviceIDs)
+
+        var deviceTokensSaved = true
+        if revokeDeviceTokens {
+            deviceTokens.removeAll()
+            deviceTokensSaved = tokenStorage.saveDeviceTokens(deviceTokens)
+        }
+        securityState.update(
+            legacyToken: fresh,
+            deviceTokens: revokeDeviceTokens ? deviceTokens : nil,
+            revokedDeviceIDs: revokedDeviceIDs
+        )
+        if !legacySaved || !deviceTokensSaved {
+            handleTokenSaveFailure("Não foi possível salvar o novo token de acesso no Keychain. O pareamento pode mudar após reiniciar o app.")
+        } else {
+            clearTokenPersistenceErrorIfSet()
+        }
+    }
+
+    /// Emite um token revogável exclusivo para um dispositivo, preservando compatibilidade com o token legado.
+    @discardableResult
+    func issueDeviceToken(for deviceId: String) -> String {
+        let sanitizedID = RemoteHeaderSanitizer.sanitize(deviceId, maxLength: 64) ?? deviceId
+        let token = Self.generateToken()
+        deviceTokens[sanitizedID] = token
+        revokedDeviceIDs.remove(sanitizedID)
+        userDefaults.set(Array(revokedDeviceIDs).sorted(), forKey: DefaultsKey.revokedDeviceIDs)
+        let saved = tokenStorage.saveDeviceTokens(deviceTokens)
+        securityState.update(deviceTokens: deviceTokens, revokedDeviceIDs: revokedDeviceIDs)
+        if !saved {
+            handleTokenSaveFailure("Não foi possível salvar o token do dispositivo no Keychain. O pareamento pode mudar após reiniciar o app.")
+        } else {
+            clearTokenPersistenceErrorIfSet()
+        }
+        return token
+    }
+
+    /// Consulta o token exclusivo atualmente emitido para `deviceId`, se existir.
+    func deviceToken(for deviceId: String) -> String? {
+        let sanitizedID = RemoteHeaderSanitizer.sanitize(deviceId, maxLength: 64) ?? deviceId
+        return deviceTokens[sanitizedID]
+    }
+
+    /// Revoga o token individual de um dispositivo e bloqueia seu `X-Device-Id` mesmo no token legado.
+    func revokeDeviceToken(for deviceId: String) {
+        let sanitizedID = RemoteHeaderSanitizer.sanitize(deviceId, maxLength: 64) ?? deviceId
+        let hadToken = deviceTokens.removeValue(forKey: sanitizedID) != nil
+        revokedDeviceIDs.insert(sanitizedID)
+        userDefaults.set(Array(revokedDeviceIDs).sorted(), forKey: DefaultsKey.revokedDeviceIDs)
+        var saved = true
+        if hadToken {
+            saved = tokenStorage.saveDeviceTokens(deviceTokens)
+        }
+        securityState.update(deviceTokens: deviceTokens, revokedDeviceIDs: revokedDeviceIDs)
+        if !saved {
+            handleTokenSaveFailure("Não foi possível atualizar a revogação de tokens no Keychain.")
+        } else if hadToken {
+            clearTokenPersistenceErrorIfSet()
+        }
     }
 
     func removeDevice(id: String) {
@@ -751,6 +1189,30 @@ final class RemoteBridgeServer {
         connectedDevices.removeAll { $0.id == id }
         if connectedDevices.count != before {
             persistDevicesImmediately()
+        }
+        revokeDeviceToken(for: id)
+    }
+
+    private func handleTokenSaveFailure(_ message: String) {
+        logger.error("\(message, privacy: .public)")
+        tokenPersistenceError = message
+        if lastError == nil {
+            lastError = message
+        }
+    }
+
+    private func clearTokenPersistenceErrorIfSet() {
+        guard let previous = tokenPersistenceError else { return }
+        tokenPersistenceError = nil
+        if lastError == previous {
+            lastError = nil
+        }
+    }
+
+    private func syncBlockedAttemptsCount() {
+        let latest = securityState.currentBlockedAttemptsCount()
+        if blockedAttemptsCount != latest {
+            blockedAttemptsCount = latest
         }
     }
 
@@ -790,17 +1252,25 @@ final class RemoteBridgeServer {
             || RemoteHeaderSanitizer.sanitize(request.headers["x-device-platform"]) != nil
     }
 
-    private func extractDevice(from request: RemoteHTTPRequest) -> RemoteRequestDevice {
+    private func extractDevice(
+        from request: RemoteHTTPRequest,
+        authenticatedDeviceID: String? = nil
+    ) -> RemoteRequestDevice {
         let rawName = RemoteHeaderSanitizer.sanitize(request.headers["x-device-name"], maxLength: 64)
         let rawPlatform = RemoteHeaderSanitizer.sanitize(request.headers["x-device-platform"], maxLength: 32)
         let rawID = RemoteHeaderSanitizer.sanitize(request.headers["x-device-id"], maxLength: 64)
         let sourceApp = RemoteHeaderSanitizer.sanitize(request.headers["x-source-app"], maxLength: 64)
 
-        let name = rawName ?? rawPlatform ?? sourceApp ?? "Dispositivo móvel"
+        let existing = authenticatedDeviceID.flatMap { id in
+            connectedDevices.first { $0.id == id }
+        }
+        let name = rawName ?? existing?.name ?? rawPlatform ?? sourceApp ?? "Dispositivo móvel"
 
         let platform: String
         if let rawPlatform {
             platform = rawPlatform
+        } else if let existingPlatform = existing?.platform {
+            platform = existingPlatform
         } else if name.localizedCaseInsensitiveContains("iphone") || name.localizedCaseInsensitiveContains("ipad") {
             platform = "iOS"
         } else if name.localizedCaseInsensitiveContains("pixel") || name.localizedCaseInsensitiveContains("android") {
@@ -809,7 +1279,8 @@ final class RemoteBridgeServer {
             platform = "Mobile"
         }
 
-        let id = rawID ?? "\(platform.lowercased()):\(name.lowercased())"
+        // Quando autenticado por token exclusivo, impede falsificar outro `X-Device-Id`.
+        let id = authenticatedDeviceID ?? rawID ?? "\(platform.lowercased()):\(name.lowercased())"
         return RemoteRequestDevice(id: id, name: name, platform: platform)
     }
 
@@ -923,6 +1394,20 @@ final class RemoteBridgeServer {
     }
 
     func pairingURL(baseURL: String, masked: Bool = false) -> String {
+        buildPairingURL(baseURL: baseURL, token: authToken, masked: masked)
+    }
+
+    /// Gera URL de pareamento com token exclusivo e revogável para o dispositivo informado.
+    func pairingURL(baseURL: String, deviceId: String, masked: Bool = false) -> String {
+        if masked {
+            return buildPairingURL(baseURL: baseURL, token: "", masked: true)
+        }
+        let sanitizedID = RemoteHeaderSanitizer.sanitize(deviceId, maxLength: 64) ?? deviceId
+        let token = deviceTokens[sanitizedID] ?? issueDeviceToken(for: sanitizedID)
+        return buildPairingURL(baseURL: baseURL, token: token, masked: false)
+    }
+
+    private func buildPairingURL(baseURL: String, token: String, masked: Bool) -> String {
         if masked {
             var components = URLComponents()
             components.scheme = "zspeak"
@@ -938,9 +1423,9 @@ final class RemoteBridgeServer {
         components.host = "pair"
         components.queryItems = [
             URLQueryItem(name: "url", value: baseURL),
-            URLQueryItem(name: "token", value: authToken),
+            URLQueryItem(name: "token", value: token),
         ]
-        return components.string ?? "zspeak://pair?url=\(baseURL)&token=\(authToken)"
+        return components.string ?? "zspeak://pair?url=\(baseURL)&token=\(token)"
     }
 
     // MARK: - Monitoramento de status para UI (orientado a eventos via AsyncStream)
@@ -978,7 +1463,11 @@ final class RemoteBridgeServer {
 
     private nonisolated func handleConnection(_ connection: NWConnection) {
         let acquired = connectionCounter.tryAcquire(limit: maxConcurrentConnections)
-        let lifecycle = RemoteConnectionLifecycle(counter: connectionCounter, slotAcquired: acquired)
+        let lifecycle = RemoteConnectionLifecycle(
+            counter: connectionCounter,
+            uploadCounter: uploadCounter,
+            slotAcquired: acquired
+        )
 
         connection.stateUpdateHandler = { state in
             switch state {
@@ -1010,16 +1499,30 @@ final class RemoteBridgeServer {
         lifecycle.setReadTimeoutTask(timeoutTask)
 
         let socketKey = Self.socketHostIP(from: connection.endpoint)
-        receiveLoop(connection: connection, buffer: Data(), lifecycle: lifecycle, socketKey: socketKey)
+        let receiveState = RemoteReceiveState()
+        receiveLoop(connection: connection, state: receiveState, lifecycle: lifecycle, socketKey: socketKey)
     }
 
     private nonisolated func receiveLoop(
         connection: NWConnection,
-        buffer: Data,
+        state: RemoteReceiveState,
         lifecycle: RemoteConnectionLifecycle,
         socketKey: String
     ) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
+        let maxReadLength: Int
+        switch state.phase {
+        case .idle:
+            return
+        case .readingHeaders:
+            maxReadLength = RemoteHTTPParser.maxHeaderBytes + 1
+        case .readingFixedBody(_, _, let expectedLength, let body):
+            let remaining = max(1, expectedLength - body.count)
+            maxReadLength = min(256 * 1024, remaining)
+        case .readingChunkedBody:
+            maxReadLength = 256 * 1024
+        }
+
+        connection.receive(minimumIncompleteLength: 1, maximumLength: maxReadLength) { [weak self] data, _, isComplete, error in
             guard let self else {
                 lifecycle.releaseSlotIfNeeded()
                 connection.cancel()
@@ -1033,47 +1536,171 @@ final class RemoteBridgeServer {
                 return
             }
 
-            var updatedBuffer = buffer
-            if let data, !data.isEmpty {
-                updatedBuffer.append(data)
-            }
+            // Extrai a fase antes de mutar buffers para manter refcount=1 e evitar cópias CoW O(n²).
+            let currentPhase = state.phase
+            state.phase = .idle
 
-            switch RemoteHTTPParser.parse(updatedBuffer) {
-            case .complete(let request):
-                lifecycle.cancelReadTimeout()
-                let requestTask = Task { @MainActor [weak self] in
-                    let response: RemoteHTTPResponse
-                    if let self {
-                        let clientKey = self.resolveClientKey(socketKey: socketKey, headers: request.headers)
-                        response = await self.route(request, clientKey: clientKey)
+            switch currentPhase {
+            case .idle:
+                lifecycle.releaseSlotIfNeeded()
+                connection.cancel()
+
+            case .readingHeaders(var headerBuffer, let scannedOffset):
+                if let data, !data.isEmpty {
+                    headerBuffer.append(data)
+                }
+
+                switch RemoteHTTPParser.parseHead(headerBuffer, searchFromOffset: scannedOffset) {
+                case .incomplete:
+                    if isComplete {
+                        Self.sendAndClose(.error("Requisição HTTP incompleta.", statusCode: 400), on: connection, lifecycle: lifecycle)
                     } else {
-                        response = .error("Servidor indisponível.", statusCode: 503)
+                        let nextScanOffset = max(0, headerBuffer.count - 3)
+                        state.phase = .readingHeaders(buffer: headerBuffer, scannedOffset: nextScanOffset)
+                        self.receiveLoop(connection: connection, state: state, lifecycle: lifecycle, socketKey: socketKey)
                     }
-                    guard !Task.isCancelled else { return }
-                    Self.sendAndClose(response, on: connection, lifecycle: lifecycle)
-                }
-                lifecycle.setRequestTask(requestTask)
-                if Self.isLongPollPath(request.path) {
-                    Self.watchForClientDisconnect(on: connection, lifecycle: lifecycle)
-                }
 
-            case .invalid(let statusCode, let message):
-                Self.sendAndClose(.error(message, statusCode: statusCode), on: connection, lifecycle: lifecycle)
+                case .invalid(let statusCode, let message):
+                    Self.sendAndClose(.error(message, statusCode: statusCode), on: connection, lifecycle: lifecycle)
 
-            case .incomplete:
-                if isComplete {
-                    Self.sendAndClose(.error("Requisição HTTP incompleta.", statusCode: 400), on: connection, lifecycle: lifecycle)
-                } else if updatedBuffer.count > RemoteHTTPParser.defaultMaxBodyBytes + 64 * 1024 {
-                    Self.sendAndClose(.error("Payload excede o limite permitido.", statusCode: 413), on: connection, lifecycle: lifecycle)
-                } else {
-                    self.receiveLoop(
-                        connection: connection,
-                        buffer: updatedBuffer,
-                        lifecycle: lifecycle,
-                        socketKey: socketKey
+                case .complete(let head):
+                    // Valida Bearer, rate limit, rota, método e Content-Length ANTES de buffar o body.
+                    let validation = self.securityState.validate(
+                        head: head,
+                        socketKey: socketKey,
+                        allowedMethodsByPath: Self.allowedMethodsByPath,
+                        maxControlBodyBytes: Self.maxControlBodyBytes
                     )
+                    switch validation {
+                    case .reject(let response, let blockedIncremented):
+                        if blockedIncremented {
+                            Task { @MainActor [weak self] in
+                                self?.syncBlockedAttemptsCount()
+                            }
+                        }
+                        Self.sendAndClose(response, on: connection, lifecycle: lifecycle)
+
+                    case .proceed(let auth, let maxBodyBytes, let requiresUploadSlot):
+                        if requiresUploadSlot {
+                            guard self.uploadCounter.tryAcquire(limit: self.maxConcurrentUploads) else {
+                                Self.sendAndClose(
+                                    .error("Muitos uploads simultâneos. Tente novamente.", statusCode: 503),
+                                    on: connection,
+                                    lifecycle: lifecycle
+                                )
+                                return
+                            }
+                            lifecycle.markUploadSlotAcquired()
+                        }
+
+                        let bodyStart = headerBuffer.index(headerBuffer.startIndex, offsetBy: head.bodyStartOffset)
+                        let initialBodySlice = headerBuffer[bodyStart..<headerBuffer.endIndex]
+
+                        if head.isChunked {
+                            var decoder = RemoteChunkedBodyDecoder(
+                                maxBodyBytes: maxBodyBytes,
+                                maxTrailerBytes: RemoteHTTPParser.maxHeaderBytes
+                            )
+                            switch decoder.feed(initialBodySlice) {
+                            case .complete(let decodedBody):
+                                self.dispatchRequest(head: head, body: decodedBody, auth: auth, connection: connection, lifecycle: lifecycle)
+                            case .invalid(let statusCode, let message):
+                                Self.sendAndClose(.error(message, statusCode: statusCode), on: connection, lifecycle: lifecycle)
+                            case .incomplete:
+                                if isComplete {
+                                    Self.sendAndClose(.error("Requisição HTTP incompleta.", statusCode: 400), on: connection, lifecycle: lifecycle)
+                                } else {
+                                    state.phase = .readingChunkedBody(head: head, auth: auth, decoder: decoder)
+                                    self.receiveLoop(connection: connection, state: state, lifecycle: lifecycle, socketKey: socketKey)
+                                }
+                            }
+                        } else {
+                            let expectedLength = head.contentLength ?? 0
+                            if expectedLength == 0 {
+                                self.dispatchRequest(head: head, body: Data(), auth: auth, connection: connection, lifecycle: lifecycle)
+                            } else if initialBodySlice.count >= expectedLength {
+                                let end = headerBuffer.index(bodyStart, offsetBy: expectedLength)
+                                let body = Data(headerBuffer[bodyStart..<end])
+                                self.dispatchRequest(head: head, body: body, auth: auth, connection: connection, lifecycle: lifecycle)
+                            } else if isComplete {
+                                Self.sendAndClose(.error("Requisição HTTP incompleta.", statusCode: 400), on: connection, lifecycle: lifecycle)
+                            } else {
+                                var body = Data()
+                                body.reserveCapacity(min(expectedLength, 256 * 1024))
+                                body.append(initialBodySlice)
+                                state.phase = .readingFixedBody(head: head, auth: auth, expectedLength: expectedLength, body: body)
+                                self.receiveLoop(connection: connection, state: state, lifecycle: lifecycle, socketKey: socketKey)
+                            }
+                        }
+                    }
+                }
+
+            case .readingFixedBody(let head, let auth, let expectedLength, var body):
+                if let data, !data.isEmpty {
+                    let needed = max(0, expectedLength - body.count)
+                    if data.count <= needed {
+                        body.append(data)
+                    } else {
+                        body.append(data.prefix(needed))
+                    }
+                }
+
+                if body.count >= expectedLength {
+                    self.dispatchRequest(head: head, body: body, auth: auth, connection: connection, lifecycle: lifecycle)
+                } else if isComplete {
+                    Self.sendAndClose(.error("Requisição HTTP incompleta.", statusCode: 400), on: connection, lifecycle: lifecycle)
+                } else {
+                    state.phase = .readingFixedBody(head: head, auth: auth, expectedLength: expectedLength, body: body)
+                    self.receiveLoop(connection: connection, state: state, lifecycle: lifecycle, socketKey: socketKey)
+                }
+
+            case .readingChunkedBody(let head, let auth, var decoder):
+                let chunkSlice = (data ?? Data())[...]
+                switch decoder.feed(chunkSlice) {
+                case .complete(let decodedBody):
+                    self.dispatchRequest(head: head, body: decodedBody, auth: auth, connection: connection, lifecycle: lifecycle)
+                case .invalid(let statusCode, let message):
+                    Self.sendAndClose(.error(message, statusCode: statusCode), on: connection, lifecycle: lifecycle)
+                case .incomplete:
+                    if isComplete {
+                        Self.sendAndClose(.error("Requisição HTTP incompleta.", statusCode: 400), on: connection, lifecycle: lifecycle)
+                    } else {
+                        state.phase = .readingChunkedBody(head: head, auth: auth, decoder: decoder)
+                        self.receiveLoop(connection: connection, state: state, lifecycle: lifecycle, socketKey: socketKey)
+                    }
                 }
             }
+        }
+    }
+
+    private nonisolated func dispatchRequest(
+        head: RemoteHTTPHead,
+        body: Data,
+        auth: RemoteValidatedAuthContext,
+        connection: NWConnection,
+        lifecycle: RemoteConnectionLifecycle
+    ) {
+        lifecycle.cancelReadTimeout()
+        let request = RemoteHTTPRequest(
+            method: head.method,
+            path: head.path,
+            queryItems: head.queryItems,
+            headers: head.headers,
+            body: body
+        )
+        let requestTask = Task { @MainActor [weak self] in
+            let response: RemoteHTTPResponse
+            if let self {
+                response = await self.route(request, auth: auth)
+            } else {
+                response = .error("Servidor indisponível.", statusCode: 503)
+            }
+            guard !Task.isCancelled else { return }
+            Self.sendAndClose(response, on: connection, lifecycle: lifecycle)
+        }
+        lifecycle.setRequestTask(requestTask)
+        if Self.isLongPollPath(request.path) {
+            Self.watchForClientDisconnect(on: connection, lifecycle: lifecycle)
         }
     }
 
@@ -1126,26 +1753,9 @@ final class RemoteBridgeServer {
         return "unknown"
     }
 
-    private func resolveClientKey(socketKey: String, headers: [String: String]) -> String {
-        guard bindScope == .loopbackOnly else {
-            return socketKey
-        }
-        if let realIP = RemoteHeaderSanitizer.sanitize(headers["x-real-ip"], maxLength: 64) {
-            return realIP
-        }
-        if let forwarded = RemoteHeaderSanitizer.sanitize(headers["x-forwarded-for"], maxLength: 128),
-           let first = forwarded.split(separator: ",").first {
-            let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed
-            }
-        }
-        return socketKey
-    }
-
     // MARK: - Roteamento HTTP
 
-    private static let allowedMethodsByPath: [String: [String]] = [
+    private nonisolated static let allowedMethodsByPath: [String: [String]] = [
         "/v1/ping": ["GET"],
         "/v1/remote/companion/poll": ["GET"],
         "/v1/remote/result": ["GET"],
@@ -1157,44 +1767,17 @@ final class RemoteBridgeServer {
         "/v1/remote/status": ["POST"],
     ]
 
-    private static let maxControlBodyBytes = 4 * 1024
+    private nonisolated static let maxControlBodyBytes = 4 * 1024
 
-    private func route(_ request: RemoteHTTPRequest, clientKey: String) async -> RemoteHTTPResponse {
-        if let retryAfter = authRateLimiter.retryAfterSeconds(for: clientKey) {
-            blockedAttemptsCount += 1
-            return .error(
-                "Muitas tentativas inválidas. Aguarde \(retryAfter)s.",
-                statusCode: 429,
-                additionalHeaders: ["Retry-After": "\(retryAfter)"]
-            )
+    private func route(_ request: RemoteHTTPRequest, auth: RemoteValidatedAuthContext) async -> RemoteHTTPResponse {
+        // Revalida revogação caso o dispositivo tenha sido removido entre o fim dos headers e o despacho.
+        if let authDeviceID = auth.authenticatedDeviceID, revokedDeviceIDs.contains(authDeviceID) {
+            return .error("Dispositivo revogado. Pareie novamente.", statusCode: 401)
         }
-
-        guard let bearer = RemoteTokenAuth.extractBearerToken(from: request.headers),
-              RemoteTokenAuth.constantTimeEquals(bearer, authToken)
-        else {
-            blockedAttemptsCount += 1
-            if let lockout = authRateLimiter.recordFailure(for: clientKey) {
-                return .error(
-                    "Muitas tentativas inválidas. Aguarde \(lockout)s.",
-                    statusCode: 429,
-                    additionalHeaders: ["Retry-After": "\(lockout)"]
-                )
-            }
-            return .error("Token inválido ou ausente.", statusCode: 401)
-        }
-
-        authRateLimiter.recordSuccess(for: clientKey)
-
-        guard let allowedMethods = Self.allowedMethodsByPath[request.path] else {
-            return .error("Endpoint não encontrado.", statusCode: 404)
-        }
-
-        guard allowedMethods.contains(request.method) else {
-            return .error(
-                "Método não permitido.",
-                statusCode: 405,
-                additionalHeaders: ["Allow": allowedMethods.joined(separator: ", ")]
-            )
+        if auth.usedLegacyToken,
+           let headerDeviceID = RemoteHeaderSanitizer.sanitize(request.headers["x-device-id"], maxLength: 64),
+           revokedDeviceIDs.contains(headerDeviceID) {
+            return .error("Dispositivo revogado. Pareie novamente.", statusCode: 401)
         }
 
         if request.method == "GET", !request.body.isEmpty {
@@ -1206,8 +1789,8 @@ final class RemoteBridgeServer {
             return .error("Corpo da requisição excede o limite de controle.", statusCode: 413)
         }
 
-        let device = extractDevice(from: request)
-        if hasExplicitDeviceHeaders(request) || request.path == "/v1/transcribe" {
+        let device = extractDevice(from: request, authenticatedDeviceID: auth.authenticatedDeviceID)
+        if auth.authenticatedDeviceID != nil || hasExplicitDeviceHeaders(request) || request.path == "/v1/transcribe" {
             touchDevice(device)
         }
 
