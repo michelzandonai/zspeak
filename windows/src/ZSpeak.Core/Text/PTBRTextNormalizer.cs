@@ -45,12 +45,17 @@ public static partial class PTBRTextNormalizer
         }
 
         var result = Whitespace().Replace(text.Trim(), " ");
-        result = CleanDeterministicArtifacts(result);
-        result = Olamundo().Replace(result, "Olá mundo");
-        foreach (var (pattern, replacement) in TechnicalAliases)
+        result = TransformOutsideLiterals(result, static segment =>
         {
-            result = pattern.Replace(result, replacement);
-        }
+            var cleaned = CleanPlainArtifacts(segment);
+            cleaned = Olamundo().Replace(cleaned, "Olá mundo");
+            foreach (var (pattern, replacement) in TechnicalAliases)
+            {
+                cleaned = pattern.Replace(cleaned, replacement);
+            }
+
+            return cleaned;
+        });
 
         return result;
     }
@@ -75,9 +80,19 @@ public static partial class PTBRTextNormalizer
 
     /// <summary>
     /// Limpeza determinística instantânea de gaguejos literais, pontuação malformada
-    /// e deslizes comuns de siglas curtas com artigo em PT-BR.
+    /// e deslizes comuns de siglas curtas com artigo em PT-BR (fora de literais técnicos).
     /// </summary>
     public static string CleanDeterministicArtifacts(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+
+        return TransformOutsideLiterals(text, CleanPlainArtifacts);
+    }
+
+    private static string CleanPlainArtifacts(string text)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -90,6 +105,42 @@ public static partial class PTBRTextNormalizer
         result = ViaMcpSlip().Replace(result, "via MCP");
         result = IaContextSlip().Replace(result, "$1 de IA");
         return result;
+    }
+
+    private static string TransformOutsideLiterals(string text, Func<string, string> transform)
+    {
+        var spans = TextLiteralProtection.GetProtectedSpans(text);
+        if (spans.Count == 0)
+        {
+            return transform(text);
+        }
+
+        var builder = new StringBuilder(text.Length);
+        var cursor = 0;
+        for (var i = 0; i < spans.Count; i++)
+        {
+            var span = spans[i];
+            if (span.End <= cursor)
+            {
+                continue;
+            }
+
+            var start = Math.Max(span.Start, cursor);
+            if (cursor < start)
+            {
+                builder.Append(transform(text.Substring(cursor, start - cursor)));
+            }
+
+            builder.Append(text, start, span.End - start);
+            cursor = span.End;
+        }
+
+        if (cursor < text.Length)
+        {
+            builder.Append(transform(text.Substring(cursor)));
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>
@@ -245,7 +296,7 @@ public static partial class PTBRTextNormalizer
     [GeneratedRegex(@"\b(a|na|da|pela)\s+PI\b", RegexOptions.CultureInvariant | RegexOptions.Compiled)]
     private static partial Regex ApiWithArticle();
 
-    [GeneratedRegex(@"\bVMCP\b", RegexOptions.CultureInvariant | RegexOptions.Compiled)]
+    [GeneratedRegex(@"(?:\bvia\s+)?\bVMCP\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled)]
     private static partial Regex ViaMcpSlip();
 
     [GeneratedRegex(@"\b(parte|central|modelo|ferramenta)\s+de\s+A\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled)]

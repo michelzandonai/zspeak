@@ -2058,6 +2058,7 @@ final class CompanionSessionManager {
         guard let localEngine else { return }
         let pipe = LocalLiveAudioChunkPipe()
         let replacements = vocabularyStore.currentReplacementsSnapshot()
+        let protectedLowercase = vocabularyStore.protectedLowercaseTerms()
         localLiveSessionID = requestId
         localLiveAudioPipe = pipe
         recorder.onCapturedSamples = { [pipe] samples in
@@ -2082,7 +2083,11 @@ final class CompanionSessionManager {
                         let replaced = replacements.apply(to: update.text)
                         let normalized = IOSPTBRTextNormalizer.normalize(
                             replaced,
-                            options: .init(convertNumbers: true, capitalizeSentences: true)
+                            options: .init(
+                                convertNumbers: true,
+                                capitalizeSentences: true,
+                                protectedLowercaseTerms: protectedLowercase
+                            )
                         ).trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !normalized.isEmpty else { return }
 
@@ -2182,14 +2187,14 @@ final class CompanionSessionManager {
         previewTask = Task { [weak self] in
             var lastSampleCount = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(700))
+                try? await Task.sleep(for: .milliseconds(1_200))
                 guard let self, !Task.isCancelled else { return }
                 guard case .recording(let activeReq) = self.phase, activeReq == requestId else {
                     return
                 }
-                let snap = self.recorder.snapshotPCM16ForPreview(maxDurationSeconds: 6)
+                let snap = self.recorder.snapshotPCM16ForPreview(maxDurationSeconds: 5)
                 guard snap.totalSamples >= 8_000,
-                      snap.totalSamples - lastSampleCount >= 6_400,
+                      snap.totalSamples - lastSampleCount >= 16_000,
                       !snap.data.isEmpty
                 else {
                     continue
@@ -2341,7 +2346,11 @@ final class CompanionSessionManager {
             return
         }
 
-        let normalizedRemote = PCM16AudioEncoder.normalizeForSpeech(rawSamples)
+        let trimmedRemote = LocalSpeechSampleTrimmer.trimForASR(rawSamples)
+        let samplesForUpload = trimmedRemote.samples.count >= LocalASRAudioPreparer.minimumFinalSpeechSamples
+            ? trimmedRemote.samples
+            : rawSamples
+        let normalizedRemote = PCM16AudioEncoder.normalizeForSpeech(samplesForUpload)
         let pcmData = PCM16AudioEncoder.encodePCM16LE(normalizedRemote)
         guard !pcmData.isEmpty else {
             store.clearActiveRecording()
@@ -2422,7 +2431,11 @@ final class CompanionSessionManager {
                 let replaced = vocabularyStore.applyReplacements(to: rawText)
                 finalText = IOSPTBRTextNormalizer.normalize(
                     replaced,
-                    options: .init(convertNumbers: true, capitalizeSentences: true)
+                    options: .init(
+                        convertNumbers: true,
+                        capitalizeSentences: true,
+                        protectedLowercaseTerms: vocabularyStore.protectedLowercaseTerms()
+                    )
                 ).trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
                 finalText = ""
@@ -2580,12 +2593,18 @@ final class CompanionSessionManager {
             .milliseconds(4000),
         ]
 
+        let uploadPayload: RemoteAudioUploadPayload = autoreleasepool {
+            M4AAudioEncoder.chooseUploadPayload(pcmData: pcmData)
+        }
+
         for attempt in 0...retryDelays.count {
             if Task.isCancelled { return }
             do {
-                let result = try await client.transcribePCM16(
+                let result = try await client.transcribeAudio(
                     config: config,
-                    pcmData: pcmData,
+                    audioData: uploadPayload.data,
+                    contentType: uploadPayload.contentType,
+                    audioFormatHeader: uploadPayload.audioFormatHeader,
                     requestId: requestId,
                     sourceApp: "iPhone",
                     mode: "final"

@@ -22,23 +22,143 @@ public enum IOSPTBRTextNormalizer {
     public struct Options: Sendable, Equatable {
         public var convertNumbers: Bool
         public var capitalizeSentences: Bool
+        public var cleanSpeechArtifacts: Bool
+        public var protectedLowercaseTerms: Set<String>
 
-        public init(convertNumbers: Bool = true, capitalizeSentences: Bool = true) {
+        public init(
+            convertNumbers: Bool = true,
+            capitalizeSentences: Bool = true,
+            cleanSpeechArtifacts: Bool = true,
+            protectedLowercaseTerms: Set<String> = []
+        ) {
             self.convertNumbers = convertNumbers
             self.capitalizeSentences = capitalizeSentences
+            self.cleanSpeechArtifacts = cleanSpeechArtifacts
+            self.protectedLowercaseTerms = protectedLowercaseTerms
         }
     }
 
     public static func normalize(_ text: String, options: Options = Options()) -> String {
         guard !text.isEmpty else { return text }
         var result = text
+        if options.cleanSpeechArtifacts {
+            result = cleanDeterministicArtifacts(in: result)
+        }
         if options.convertNumbers {
             result = convertSpokenNumbers(in: result)
         }
         if options.capitalizeSentences {
-            result = capitalizeSentenceStarts(in: result)
+            result = capitalizeSentenceStarts(in: result, protectedLowercaseTerms: options.protectedLowercaseTerms)
         }
         return result
+    }
+
+    // MARK: - Limpeza determinística (fora de literais técnicos)
+
+    private static let spuriousPeriodStutterMid = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(o|a|os|as|no|na|nos|nas|de|do|da|dos|das|em|para|pra|com|que|um|uma|por|ao|aos|e)\.[ \t]+\1(?:\.(?=[ \t]+[\p{L}\p{N}]))?(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let spuriousPeriodStutterEnd = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(o|a|os|as|no|na|nos|nas|de|do|da|dos|das|em|para|pra|com|que|um|uma|por|ao|aos|e)\.[ \t]+\1\.(?=[ \t]*\z)"#,
+        options: .caseInsensitive
+    )
+    private static let repeatedFunctionWord = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(a|o|as|os|de|do|da|dos|das|em|no|na|nos|nas|para|pra|pro|com|por|que|se|um|uma|e|ou|mas|eu|ele|ela|isso|esse|essa|aqui|ao|aos)[ \t]+\1(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let malformedPunctuationRules: [(regex: NSRegularExpression, template: String)] = [
+        (try! NSRegularExpression(pattern: #"\.+\?"#), "?"),
+        (try! NSRegularExpression(pattern: #"\?\."#), "?"),
+        (try! NSRegularExpression(pattern: #"\.+!"#), "!"),
+        (try! NSRegularExpression(pattern: #"!\."#), "!"),
+        (try! NSRegularExpression(pattern: #",[ \t]*\?"#), "?"),
+        (try! NSRegularExpression(pattern: #",[ \t]*!"#), "!"),
+        (try! NSRegularExpression(pattern: #",\."#), "."),
+        (try! NSRegularExpression(pattern: #"\.,"#), ","),
+        (try! NSRegularExpression(pattern: #"(?<!\.)\.\.(?!\.)"#), "."),
+    ]
+    private static let feminineArticlePI = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(a|na|da|uma|pela|essa|esta|aquela|sua|nossa)[ \t]+pi(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let vmcpAcronym = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(?:via[ \t]+)?vmcp(?![\p{L}\p{N}])"#,
+        options: .caseInsensitive
+    )
+    private static let anchoredDeAI = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])([Pp]arte|[Cc]entral|[Mm]odelo|[Mm]odelos|[Aa]gente|[Aa]gentes|[Ff]erramenta|[Ff]erramentas|[Cc]amada|[Ss]erviço|[Ss]erviços|[Rr]ecurso|[Rr]ecursos)[ \t]+de[ \t]+A(?![\p{L}\p{N}])"#
+    )
+    private static let olamundoRegex = try! NSRegularExpression(
+        pattern: #"\bolamundo\b"#,
+        options: .caseInsensitive
+    )
+    private static let technicalAliasRules: [(regex: NSRegularExpression, template: String)] = [
+        (try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])pulo request(?![\p{L}\p{N}])"#, options: .caseInsensitive), "pull request"),
+        (try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])postgre sql(?![\p{L}\p{N}])"#, options: .caseInsensitive), "PostgreSQL"),
+        (try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])postgresql(?![\p{L}\p{N}])"#, options: .caseInsensitive), "PostgreSQL"),
+        (try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])kubernetes(?![\p{L}\p{N}])"#, options: .caseInsensitive), "Kubernetes"),
+        (try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])redis(?![\p{L}\p{N}])"#, options: .caseInsensitive), "Redis"),
+    ]
+
+    public static let defaultProtectedLowercaseTerms: Set<String> = [
+        "zspeak", "xcodebuild", "ffmpeg", "pyannote", "kubectl",
+        "swiftc", "swiftlint", "xcodegen", "esbuild", "webpack",
+        "vite", "pnpm", "npx", "npm", "git", "curl", "ssh",
+        "docker", "cache", "dotnet", "sherpa-onnx",
+        "uvicorn", "gunicorn", "systemd", "launchd", "launchctl",
+        "osascript", "sqlite3", "psql", "pg_ctl", "initdb", "nginx",
+    ]
+
+    public static func cleanDeterministicArtifacts(in text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let literals = IOSTextLiteralProtection.ranges(in: text)
+        if literals.isEmpty {
+            return cleanPlainSegment(text)
+        }
+        var output = ""
+        output.reserveCapacity(text.count)
+        var start = text.startIndex
+        for literal in literals {
+            guard let range = Range(literal, in: text) else { continue }
+            if start < range.lowerBound {
+                output += cleanPlainSegment(String(text[start..<range.lowerBound]))
+            }
+            output += text[range]
+            start = range.upperBound
+        }
+        if start < text.endIndex {
+            output += cleanPlainSegment(String(text[start...]))
+        }
+        return output
+    }
+
+    private static func cleanPlainSegment(_ segment: String) -> String {
+        guard !segment.isEmpty else { return segment }
+        var s = segment
+        s = replaceAll(in: s, regex: spuriousPeriodStutterMid, template: "$1")
+        s = replaceAll(in: s, regex: spuriousPeriodStutterEnd, template: "$1.")
+        for _ in 0..<2 {
+            let next = replaceAll(in: s, regex: repeatedFunctionWord, template: "$1")
+            if next == s { break }
+            s = next
+        }
+        for rule in malformedPunctuationRules {
+            s = replaceAll(in: s, regex: rule.regex, template: rule.template)
+        }
+        s = replaceAll(in: s, regex: feminineArticlePI, template: "$1 API")
+        s = replaceAll(in: s, regex: vmcpAcronym, template: "via MCP")
+        s = replaceAll(in: s, regex: anchoredDeAI, template: "$1 de IA")
+        s = replaceAll(in: s, regex: olamundoRegex, template: "Olá mundo")
+        for rule in technicalAliasRules {
+            s = replaceAll(in: s, regex: rule.regex, template: rule.template)
+        }
+        return s
+    }
+
+    private static func replaceAll(in text: String, regex: NSRegularExpression, template: String) -> String {
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }
 
     // MARK: - Léxico numérico
@@ -506,11 +626,15 @@ public enum IOSPTBRTextNormalizer {
 
     // MARK: - Capitalização
 
-    public static func capitalizeSentenceStarts(in text: String) -> String {
+    public static func capitalizeSentenceStarts(
+        in text: String,
+        protectedLowercaseTerms: Set<String> = []
+    ) -> String {
         var result = ""
         result.reserveCapacity(text.count)
         var capitalizeNext = true
         var pendingBoundary = false
+        let normalizedExtraTerms = Set(protectedLowercaseTerms.map { $0.lowercased() })
 
         var literals = IOSTextLiteralProtection.ranges(in: text).lazy.compactMap { Range($0, in: text) }.makeIterator()
         var literal = literals.next()
@@ -525,13 +649,23 @@ public enum IOSPTBRTextNormalizer {
                 continue
             }
             let char = text[index]
-            text.formIndex(after: &index)
             if capitalizeNext, char.isLetter {
-                result += String(char).uppercased()
+                let tokenEnd = findTokenEnd(in: text, from: index)
+                let token = String(text[index..<tokenEnd])
+                if shouldPreserveTokenCasing(token, extraLowercaseTerms: normalizedExtraTerms) {
+                    result += token
+                } else {
+                    result += String(char).uppercased()
+                    if let nextIdx = token.index(token.startIndex, offsetBy: 1, limitedBy: token.endIndex) {
+                        result += token[nextIdx...]
+                    }
+                }
+                index = tokenEnd
                 capitalizeNext = false
                 pendingBoundary = false
                 continue
             }
+            text.formIndex(after: &index)
             if char.isLetter || char.isNumber {
                 capitalizeNext = false
                 pendingBoundary = false
@@ -547,5 +681,24 @@ public enum IOSPTBRTextNormalizer {
             result.append(char)
         }
         return result
+    }
+
+    private static func findTokenEnd(in text: String, from start: String.Index) -> String.Index {
+        var end = start
+        while end < text.endIndex {
+            let ch = text[end]
+            guard ch.isLetter || ch.isNumber || ch == "-" || ch == "_" else { break }
+            text.formIndex(after: &end)
+        }
+        return end
+    }
+
+    private static func shouldPreserveTokenCasing(_ token: String, extraLowercaseTerms: Set<String>) -> Bool {
+        guard let first = token.first else { return false }
+        if first.isLowercase, token.dropFirst().contains(where: { $0.isUppercase }) {
+            return true
+        }
+        let lower = token.lowercased()
+        return defaultProtectedLowercaseTerms.contains(lower) || extraLowercaseTerms.contains(lower)
     }
 }

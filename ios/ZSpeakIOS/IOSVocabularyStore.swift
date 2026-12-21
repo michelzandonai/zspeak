@@ -55,6 +55,7 @@ public struct IOSVocabularyReplacements: Sendable {
     private struct Replacement: Sendable {
         let term: String
         let priority: Int
+        let supportsOptionalPlural: Bool
     }
 
     private let regex: NSRegularExpression?
@@ -63,17 +64,22 @@ public struct IOSVocabularyReplacements: Sendable {
     private let fallbackPatterns: [(pattern: String, replacement: Replacement)]
 
     public init(entries: [IOSVocabularyEntry]) {
-        var pairs: [(alias: String, term: String, length: Int, order: Int)] = []
-        for entry in entries where entry.isEnabled {
+        var pairs: [(alias: String, term: String, length: Int, isExplicitAlias: Bool, order: Int)] = []
+        for entry in entries where entry.isEnabled && entry.deletedAt == nil {
             let term = entry.term.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !term.isEmpty else { continue }
             for alias in entry.aliases {
                 let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
-                pairs.append((trimmed, term, trimmed.count, pairs.count))
+                pairs.append((trimmed, term, trimmed.count, true, pairs.count))
             }
+            pairs.append((term, term, term.count, false, pairs.count))
         }
-        pairs.sort { $0.length == $1.length ? $0.order < $1.order : $0.length > $1.length }
+        pairs.sort {
+            if $0.length != $1.length { return $0.length > $1.length }
+            if $0.isExplicitAlias != $1.isExplicitAlias { return $0.isExplicitAlias }
+            return $0.order < $1.order
+        }
 
         var replacements: [String: Replacement] = [:]
         var alternatives: [String] = []
@@ -83,10 +89,16 @@ public struct IOSVocabularyReplacements: Sendable {
 
         for (priority, pair) in pairs.enumerated() {
             let key = Self.lookupKey(pair.alias)
-            let replacement = replacements[key] ?? Replacement(term: pair.term, priority: priority)
+            let supportsPlural = Self.canAcceptOptionalPlural(key)
+            let replacement = replacements[key] ?? Replacement(
+                term: pair.term,
+                priority: priority,
+                supportsOptionalPlural: supportsPlural
+            )
             replacements[key] = replacement
 
-            let pattern = Self.literalPattern(for: pair.alias)
+            let basePattern = Self.literalPattern(for: pair.alias)
+            let pattern = supportsPlural ? "\(basePattern)(?:s)?" : basePattern
             if seenPatterns.insert(Data(pattern.utf8)).inserted {
                 alternatives.append(pattern)
                 let anchored = "\\A(?:\(pattern))\\z"
@@ -131,31 +143,51 @@ public struct IOSVocabularyReplacements: Sendable {
                 continue
             }
             let alias = original.substring(with: match.range)
-            guard let replacement = replacement(for: alias) else { continue }
+            guard let matchResult = replacement(for: alias) else { continue }
             result += original.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            result += replacement.term
+            result += matchResult.replacement.term
+            if matchResult.isPlural && !matchResult.replacement.term.lowercased().hasSuffix("s") {
+                result += "s"
+            }
             cursor = NSMaxRange(match.range)
         }
         result += original.substring(from: cursor)
         return result
     }
 
-    private func replacement(for alias: String) -> Replacement? {
-        let cached = termsByAlias[Self.lookupKey(alias)]
-        let range = NSRange(location: 0, length: (alias as NSString).length)
-
-        for rule in unicodeRules where rule.replacement.priority < (cached?.priority ?? Int.max) {
-            if rule.regex.firstMatch(in: alias, range: range) != nil {
-                return rule.replacement
+    private func replacement(for alias: String) -> (replacement: Replacement, isPlural: Bool)? {
+        let key = Self.lookupKey(alias)
+        let exact = termsByAlias[key]
+        if let exact {
+            return (exact, false)
+        }
+        if key.count >= 4, key.hasSuffix("s") {
+            let singularKey = String(key.dropLast())
+            if let singular = termsByAlias[singularKey], singular.supportsOptionalPlural {
+                return (singular, true)
             }
         }
-        if let cached { return cached }
+        let range = NSRange(location: 0, length: (alias as NSString).length)
+        for rule in unicodeRules {
+            if rule.regex.firstMatch(in: alias, range: range) != nil {
+                let isPlural = rule.replacement.supportsOptionalPlural && key.hasSuffix("s") &&
+                    termsByAlias[key] == nil
+                return (rule.replacement, isPlural)
+            }
+        }
         for rule in fallbackPatterns {
             guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]),
                   regex.firstMatch(in: alias, range: range) != nil else { continue }
-            return rule.replacement
+            let isPlural = rule.replacement.supportsOptionalPlural && key.hasSuffix("s") &&
+                termsByAlias[key] == nil
+            return (rule.replacement, isPlural)
         }
         return nil
+    }
+
+    private static func canAcceptOptionalPlural(_ folded: String) -> Bool {
+        guard folded.count >= 3, let last = folded.last else { return false }
+        return last.isLetter && last != "s"
     }
 
     private static func lookupKey(_ alias: String) -> String {
@@ -183,6 +215,7 @@ public struct IOSVocabularyReplacements: Sendable {
 private enum IOSVocabularyPersistQueue {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var queues: [String: DispatchQueue] = [:]
+    nonisolated(unsafe) private static var pendingWrites: [String: Int] = [:]
 
     static func shared(for fileURL: URL) -> DispatchQueue {
         let key = fileURL.standardizedFileURL.path
@@ -194,6 +227,36 @@ private enum IOSVocabularyPersistQueue {
         let queue = DispatchQueue(label: "com.michelzandonai.zspeak.vocabulary-io.\(queues.count)", qos: .utility)
         queues[key] = queue
         return queue
+    }
+
+    static func enqueue(for fileURL: URL, on queue: DispatchQueue, work: @escaping () -> Void) {
+        let key = fileURL.standardizedFileURL.path
+        lock.lock()
+        pendingWrites[key, default: 0] += 1
+        lock.unlock()
+        queue.async {
+            defer {
+                lock.lock()
+                let next = (pendingWrites[key] ?? 1) - 1
+                if next <= 0 {
+                    pendingWrites.removeValue(forKey: key)
+                } else {
+                    pendingWrites[key] = next
+                }
+                lock.unlock()
+            }
+            work()
+        }
+    }
+
+    /// Evita `ioQueue.sync {}` no cold start quando não há escrita pendente para este arquivo.
+    static func flushIfPending(for fileURL: URL, on queue: DispatchQueue) {
+        let key = fileURL.standardizedFileURL.path
+        lock.lock()
+        let hasPending = (pendingWrites[key] ?? 0) > 0
+        lock.unlock()
+        guard hasPending else { return }
+        queue.sync {}
     }
 }
 
@@ -614,13 +677,22 @@ public final class IOSVocabularyStore {
         return currentReplacementsSnapshot().apply(to: text)
     }
 
+    public func protectedLowercaseTerms() -> Set<String> {
+        Set(
+            entries
+                .filter { $0.isEnabled && $0.deletedAt == nil }
+                .map { $0.term.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.first?.isLowercase == true }
+        )
+    }
+
     private func seedDefaultsIfNeeded() {
         guard !FileManager.default.fileExists(atPath: seedMarkerFile.path) else { return }
         _ = restoreMissingDefaults()
     }
 
     private func loadEntries() -> [IOSVocabularyEntry] {
-        ioQueue.sync {}
+        IOSVocabularyPersistQueue.flushIfPending(for: vocabularyFile, on: ioQueue)
         guard FileManager.default.fileExists(atPath: vocabularyFile.path),
               let data = try? Data(contentsOf: vocabularyFile),
               !data.isEmpty else {
@@ -641,7 +713,7 @@ public final class IOSVocabularyStore {
     private func saveJSON() {
         let snapshot = storedRecords
         let file = vocabularyFile
-        ioQueue.async {
+        IOSVocabularyPersistQueue.enqueue(for: file, on: ioQueue) {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

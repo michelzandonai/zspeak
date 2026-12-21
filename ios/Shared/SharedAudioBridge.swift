@@ -583,6 +583,8 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
     private let lock = NSLock()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private var cachedHasItems: Bool?
+    private var cachedFileStamp: (modified: Date?, size: Int)?
 
     public init(directory: URL? = nil, maxItems: Int = 500) {
         self.maxItems = max(1, maxItems)
@@ -602,8 +604,17 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
     public var hasItems: Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard fileHasNonEmptyPayloadLocked() else { return false }
-        return loadLocked().contains { $0.deletedAtEpochSeconds == nil }
+        let stamp = fileStampLocked()
+        if let cachedHasItems,
+           let cachedFileStamp,
+           cachedFileStamp.size == stamp.size,
+           cachedFileStamp.modified == stamp.modified {
+            return cachedHasItems
+        }
+        let result = stamp.size > 4 && loadLocked().contains { $0.deletedAtEpochSeconds == nil }
+        cachedHasItems = result
+        cachedFileStamp = stamp
+        return result
     }
 
     public func append(
@@ -898,14 +909,19 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
         return a
     }
 
-    private func fileHasNonEmptyPayloadLocked() -> Bool {
+    private func fileStampLocked() -> (modified: Date?, size: Int) {
         guard let url = fileURL,
-              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber else {
-            return false
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return (nil, 0)
         }
+        let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        let modified = attrs[.modificationDate] as? Date
+        return (modified, size)
+    }
+
+    private func fileHasNonEmptyPayloadLocked() -> Bool {
         // Array JSON vazio ("[]") ocupa 2 bytes; acima de 4 bytes já contém registros serializados.
-        return size.intValue > 4
+        return fileStampLocked().size > 4
     }
 
     private func loadLocked() -> [TranscriptionHistoryItem] {
@@ -929,6 +945,8 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
             guard let data = try? encoder.encode(items) else { return }
             do {
                 try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                cachedHasItems = items.contains { $0.deletedAtEpochSeconds == nil }
+                cachedFileStamp = fileStampLocked()
             } catch {
                 // Falha pontual em disco não interrompe fluxo do teclado.
             }

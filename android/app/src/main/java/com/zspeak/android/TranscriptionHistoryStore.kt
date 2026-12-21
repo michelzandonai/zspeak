@@ -59,8 +59,24 @@ class TranscriptionHistoryStore(
     private val historyFile = File(directory, "transcription_history.json")
     private val safeMaxItems = maxOf(1, maxItems)
 
+    @Volatile
+    private var cachedHasItems: Boolean? = null
+    @Volatile
+    private var cachedFileStamp: Pair<Long, Long>? = null
+
     fun hasItems(): Boolean = synchronized(lock) {
-        loadLocked().any { it.deletedAtEpochSeconds == null }
+        val stamp = currentFileStamp()
+        val cached = cachedHasItems
+        if (cached != null && cachedFileStamp == stamp) return@synchronized cached
+        val result = if (stamp.second <= 4L) false else loadLocked().any { it.deletedAtEpochSeconds == null }
+        cachedHasItems = result
+        cachedFileStamp = stamp
+        result
+    }
+
+    private fun currentFileStamp(): Pair<Long, Long> {
+        if (!historyFile.exists()) return 0L to 0L
+        return historyFile.lastModified() to historyFile.length()
     }
 
     fun activeCount(): Int = synchronized(lock) {
@@ -274,6 +290,8 @@ class TranscriptionHistoryStore(
             array.put(obj)
         }
         atomicWrite(historyFile, array.toString().toByteArray())
+        cachedHasItems = items.any { it.deletedAtEpochSeconds == null }
+        cachedFileStamp = currentFileStamp()
     }
 
     private fun retainPending(items: List<TranscriptionHistoryItem>): List<TranscriptionHistoryItem> {

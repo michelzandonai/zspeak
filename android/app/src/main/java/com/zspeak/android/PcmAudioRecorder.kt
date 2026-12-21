@@ -30,6 +30,13 @@ internal class PcmCaptureBuffer(
             truncated = length < total,
         )
     }
+
+    /** Devolve o buffer interno sem duplicar quando o tamanho já coincide. */
+    fun consumeBytes(): ByteArray {
+        val result = if (count == buf.size) buf else buf.copyOf(count)
+        reset()
+        return result
+    }
 }
 
 /** Captura áudio direto do microfone em PCM16LE 16 kHz mono na RAM (zero I/O em disco). */
@@ -104,7 +111,7 @@ class PcmAudioRecorder {
         }
 
         return synchronized(outputLock) {
-            val bytes = outputStream.toByteArray()
+            val bytes = outputStream.consumeBytes()
             outputStream = PcmCaptureBuffer()
             bytes
         }
