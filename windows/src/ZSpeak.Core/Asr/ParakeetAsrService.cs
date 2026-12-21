@@ -16,6 +16,10 @@ public sealed class ParakeetAsrService : ITranscriber, IDisposable
 {
     private readonly OfflineRecognizer _recognizer;
 
+    /// <summary>
+    /// `modified_beam_search` permanece como padrão até haver benchmark local Windows com
+    /// runtime ONNX validando WER em PT-BR frente a `greedy_search`.
+    /// </summary>
     public ParakeetAsrService(
         ParakeetModel model,
         int? threadCount = null,
@@ -46,27 +50,53 @@ public sealed class ParakeetAsrService : ITranscriber, IDisposable
 
     public TranscriptionResult Transcribe(float[] samples, int sampleRate = 16_000)
     {
-        if (samples.Length == 0)
+        if (samples.Length == 0 || sampleRate <= 0)
         {
             return new TranscriptionResult(string.Empty, TimeSpan.Zero, TimeSpan.Zero, 0, 0, 0);
         }
 
-        using var stream = _recognizer.CreateStream();
-        stream.AcceptWaveform(sampleRate, samples);
-        using var process = Process.GetCurrentProcess();
-        process.Refresh();
-        var timer = Stopwatch.StartNew();
-        _recognizer.Decode(stream);
-        timer.Stop();
-        process.Refresh();
         var audioDuration = TimeSpan.FromSeconds(samples.Length / (double)sampleRate);
+        var trimmed = AudioSpeechPreparation.TrimWithPadding(
+            samples,
+            sampleRate,
+            AudioSpeechPreparation.DefaultPaddingMs);
+        if (trimmed.Length == 0)
+        {
+            return new TranscriptionResult(string.Empty, audioDuration, TimeSpan.Zero, 0, Environment.WorkingSet, 0);
+        }
+
+        var chunks = AudioSpeechPreparation.SplitIntoChunks(
+            trimmed,
+            sampleRate,
+            AudioSpeechPreparation.DefaultMaxChunkSeconds);
+        var timer = Stopwatch.StartNew();
+        var parts = new List<string>(chunks.Count);
+        foreach (var chunk in chunks)
+        {
+            using var stream = _recognizer.CreateStream();
+            stream.AcceptWaveform(sampleRate, chunk);
+            _recognizer.Decode(stream);
+            var chunkText = (stream.Result.Text ?? string.Empty).Trim();
+            if (chunkText.Length > 0)
+            {
+                parts.Add(chunkText);
+            }
+        }
+        timer.Stop();
+
+        var fullText = parts.Count switch
+        {
+            0 => string.Empty,
+            1 => parts[0],
+            _ => string.Join(" ", parts)
+        };
         return new TranscriptionResult(
-            stream.Result.Text ?? string.Empty,
+            fullText,
             audioDuration,
             timer.Elapsed,
             timer.Elapsed.TotalSeconds / audioDuration.TotalSeconds,
-            process.WorkingSet64,
-            process.PeakWorkingSet64);
+            Environment.WorkingSet,
+            0);
     }
 
     public void Dispose() => _recognizer.Dispose();

@@ -223,6 +223,15 @@ public protocol ZSpeakRemoteClientProtocol: Sendable {
         sourceApp: String,
         mode: String
     ) async throws -> RemoteTranscribeResponse
+    func transcribeAudio(
+        config: PairingConfig,
+        audioData: Data,
+        contentType: String,
+        audioFormatHeader: String?,
+        requestId: String?,
+        sourceApp: String,
+        mode: String
+    ) async throws -> RemoteTranscribeResponse
     func waitForResult(config: PairingConfig, requestId: String, waitSeconds: Int) async throws -> RemoteResultResponse
     func waitForLatest(config: PairingConfig, afterSequence: Int, waitSeconds: Int) async throws -> RemoteResultResponse
     func waitForPreview(config: PairingConfig, requestId: String, afterVersion: Int, waitSeconds: Int) async throws -> RemotePreviewResponse
@@ -232,6 +241,24 @@ public protocol ZSpeakRemoteClientProtocol: Sendable {
 public extension ZSpeakRemoteClientProtocol {
     func fetchHistory(config: PairingConfig, offset: Int, limit: Int) async throws -> RemoteHistoryResponse? {
         nil
+    }
+
+    func transcribeAudio(
+        config: PairingConfig,
+        audioData: Data,
+        contentType: String,
+        audioFormatHeader: String?,
+        requestId: String?,
+        sourceApp: String,
+        mode: String
+    ) async throws -> RemoteTranscribeResponse {
+        try await transcribePCM16(
+            config: config,
+            pcmData: audioData,
+            requestId: requestId,
+            sourceApp: sourceApp,
+            mode: mode
+        )
     }
 }
 
@@ -337,21 +364,43 @@ public final class ZSpeakAPIClient: ZSpeakRemoteClientProtocol, @unchecked Senda
         sourceApp: String = "iPhone",
         mode: String = "final"
     ) async throws -> RemoteTranscribeResponse {
+        try await transcribeAudio(
+            config: config,
+            audioData: pcmData,
+            contentType: "application/octet-stream",
+            audioFormatHeader: "pcm16le-16000-mono",
+            requestId: requestId,
+            sourceApp: sourceApp,
+            mode: mode
+        )
+    }
+
+    public func transcribeAudio(
+        config: PairingConfig,
+        audioData: Data,
+        contentType: String,
+        audioFormatHeader: String? = nil,
+        requestId: String?,
+        sourceApp: String = "iPhone",
+        mode: String = "final"
+    ) async throws -> RemoteTranscribeResponse {
         let isPreview = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "preview"
         var request = try makeRequest(
             config: config,
             path: "/v1/transcribe",
             method: "POST",
-            timeout: isPreview ? 12 : 45
+            timeout: isPreview ? 10 : 45
         )
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        request.setValue("pcm16le-16000-mono", forHTTPHeaderField: "X-Audio-Format")
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        if let audioFormatHeader, !audioFormatHeader.isEmpty {
+            request.setValue(audioFormatHeader, forHTTPHeaderField: "X-Audio-Format")
+        }
         request.setValue(sourceApp, forHTTPHeaderField: "X-Source-App")
         request.setValue(isPreview ? "preview" : "final", forHTTPHeaderField: "X-Mode")
         if let requestId, !requestId.isEmpty {
             request.setValue(requestId, forHTTPHeaderField: "X-Request-Id")
         }
-        request.httpBody = pcmData
+        request.httpBody = audioData
         return try await execute(request, decodeAs: RemoteTranscribeResponse.self)
     }
 

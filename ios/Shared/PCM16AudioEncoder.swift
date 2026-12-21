@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// Conversor de samples Float32 para PCM16 little-endian 16 kHz mono em RAM.
@@ -112,6 +113,119 @@ public enum PCM16AudioEncoder {
             output[i] = a + (b - a) * frac
         }
         return output
+    }
+}
+
+/// Payload pronto para envio a `/v1/transcribe`.
+/// Quando `.m4a` é selecionado, `audioFormatHeader` fica `nil` para o servidor decodificar o container.
+public struct RemoteAudioUploadPayload: Sendable {
+    public let data: Data
+    public let contentType: String
+    public let audioFormatHeader: String?
+
+    public init(data: Data, contentType: String, audioFormatHeader: String?) {
+        self.data = data
+        self.contentType = contentType
+        self.audioFormatHeader = audioFormatHeader
+    }
+}
+
+/// Codificador AAC `.m4a` leve em chunks (evita pico de RAM) para reduzir banda no upload final.
+public enum M4AAudioEncoder {
+    public static let defaultBitRate: Int = 32_000
+
+    /// Converte PCM16LE 16 kHz mono para `.m4a` (AAC-LC). Retorna `nil` em qualquer falha.
+    public static func encodePCM16LE(
+        _ pcmData: Data,
+        sampleRate: Double = PCM16AudioEncoder.targetSampleRate,
+        bitRate: Int = defaultBitRate
+    ) -> Data? {
+        let sampleCount = pcmData.count / 2
+        guard sampleCount >= 1_600, sampleRate > 0 else { return nil }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zspeak-upload-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        guard let inputFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            return nil
+        }
+
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: bitRate,
+        ]
+
+        do {
+            let chunkFrames = 4_096
+            guard let buffer = AVAudioPCMBuffer(
+                pcmFormat: inputFormat,
+                frameCapacity: AVAudioFrameCount(chunkFrames)
+            ) else {
+                return nil
+            }
+
+            // Fecha o AVAudioFile antes de ler os bytes para finalizar o átomo `moov` do MP4.
+            try autoreleasepool {
+                let outputFile = try AVAudioFile(
+                    forWriting: tempURL,
+                    settings: settings,
+                    commonFormat: .pcmFormatFloat32,
+                    interleaved: false
+                )
+                try pcmData.withUnsafeBytes { rawBuffer in
+                    guard let base = rawBuffer.baseAddress,
+                          let channelData = buffer.floatChannelData?[0] else {
+                        return
+                    }
+                    let bytes = base.assumingMemoryBound(to: UInt8.self)
+                    var offset = 0
+                    while offset < sampleCount {
+                        let count = min(chunkFrames, sampleCount - offset)
+                        for i in 0..<count {
+                            let byteIdx = (offset + i) * 2
+                            let bits = UInt16(bytes[byteIdx]) | (UInt16(bytes[byteIdx + 1]) << 8)
+                            let signed = Int16(bitPattern: bits)
+                            channelData[i] = max(-1.0, min(1.0, Float(signed) / 32767.0))
+                        }
+                        buffer.frameLength = AVAudioFrameCount(count)
+                        try outputFile.write(from: buffer)
+                        offset += count
+                    }
+                }
+            }
+
+            let data = try Data(contentsOf: tempURL)
+            return data.isEmpty ? nil : data
+        } catch {
+            return nil
+        }
+    }
+
+    /// Seleciona `.m4a` apenas se o arquivo for válido e menor que o PCM16 original.
+    public static func chooseUploadPayload(
+        pcmData: Data,
+        encoder: (Data) -> Data? = { encodePCM16LE($0) }
+    ) -> RemoteAudioUploadPayload {
+        if let encoded = encoder(pcmData), !encoded.isEmpty, encoded.count < pcmData.count {
+            return RemoteAudioUploadPayload(
+                data: encoded,
+                contentType: "audio/mp4",
+                audioFormatHeader: nil
+            )
+        }
+        return RemoteAudioUploadPayload(
+            data: pcmData,
+            contentType: "application/octet-stream",
+            audioFormatHeader: "pcm16le-16000-mono"
+        )
     }
 }
 

@@ -1200,8 +1200,20 @@ public final class KeyboardSessionController {
         self.lastLatencyMs = store.lastLatencyMs
         self.hapticEnabled = store.hapticEnabled
         self.autoRecordOnOpen = store.autoRecordOnOpen && store.micActivationMode == .alwaysReady
-        self.historyStore.seedFromLastTextIfEmpty(self.lastText, latencyMs: self.lastLatencyMs)
-        self.hasHistoryItems = !self.lastText.isEmpty || self.historyStore.hasItems
+        self.hasHistoryItems = !self.lastText.isEmpty
+        let historyStoreRef = self.historyStore
+        let seedText = self.lastText
+        let seedLatency = self.lastLatencyMs
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            historyStoreRef.seedFromLastTextIfEmpty(seedText, latencyMs: seedLatency)
+            let hasItems = historyStoreRef.hasItems
+            if hasItems {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hasHistoryItems = true
+                }
+            }
+        }
 
         self.engineMode = store.transcriptionEngineMode
         self.isLocalModelInstalled = store.localModelInstalled
@@ -1262,8 +1274,18 @@ public final class KeyboardSessionController {
         engineMode = store.transcriptionEngineMode
         isLocalModelInstalled = store.localModelInstalled
         needsModelDownload = (engineMode == .local && !isLocalModelInstalled)
-        historyStore.seedFromLastTextIfEmpty(store.lastText, latencyMs: store.lastLatencyMs)
-        hasHistoryItems = !lastText.isEmpty || historyStore.hasItems
+        hasHistoryItems = !lastText.isEmpty || hasHistoryItems
+        let historyStoreRef = historyStore
+        let seedText = store.lastText
+        let seedLatency = store.lastLatencyMs
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            historyStoreRef.seedFromLastTextIfEmpty(seedText, latencyMs: seedLatency)
+            let hasItems = historyStoreRef.hasItems
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hasHistoryItems = !self.lastText.isEmpty || hasItems
+            }
+        }
         refreshPendingRetryState()
 
         let config = store.load()

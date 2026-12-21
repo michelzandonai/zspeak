@@ -175,4 +175,85 @@ final class Onda2MobileTests: XCTestCase {
         XCTAssertTrue(controller.historyItems.isEmpty)
         XCTAssertNil(controller.clipboardItem)
     }
+
+    func testPR41NormalizerCleansArtifactsAndProtectsLiteralsAndLowercaseTerms() {
+        let raw = "zspeak usa a PI via VMCP em modelo de A para pulo request de de teste.? veja `a PI` e https://x.dev/kubernetes e macOS. xcodebuild rodou ok. frase normal."
+        let out = IOSPTBRTextNormalizer.normalize(
+            raw,
+            options: .init(
+                convertNumbers: true,
+                capitalizeSentences: true,
+                protectedLowercaseTerms: ["mycli"]
+            )
+        )
+        XCTAssertTrue(out.hasPrefix("zspeak "), out)
+        XCTAssertTrue(out.contains("a API via MCP"), out)
+        XCTAssertTrue(out.contains("modelo de IA"), out)
+        XCTAssertTrue(out.contains("pull request"), out)
+        XCTAssertTrue(out.contains("de teste?"), out)
+        XCTAssertFalse(out.contains("de de teste"), out)
+        XCTAssertTrue(out.contains("`a PI`"), out)
+        XCTAssertTrue(out.contains("https://x.dev/kubernetes"), out)
+        XCTAssertTrue(out.contains("macOS. xcodebuild rodou ok. Frase normal."), out)
+
+        let custom = IOSPTBRTextNormalizer.normalize(
+            "mycli iniciou. topP ajustado.",
+            options: .init(protectedLowercaseTerms: ["mycli"])
+        )
+        XCTAssertEqual(custom, "mycli iniciou. topP ajustado.")
+    }
+
+    func testPR41VocabularyReplacementsMatchTermPluralAndSkipDeleted() {
+        let entries = [
+            IOSVocabularyEntry(term: "endpoint", aliases: ["end point"]),
+            IOSVocabularyEntry(term: "Kubernetes", aliases: []),
+            IOSVocabularyEntry(term: "Removido", aliases: ["remov"], deletedAt: Date()),
+        ]
+        let plan = IOSVocabularyReplacements(entries: entries)
+        XCTAssertEqual(
+            plan.apply(to: "dois endpoints e end points no kubernetes com remov"),
+            "dois endpoints e endpoints no Kubernetes com remov"
+        )
+        XCTAssertEqual(
+            plan.apply(to: "veja `kubernetes` e https://x.dev/endpoint"),
+            "veja `kubernetes` e https://x.dev/endpoint"
+        )
+    }
+
+    func testPR41M4AEncoderCompressesSpeechAndChoosePayloadFallsBack() {
+        var samples = [Float](repeating: 0, count: 32_000) // 2s a 16 kHz
+        for i in samples.indices {
+            samples[i] = sin(2.0 * Float.pi * 440.0 * Float(i) / 16_000.0) * 0.25
+        }
+        let pcm = PCM16AudioEncoder.encodePCM16LE(samples)
+        let encoded = M4AAudioEncoder.encodePCM16LE(pcm)
+        XCTAssertNotNil(encoded)
+        if let encoded {
+            XCTAssertGreaterThan(encoded.count, 0)
+            XCTAssertLessThan(encoded.count, pcm.count)
+        }
+
+        let chosenM4A = M4AAudioEncoder.chooseUploadPayload(pcmData: pcm) { _ in Data(repeating: 1, count: 500) }
+        XCTAssertEqual(chosenM4A.contentType, "audio/mp4")
+        XCTAssertNil(chosenM4A.audioFormatHeader)
+
+        let fallback = M4AAudioEncoder.chooseUploadPayload(pcmData: pcm) { _ in nil }
+        XCTAssertEqual(fallback.contentType, "application/octet-stream")
+        XCTAssertEqual(fallback.audioFormatHeader, "pcm16le-16000-mono")
+        XCTAssertEqual(fallback.data.count, pcm.count)
+    }
+
+    func testPR41HistoryStoreCachesHasItemsAndInvalidatesOnMutations() throws {
+        let dir = try makeTempDir("history-cache")
+        let store = TranscriptionHistoryStore(directory: dir)
+        XCTAssertFalse(store.hasItems)
+        XCTAssertFalse(store.hasItems)
+
+        store.append(id: "h-1", text: "Olá mundo")
+        XCTAssertTrue(store.hasItems)
+        XCTAssertTrue(store.hasItems)
+
+        store.clearAll()
+        XCTAssertFalse(store.hasItems)
+    }
 }

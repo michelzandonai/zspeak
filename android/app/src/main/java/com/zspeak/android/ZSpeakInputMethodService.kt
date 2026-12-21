@@ -103,6 +103,7 @@ class ZSpeakInputMethodService : InputMethodService() {
     private var lastShiftTapMs: Long = 0L
 
     private var stagedDraftText: String = ""
+    private var hasHistoryCached: Boolean = false
     private var finishAction: FinishAction = FinishAction.PASTE_ONLY
     private var isInputViewVisible: Boolean = false
     private var editorGeneration = 0L
@@ -194,10 +195,24 @@ class ZSpeakInputMethodService : InputMethodService() {
         store = PairingStore(this)
         cloudAuthStore = CloudAuthStore(this)
         retryStore = PendingAudioRetryStore(filesDir) { cloudAuthStore.localOwner }
-        runCatching { retryStore.migrateLegacyAudio() }
         historyStore = TranscriptionHistoryStore(filesDir) { cloudAuthStore.dirtyHistoryIds }
-        historyStore.seedFromLastTextIfEmpty(store.lastText, store.lastLatencyMs)
         vocabularyStore = AndroidVocabularyStore(filesDir)
+        val initialLastText = store.lastText
+        val initialLastLatencyMs = store.lastLatencyMs
+        hasHistoryCached = initialLastText.isNotBlank()
+        worker.execute {
+            runCatching { retryStore.migrateLegacyAudio() }
+            runCatching { historyStore.seedFromLastTextIfEmpty(initialLastText, initialLastLatencyMs) }
+            val hasItems = runCatching { historyStore.hasItems() }.getOrDefault(false)
+            if (hasItems && !hasHistoryCached) {
+                mainHandler.post {
+                    hasHistoryCached = true
+                    if (!isHistoryOpen && state == State.IDLE) {
+                        btnLast?.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         touchSlopPaddingPx = dpToPx(16).toFloat()
         floatingOverlay = FloatingRecordingOverlay(
@@ -851,7 +866,7 @@ class ZSpeakInputMethodService : InputMethodService() {
                 if (mySession != recordingSessionId.get() || snapshot.totalBytes < MIN_PREVIEW_BYTES ||
                     snapshot.totalBytes - lastPreviewBytes.get() < PREVIEW_STRIDE_BYTES) return@execute
                 lastPreviewBytes.set(snapshot.totalBytes)
-                val boostedBytes = PcmAudioMath.normalizeForSpeechPcm16(snapshot.bytes)
+                val boostedBytes = PcmAudioMath.normalizeForSpeechPcm16InPlace(snapshot.bytes)
                 val result = apiClient.transcribePcm16(
                     config = config,
                     pcmBytes = boostedBytes,
@@ -899,7 +914,7 @@ class ZSpeakInputMethodService : InputMethodService() {
 
         val rawPcmBytes = recorder.stop()
         abandonRecordingAudioFocus()
-        if (rawPcmBytes.size < 3_200) {
+        if (rawPcmBytes.size < 11_200) {
             stagedDraftText = ""
             finishAction = FinishAction.PASTE_ONLY
             state = State.IDLE
@@ -969,7 +984,25 @@ class ZSpeakInputMethodService : InputMethodService() {
         worker.execute {
             try {
                 val audio = if (prepareAudio) {
-                    PcmAudioMath.normalizeForSpeechPcm16(requireNotNull(pcmBytes))
+                    val raw = requireNotNull(pcmBytes)
+                    val guardDecision = AndroidAccidentalCaptureGuard.evaluatePcm16(raw)
+                    if (!guardDecision.isValid) {
+                        mainHandler.post {
+                            if (recordingSessionId.get() != transcribingSession) return@post
+                            stagedDraftText = ""
+                            finishAction = FinishAction.PASTE_ONLY
+                            pendingRequestId = null
+                            state = State.IDLE
+                            statusMessage = if (guardDecision == AccidentalCaptureDecision.Discarded(AccidentalCaptureReason.TOO_SHORT)) {
+                                "Áudio curto"
+                            } else {
+                                "Sem fala"
+                            }
+                            renderState()
+                        }
+                        return@execute
+                    }
+                    PcmAudioMath.normalizeForSpeechPcm16InPlace(raw)
                 } else {
                     queue.load(requestId) ?: error("Não foi possível ler a gravação. Tente novamente.")
                 }
@@ -979,15 +1012,39 @@ class ZSpeakInputMethodService : InputMethodService() {
                 }
                 if (prepareAudio) queue.save(pcmBytes = audio, requestId = requestId)
                 check(owner == cloudAuthStore.localOwner) { "A conta mudou. O áudio ficou salvo na conta anterior." }
-                val result = apiClient.transcribePcm16(
-                    config = config,
+                val trimRange = PcmAudioMath.findSpeechTrimRange(audio)
+                val uploadOffset = if (trimRange.isEmpty()) 0 else trimRange.first
+                val uploadLength = if (trimRange.isEmpty()) audio.size else (trimRange.last - trimRange.first + 1)
+                val payload = PcmAudioMath.chooseUploadPayload(
                     pcmBytes = audio,
-                    sourceApp = sourceApp,
-                    requestId = requestId,
-                    mode = "final",
-                    deviceId = store.deviceId,
-                    deviceName = store.deviceName,
+                    offset = uploadOffset,
+                    length = uploadLength,
+                    m4aEncoder = { bytes, off, len -> AndroidAacEncoder.encodePcm16ToM4a(cacheDir, bytes, off, len) },
                 )
+                val result = executeWithTransientRetry(
+                    retryDelaysMs = listOf(600L, 1_500L),
+                    shouldContinue = {
+                        recordingSessionId.get() == transcribingSession && owner == cloudAuthStore.localOwner
+                    },
+                    isRetryable = { error ->
+                        error is ZSpeakApiException.NetworkError ||
+                            (error is ZSpeakApiException.ServerError && error.isTransient)
+                    },
+                ) {
+                    apiClient.transcribeAudio(
+                        config = config,
+                        audioBytes = payload.bytes,
+                        offset = payload.offset,
+                        length = payload.length,
+                        contentType = payload.contentType,
+                        audioFormatHeader = payload.audioFormatHeader,
+                        sourceApp = sourceApp,
+                        requestId = requestId,
+                        mode = "final",
+                        deviceId = store.deviceId,
+                        deviceName = store.deviceName,
+                    )
+                }
                 if (recordingSessionId.get() != transcribingSession) {
                     if (prepareAudio) runCatching { queue.clear(requestId) }
                     return@execute
@@ -996,7 +1053,8 @@ class ZSpeakInputMethodService : InputMethodService() {
                 val trimmed = if (rawTrimmed.isNotEmpty()) {
                     synchronized(CloudAuthStore.localDataLock) {
                         if (owner == cloudAuthStore.localOwner) {
-                            runCatching { vocabularyStore.normalizeTranscription(rawTrimmed) }.getOrDefault(rawTrimmed)
+                            // O Mac já executa PTBRTextNormalizer.normalize (pontuação e caixa); aqui aplicamos apenas vocabulário local.
+                            runCatching { vocabularyStore.applyReplacements(rawTrimmed) }.getOrDefault(rawTrimmed)
                         } else {
                             rawTrimmed
                         }
@@ -1055,7 +1113,10 @@ class ZSpeakInputMethodService : InputMethodService() {
                                 deviceName = store.deviceName,
                                 devicePlatform = "android",
                             )
-                            if (savedID.isNotEmpty()) cloudAuthStore.markHistoryDirty(savedID)
+                            if (savedID.isNotEmpty()) {
+                                cloudAuthStore.markHistoryDirty(savedID)
+                                hasHistoryCached = true
+                            }
                         }
                     }
                     runCatching { queue.clear(requestId) }
@@ -1242,7 +1303,7 @@ class ZSpeakInputMethodService : InputMethodService() {
     }
 
     private fun renderCompactTopBar() {
-        btnLast?.visibility = if (state == State.IDLE && (store.lastText.isNotBlank() || historyStore.hasItems())) {
+        btnLast?.visibility = if (state == State.IDLE && (store.lastText.isNotBlank() || hasHistoryCached)) {
             View.VISIBLE
         } else {
             View.GONE
@@ -1732,10 +1793,10 @@ class ZSpeakInputMethodService : InputMethodService() {
     }
 
     companion object {
-        private const val PREVIEW_INTERVAL_MS = 450L
-        private const val PREVIEW_WINDOW_SECONDS = 12
+        private const val PREVIEW_INTERVAL_MS = 1_200L
+        private const val PREVIEW_WINDOW_SECONDS = 6
         private const val MIN_PREVIEW_BYTES = 16_000     // 0,5 s a 16 kHz PCM16 mono
-        private const val PREVIEW_STRIDE_BYTES = 12_800  // 0,4 s de fala nova entre prévias
+        private const val PREVIEW_STRIDE_BYTES = 25_600  // 0,8 s de fala nova entre prévias
         private const val BACKSPACE_INITIAL_DELAY_MS = 280L
         private const val BACKSPACE_REPEAT_MS = 50L
         private const val SHIFT_DOUBLE_TAP_MS = 400L
