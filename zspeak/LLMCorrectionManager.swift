@@ -198,6 +198,26 @@ enum LLMGenerationProfile {
         supportsThinkingToggle(modelID: modelID) ? "\n\n/no_think" : ""
     }
 
+    /// Contexto extra para o template Jinja desativar raciocínio interno em modelos híbridos/thinking.
+    static func additionalContext(modelID: String) -> [String: any Sendable]? {
+        supportsThinkingToggle(modelID: modelID) ? ["enable_thinking": false] : nil
+    }
+
+    /// Escala `maxTokens` de correção proporcionalmente ao tamanho do input,
+    /// reduzindo o teto em textos curtos e evitando truncamento em textos longos.
+    static func scaledCorrectionMaxTokens(
+        forInputCharacterCount count: Int,
+        minimum: Int = 128,
+        multiplierNumerator: Int = 3,
+        multiplierDenominator: Int = 2,
+        headroom: Int = 64
+    ) -> Int {
+        let clampedCount = max(0, count)
+        let estimatedInputTokens = max(1, (clampedCount + 2) / 3)
+        let safeDenom = max(1, multiplierDenominator)
+        return max(minimum, (estimatedInputTokens * multiplierNumerator) / safeDenom + headroom)
+    }
+
     /// Retorna true apenas para modelos híbridos/thinking que interpretam `/no_think`.
     static func supportsThinkingToggle(modelID: String) -> Bool {
         let lower = modelID.lowercased()
@@ -992,7 +1012,8 @@ actor LLMCorrectionManager {
             chat: [
                 .system(guardedSystemPrompt),
                 .user(transcriptionTask),
-            ]
+            ],
+            additionalContext: LLMGenerationProfile.additionalContext(modelID: selectedModel.id)
         )
 
         let input = try await container.prepare(input: userInput)
@@ -1002,8 +1023,10 @@ actor LLMCorrectionManager {
             modelID: selectedModel.id
         )
 
-        // Gera resposta token a token usando sanitizador incremental O(N)
+        // Gera resposta token a token usando sanitizador incremental O(N) e throttle de ~50 ms
         var result = ""
+        var stopReason: GenerateStopReason?
+        var throttler = PartialUpdateThrottler(interval: Self.partialUpdateInterval)
         var streamingSanitizer = LLMStreamingSanitizer(stripOrphanCloseThink: stripOrphanCloseThink)
         let stream = try await container.generate(
             input: input,
@@ -1015,11 +1038,11 @@ actor LLMCorrectionManager {
             switch generation {
             case .chunk(let chunk):
                 result += chunk
-                if let onPartial, let preview = streamingSanitizer.append(chunk) {
+                if let onPartial, let preview = streamingSanitizer.append(chunk), throttler.shouldEmit() {
                     onPartial(preview)
                 }
-            case .info:
-                break
+            case .info(let info):
+                stopReason = info.stopReason
             default:
                 break
             }
@@ -1027,8 +1050,12 @@ actor LLMCorrectionManager {
 
         try Task.checkCancellation()
 
-        let trimmed = Self.sanitizedLLMOutput(
+        if stopReason == .length {
+            Self.logger.warning("Correção LLM atingiu maxTokens (\(maxTokens)); mantendo texto original para evitar truncamento.")
+        }
+        let trimmed = Self.finalizedLLMOutput(
             result,
+            stopReason: stopReason,
             fallback: text,
             stripOrphanCloseThink: stripOrphanCloseThink
         )
@@ -1084,7 +1111,8 @@ actor LLMCorrectionManager {
             chat: [
                 .system(systemPrompt),
                 .user(translationTask),
-            ]
+            ],
+            additionalContext: LLMGenerationProfile.additionalContext(modelID: selectedModel.id)
         )
 
         let input = try await container.prepare(input: userInput)
@@ -1095,6 +1123,8 @@ actor LLMCorrectionManager {
         )
 
         var result = ""
+        var stopReason: GenerateStopReason?
+        var throttler = PartialUpdateThrottler(interval: Self.partialUpdateInterval)
         var streamingSanitizer = LLMStreamingSanitizer(stripOrphanCloseThink: stripOrphanCloseThink)
         let stream = try await container.generate(
             input: input,
@@ -1106,11 +1136,11 @@ actor LLMCorrectionManager {
             switch generation {
             case .chunk(let chunk):
                 result += chunk
-                if let onPartial, let preview = streamingSanitizer.append(chunk) {
+                if let onPartial, let preview = streamingSanitizer.append(chunk), throttler.shouldEmit() {
                     onPartial(preview)
                 }
-            case .info:
-                break
+            case .info(let info):
+                stopReason = info.stopReason
             default:
                 break
             }
@@ -1118,8 +1148,12 @@ actor LLMCorrectionManager {
 
         try Task.checkCancellation()
 
-        let trimmed = Self.sanitizedLLMOutput(
+        if stopReason == .length {
+            Self.logger.warning("Tradução LLM atingiu maxTokens (\(maxTokens)); mantendo texto original para evitar truncamento.")
+        }
+        let trimmed = Self.finalizedLLMOutput(
             result,
+            stopReason: stopReason,
             fallback: text,
             stripOrphanCloseThink: stripOrphanCloseThink
         )
@@ -1188,7 +1222,8 @@ actor LLMCorrectionManager {
             chat: [
                 .system(systemPrompt),
                 .user(termTask),
-            ]
+            ],
+            additionalContext: LLMGenerationProfile.additionalContext(modelID: selectedModel.id)
         )
 
         let input = try await container.prepare(input: userInput)
@@ -1199,6 +1234,8 @@ actor LLMCorrectionManager {
         )
 
         var result = ""
+        var stopReason: GenerateStopReason?
+        var throttler = PartialUpdateThrottler(interval: Self.partialUpdateInterval)
         var streamingSanitizer = LLMStreamingSanitizer(stripOrphanCloseThink: stripOrphanCloseThink)
         let stream = try await container.generate(
             input: input,
@@ -1210,11 +1247,11 @@ actor LLMCorrectionManager {
             switch generation {
             case .chunk(let chunk):
                 result += chunk
-                if let onPartial, let preview = streamingSanitizer.append(chunk) {
+                if let onPartial, let preview = streamingSanitizer.append(chunk), throttler.shouldEmit() {
                     onPartial(preview)
                 }
-            case .info:
-                break
+            case .info(let info):
+                stopReason = info.stopReason
             default:
                 break
             }
@@ -1222,8 +1259,12 @@ actor LLMCorrectionManager {
 
         try Task.checkCancellation()
 
-        let trimmed = Self.sanitizedLLMOutput(
+        if stopReason == .length {
+            Self.logger.warning("Tradução de termo LLM atingiu maxTokens (\(maxTokens)); mantendo termo original para evitar truncamento.")
+        }
+        let trimmed = Self.finalizedLLMOutput(
             result,
+            stopReason: stopReason,
             fallback: term,
             stripOrphanCloseThink: stripOrphanCloseThink
         )
@@ -1233,6 +1274,44 @@ actor LLMCorrectionManager {
     }
 
     // MARK: - Sanitização de Saída (PT-BR + EN)
+
+    /// Intervalo mínimo entre atualizações parciais de streaming para aliviar o MainActor.
+    nonisolated static let partialUpdateInterval: Duration = .milliseconds(50)
+
+    /// Limita emissões de `onPartial` a uma janela mínima (padrão ~50 ms).
+    struct PartialUpdateThrottler: Sendable {
+        private let interval: Duration
+        private var lastEmit: ContinuousClock.Instant?
+
+        init(interval: Duration = LLMCorrectionManager.partialUpdateInterval) {
+            self.interval = interval
+        }
+
+        mutating func shouldEmit(at now: ContinuousClock.Instant = .now) -> Bool {
+            if let lastEmit, lastEmit.duration(to: now) < interval {
+                return false
+            }
+            lastEmit = now
+            return true
+        }
+    }
+
+    /// Finaliza a saída do LLM descartando respostas truncadas por limite de tokens (`.length`).
+    nonisolated static func finalizedLLMOutput(
+        _ raw: String,
+        stopReason: GenerateStopReason?,
+        fallback: String,
+        stripOrphanCloseThink: Bool = false
+    ) -> String {
+        if stopReason == .length {
+            return fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return sanitizedLLMOutput(
+            raw,
+            fallback: fallback,
+            stripOrphanCloseThink: stripOrphanCloseThink
+        )
+    }
 
     /// Preâmbulos de assistente em PT-BR e EN que o modelo nunca deveria emitir.
     /// Todos terminam em `:` para não cortar falas legítimas do usuário ("Claro, posso ir amanhã").

@@ -1,6 +1,6 @@
 import Foundation
 import AppKit
-import os.log
+import os
 
 private let logger = Logger(subsystem: "com.zspeak", category: "LLMCoordinator")
 
@@ -154,6 +154,24 @@ final class LLMCoordinator {
     /// travamento do MLX bloqueie a entrega da transcrição ASR ao usuário.
     static var autoPolishTimeoutSeconds: TimeInterval = 30.0
 
+    /// Guarda de razão de comprimento para impedir que `autoPolish` resuma demais
+    /// ou alucine expansões grandes sobre o texto ditado.
+    nonisolated static func isAcceptableAutoPolishLength(
+        input: String,
+        output: String,
+        minRatio: Double = 0.35,
+        maxRatio: Double = 2.0
+    ) -> Bool {
+        let inCount = input.trimmingCharacters(in: .whitespacesAndNewlines).count
+        let outCount = output.trimmingCharacters(in: .whitespacesAndNewlines).count
+        guard inCount > 0, outCount > 0 else { return false }
+        if inCount < 20 {
+            return outCount <= max(40, Int((Double(inCount) * maxRatio).rounded(.up)))
+        }
+        let ratio = Double(outCount) / Double(inCount)
+        return ratio >= minRatio && ratio <= maxRatio
+    }
+
     /// Executa polimento automático via LLM caso o ditado atinja o threshold configurado
     /// e o modelo local esteja disponível (`.ready` ou `.downloaded`).
     ///
@@ -195,11 +213,11 @@ final class LLMCoordinator {
         lastLLMResult = ""
 
         let effectiveSystemPrompt = buildEffectiveSystemPrompt(for: prompt)
-        let maxTokens = max(
-            LLMGenerationProfile.correctionMaxTokens,
-            (trimmedInput.count * 2) / 3
+        let maxTokens = LLMGenerationProfile.scaledCorrectionMaxTokens(
+            forInputCharacterCount: trimmedInput.count
         )
         let timeoutSeconds = max(0.05, Self.autoPolishTimeoutSeconds)
+        let partialThrottler = OSAllocatedUnfairLock(initialState: LLMCorrectionManager.PartialUpdateThrottler())
 
         let workerTask = Task<String?, Never> { [weak self, llmManager] in
             do {
@@ -208,6 +226,7 @@ final class LLMCoordinator {
                     systemPrompt: effectiveSystemPrompt,
                     maxTokens: maxTokens,
                     onPartial: { [weak self] partial in
+                        guard partialThrottler.withLock({ $0.shouldEmit() }) else { return }
                         Task { @MainActor in
                             guard let self, self.llmCorrectionRunID == runID else { return }
                             self.lastLLMResult = partial
@@ -223,6 +242,10 @@ final class LLMCoordinator {
 
                 let finalOutput = self.applyPostProcessing(to: corrected, modelID: selectedModel.id)
                 guard !finalOutput.isEmpty else { return nil }
+                guard Self.isAcceptableAutoPolishLength(input: trimmedInput, output: finalOutput) else {
+                    logger.warning("autoPolishIfEligible: saída fora da razão 0.35x..2.0x (\(finalOutput.count)/\(trimmedInput.count) chars) — mantendo texto ASR")
+                    return nil
+                }
 
                 self.persistLLMResult?(
                     finalOutput,
@@ -385,11 +408,15 @@ final class LLMCoordinator {
         let originalText = lastTranscription
         let effectiveSystemPrompt = buildEffectiveSystemPrompt(for: prompt)
 
-        // Escala maxTokens com o tamanho do input para não truncar textos longos.
-        let maxTokens = max(
-            LLMGenerationProfile.correctionMaxTokens,
-            (originalText.count * 2) / 3
+        // Escala maxTokens com o tamanho do input (com folga extra para prompts de reescrita).
+        let maxTokens = LLMGenerationProfile.scaledCorrectionMaxTokens(
+            forInputCharacterCount: originalText.count,
+            minimum: 512,
+            multiplierNumerator: 2,
+            multiplierDenominator: 1,
+            headroom: 128
         )
+        let partialThrottler = OSAllocatedUnfairLock(initialState: LLMCorrectionManager.PartialUpdateThrottler())
 
         // Watchdog: cancela a correção travada e libera o estado da UI.
         let timeoutSeconds = Self.correctionTimeout(forMaxTokens: maxTokens)
@@ -418,6 +445,7 @@ final class LLMCoordinator {
                     systemPrompt: effectiveSystemPrompt,
                     maxTokens: maxTokens,
                     onPartial: { [weak self] partial in
+                        guard partialThrottler.withLock({ $0.shouldEmit() }) else { return }
                         Task { @MainActor in
                             guard let self else { return }
                             guard self.llmCorrectionRunID == runID else { return }

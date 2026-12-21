@@ -132,6 +132,36 @@ final class AudioFileTranscriber {
         }
     }
 
+    /// Snapshot detalhado de progresso real da diarização para consumo opcional da UI
+    /// sem alterar a assinatura do case `FileTranscriptionPhase.diarizing`.
+    struct DiarizationProgress: Sendable, Equatable {
+        let elapsed: TimeInterval
+        let estimated: TimeInterval
+        let chunksProcessed: Int
+        let totalChunks: Int
+    }
+
+    /// Caixa de posse única para transferir o buffer PCM ao worker detached sem
+    /// disparar cópia COW (+230 MB/h) no condicionamento in-place.
+    private final class OwnedPCMBuffer: @unchecked Sendable {
+        private var storage: [Float]
+
+        init(_ samples: consuming [Float]) {
+            self.storage = samples
+        }
+
+        init(taking samples: inout [Float]) {
+            self.storage = []
+            swap(&self.storage, &samples)
+        }
+
+        func take() -> [Float] {
+            var local: [Float] = []
+            swap(&local, &storage)
+            return local
+        }
+    }
+
     private static let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "com.zspeak",
         category: "AudioFileTranscriber"
@@ -214,6 +244,7 @@ final class AudioFileTranscriber {
         numSpeakers: Int? = nil,
         preTranscodedURL: URL? = nil,
         retryMeeting: MeetingRecovery? = nil,
+        onDiarizationProgress: (@MainActor (DiarizationProgress) -> Void)? = nil,
         onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
     ) async throws -> FileTranscriptionResult {
         let ext = url.pathExtension.lowercased()
@@ -253,7 +284,7 @@ final class AudioFileTranscriber {
 
         // Fase 2: carrega samples 16 kHz mono float32
         onProgress(.loadingSamples)
-        let samples: [Float]
+        var samples: [Float]
         do {
             samples = try await Self.loadSamplesOffMainActor(from: workingURL, using: loadSamples)
         } catch is CancellationError {
@@ -272,13 +303,30 @@ final class AudioFileTranscriber {
         // Fase 3: transcrição conforme modo
         switch mode {
         case .plain:
-            let finalText = try await transcribePlain(samples: samples, onProgress: onProgress)
+            let shouldRetainSamples = durationSeconds <= Self.maxRetainedPlainDurationSeconds
+            let retainedSamples: [Float]
+            let ownedBox: OwnedPCMBuffer
+            if shouldRetainSamples {
+                retainedSamples = samples
+                ownedBox = OwnedPCMBuffer(samples)
+                samples = []
+            } else {
+                // Acima de 30 min o histórico não persiste o WAV completo; transfere
+                // posse única para condicionar in-place sem pico COW (+230 MB/h).
+                retainedSamples = []
+                ownedBox = OwnedPCMBuffer(taking: &samples)
+            }
+            let finalText = try await transcribePlain(
+                ownedSamples: ownedBox,
+                durationSeconds: durationSeconds,
+                onProgress: onProgress
+            )
             return FileTranscriptionResult(
                 text: finalText,
                 segments: nil,
                 sourceFileName: sourceFileName,
                 durationSeconds: durationSeconds,
-                samples: samples
+                samples: retainedSamples
             )
 
         case .meeting:
@@ -302,7 +350,8 @@ final class AudioFileTranscriber {
             let initialEstimated = Double(samples.count) / 16000.0 / Self.diarizerRTFx
             let tracker = DiarizationProgressTracker(
                 fallbackEstimated: initialEstimated,
-                onProgress: onProgress
+                onProgress: onProgress,
+                onDetailedProgress: onDiarizationProgress
             )
             tracker.emitInitial()
             let pollTask = Task { @MainActor in
@@ -335,13 +384,22 @@ final class AudioFileTranscriber {
 
             // Se diarização retornou nada, faz fallback para texto corrido.
             if speakerSegments.isEmpty {
-                let finalText = try await transcribePlain(samples: samples, onProgress: onProgress)
+                let shouldRetainSamples = durationSeconds <= Self.maxRetainedPlainDurationSeconds
+                let retainedSamples = shouldRetainSamples ? samples : []
+                let ownedBox = shouldRetainSamples
+                    ? OwnedPCMBuffer(samples)
+                    : OwnedPCMBuffer(taking: &samples)
+                let finalText = try await transcribePlain(
+                    ownedSamples: ownedBox,
+                    durationSeconds: durationSeconds,
+                    onProgress: onProgress
+                )
                 return FileTranscriptionResult(
                     text: finalText,
                     segments: nil,
                     sourceFileName: sourceFileName,
                     durationSeconds: durationSeconds,
-                    samples: samples
+                    samples: retainedSamples
                 )
             }
 
@@ -490,11 +548,11 @@ final class AudioFileTranscriber {
     }
 
     private func transcribePlain(
-        samples: [Float],
+        ownedSamples: OwnedPCMBuffer,
+        durationSeconds: Double,
         onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
     ) async throws -> String {
         try Task.checkCancellation()
-        let durationSeconds = Double(samples.count) / 16000.0
         let isLongFile = durationSeconds > Self.longFileDurationThresholdSeconds
         let shouldWriteDiskBackedWAV = isLongFile && transcribeLongFile != nil
 
@@ -518,7 +576,7 @@ final class AudioFileTranscriber {
             // Condicionamento, padding e gravação do WAV temporário rodam fora do
             // MainActor para não travar a UI em arquivos longos (ex.: 30 min+).
             let preparedArtifact = try await Self.preparePlainAudioOffMainActor(
-                samples: samples,
+                ownedSamples: ownedSamples,
                 writeDiskBackedWAV: shouldWriteDiskBackedWAV,
                 writeWAV: writeTempWAV
             )
@@ -578,27 +636,40 @@ final class AudioFileTranscriber {
         private let started = Date()
         private let fallbackEstimated: TimeInterval
         private let onProgress: @MainActor (FileTranscriptionPhase) -> Void
+        private let onDetailedProgress: (@MainActor (DiarizationProgress) -> Void)?
         private var latestEstimated: TimeInterval
+        private var latestChunksProcessed = 0
+        private var latestTotalChunks = 0
         private var hasRealProgress = false
         private var closed = false
 
         init(
             fallbackEstimated: TimeInterval,
-            onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
+            onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void,
+            onDetailedProgress: (@MainActor (DiarizationProgress) -> Void)? = nil
         ) {
             self.fallbackEstimated = fallbackEstimated
             self.latestEstimated = fallbackEstimated
             self.onProgress = onProgress
+            self.onDetailedProgress = onDetailedProgress
         }
 
         func emitInitial() {
             guard !closed else { return }
             onProgress(.diarizing(elapsed: 0, estimated: fallbackEstimated))
+            onDetailedProgress?(DiarizationProgress(
+                elapsed: 0,
+                estimated: fallbackEstimated,
+                chunksProcessed: 0,
+                totalChunks: 0
+            ))
         }
 
         func update(chunksProcessed: Int, totalChunks: Int) {
             guard !closed else { return }
             let elapsed = Date().timeIntervalSince(started)
+            latestChunksProcessed = max(0, chunksProcessed)
+            latestTotalChunks = max(0, totalChunks)
             let updated = AudioFileTranscriber.diarizationEstimatedTotal(
                 elapsed: elapsed,
                 chunksProcessed: chunksProcessed,
@@ -610,6 +681,12 @@ final class AudioFileTranscriber {
                 hasRealProgress = true
             }
             onProgress(.diarizing(elapsed: elapsed, estimated: latestEstimated))
+            onDetailedProgress?(DiarizationProgress(
+                elapsed: elapsed,
+                estimated: latestEstimated,
+                chunksProcessed: latestChunksProcessed,
+                totalChunks: latestTotalChunks
+            ))
         }
 
         func tick() {
@@ -617,6 +694,12 @@ final class AudioFileTranscriber {
             let elapsed = Date().timeIntervalSince(started)
             let estimated = hasRealProgress ? max(elapsed, latestEstimated) : fallbackEstimated
             onProgress(.diarizing(elapsed: elapsed, estimated: estimated))
+            onDetailedProgress?(DiarizationProgress(
+                elapsed: elapsed,
+                estimated: estimated,
+                chunksProcessed: latestChunksProcessed,
+                totalChunks: latestTotalChunks
+            ))
         }
 
         func close() {
@@ -650,10 +733,22 @@ final class AudioFileTranscriber {
             try AudioFileTranscriber.writeTemporaryWAV(samples: samples, sampleRate: sampleRate)
         }
     ) async throws -> (samples: [Float], tempWAV: URL?) {
+        try await preparePlainAudioOffMainActor(
+            ownedSamples: OwnedPCMBuffer(samples),
+            writeDiskBackedWAV: writeDiskBackedWAV,
+            writeWAV: writeWAV
+        )
+    }
+
+    private nonisolated static func preparePlainAudioOffMainActor(
+        ownedSamples: OwnedPCMBuffer,
+        writeDiskBackedWAV: Bool,
+        writeWAV: @escaping @Sendable ([Float], Int) throws -> URL
+    ) async throws -> (samples: [Float], tempWAV: URL?) {
         try Task.checkCancellation()
         let task = Task.detached(priority: .userInitiated) { () throws -> (samples: [Float], tempWAV: URL?) in
             try Task.checkCancellation()
-            var working = samples
+            var working = ownedSamples.take()
             SpeechSignalConditioner.conditionAudioInPlaceIfEnabled(&working)
             try Task.checkCancellation()
             let shouldPadBoundaries = shouldApplyPlainBoundaryPadding(sampleCount: working.count)
@@ -682,7 +777,7 @@ final class AudioFileTranscriber {
                 throw error
             }
             // O caminho em disco só consome a URL. Libera o PCM condicionado
-            // antes da inferência e preserva o original para o histórico.
+            // antes da inferência e preserva o original apenas quando abaixo do limite.
             return ([], wavURL)
         }
         return try await withTaskCancellationHandler {
@@ -727,6 +822,10 @@ final class AudioFileTranscriber {
     /// Limite a partir do qual arquivos `.plain` ativam `transcribeDiskBacked` +
     /// `dualDecodeArbitration: true` + `transcriptionProgressStream`.
     nonisolated static let longFileDurationThresholdSeconds: Double = 30.0
+
+    /// Acima de 30 min, o modo `.plain` não retém o `[Float]` completo em RAM
+    /// (sincronizado com `FileTranscriptionCoordinator.maxPersistedAudioDurationSeconds`).
+    nonisolated static let maxRetainedPlainDurationSeconds: Double = 30 * 60
 
     /// Máximo de samples PCM 16-bit mono suportado pelo cabeçalho RIFF/WAV de 32 bits (~4 GB).
     nonisolated static let maxWAVSampleCount: Int = (Int(UInt32.max) - 36) / MemoryLayout<Int16>.size
