@@ -167,7 +167,11 @@ struct AudioFileView: View {
                     }
                 }
 
-                if mode == .meeting, let segments = selectedItem?.result?.segments, !segments.isEmpty {
+                if Self.shouldShowDetailSection(
+                    items: items,
+                    selectedItem: selectedItem,
+                    mode: mode
+                ) {
                     detailSection
                 }
             }
@@ -213,6 +217,28 @@ struct AudioFileView: View {
         }
     }
 
+    /// Exibe `detailSection` para progresso de item único, erro selecionado ou resultado de reunião.
+    static func shouldShowDetailSection(
+        items: [FileTranscriptionQueue.Item],
+        selectedItem: FileTranscriptionQueue.Item?,
+        mode: AudioFileTranscriber.Mode
+    ) -> Bool {
+        if items.count == 1, let only = items.first, only.status.isRunning {
+            return true
+        }
+        let effectiveSelected = selectedItem ?? (items.count == 1 ? items.first : nil)
+        if let selected = effectiveSelected {
+            if case .failed = selected.status { return true }
+            if mode == .meeting,
+               selected.status == .done,
+               let segments = selected.result?.segments,
+               !segments.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Detalhe do item selecionado: progresso (quando é o único da fila),
     /// resultado, ou erro.
     @ViewBuilder
@@ -223,7 +249,7 @@ struct AudioFileView: View {
                 fileName: only.fileName,
                 onCancel: { queue.cancel(itemID: only.id) }
             )
-        } else if let selected = selectedItem {
+        } else if let selected = selectedItem ?? (items.count == 1 ? items.first : nil) {
             switch selected.status {
             case .done:
                 if let result = selected.result {
@@ -439,6 +465,7 @@ struct AudioFileView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel("Modo de transcrição")
             .frame(width: 210)
             .disabled(queue.isRunning)
         }
@@ -1050,6 +1077,7 @@ private struct SpeakerRow: View {
             TextField(speakerId, text: nameBinding)
                 .textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 220)
+                .accessibilityLabel("Nome do interlocutor \(speakerId)")
 
             Spacer()
         }
@@ -1178,6 +1206,7 @@ private struct SpeakersHintPicker: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel("Número de interlocutores")
             .disabled(isDisabled)
         }
     }
@@ -1288,13 +1317,15 @@ private struct FileSourceTabs: View {
         HStack(spacing: 8) {
             ForEach(FileSource.allCases) { candidate in
                 let isActive = candidate == source
+                let itemCount = count(for: candidate)
                 Button {
                     source = candidate
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: candidate.icon)
+                            .accessibilityHidden(true)
                         Text(candidate.title)
-                        Text("\(count(for: candidate))")
+                        Text("\(itemCount)")
                             .font(.caption.monospacedDigit())
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
@@ -1310,6 +1341,9 @@ private struct FileSourceTabs: View {
                     .foregroundStyle(isActive ? Color.primary : Color.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(candidate.title), \(itemCount) \(itemCount == 1 ? "item" : "itens")")
+                .accessibilityAddTraits(isActive ? .isSelected : [])
+                .accessibilityHint(isActive ? "Aba selecionada" : "Alterna para a aba \(candidate.title)")
             }
             Spacer()
         }
@@ -1364,6 +1398,8 @@ private struct FileRow: View {
                             .imageScale(.large)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isSelected ? "Desmarcar \(title)" : "Selecionar \(title)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -1397,6 +1433,7 @@ private struct FileRow: View {
                     }
                     .buttonStyle(.plain)
                     .help(isExpanded ? "Recolher" : "Ver transcrição")
+                    .accessibilityLabel(isExpanded ? "Recolher transcrição de \(title)" : "Expandir transcrição de \(title)")
                     Button("Transcrever de novo", action: onTranscribe).controlSize(.small)
                 } else {
                     Button("Transcrever", action: onTranscribe).controlSize(.small)

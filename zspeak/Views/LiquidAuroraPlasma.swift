@@ -899,9 +899,10 @@ struct LiquidAuroraRecordingDot: View {
     let reduceMotion: Bool
     var phaseOverride: TimeInterval? = nil
     var diameter: CGFloat = 8
+    var isActive: Bool = true
 
     var body: some View {
-        if reduceMotion || phaseOverride != nil {
+        if !isActive || reduceMotion || phaseOverride != nil {
             dot(opacity: 1.0)
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
