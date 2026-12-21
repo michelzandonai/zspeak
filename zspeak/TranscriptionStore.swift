@@ -75,6 +75,11 @@ final class TranscriptionStore {
     @ObservationIgnored
     private let userDefaults: UserDefaults
 
+    /// Rastreia gravações e remoções de WAV em andamento para evitar `persistQueue.sync` no `@MainActor`
+    /// quando o arquivo consultado não possui operação pendente na fila.
+    @ObservationIgnored
+    private let wavTracker = PendingWAVTracker()
+
     /// Fila serial dedicada a encode + I/O. Fora da main thread.
     @ObservationIgnored
     private let persistQueue: DispatchQueue
@@ -375,6 +380,34 @@ final class TranscriptionStore {
         if !record.localOnly { onLocalMutation?() }
     }
 
+    /// Versão assíncrona de `deleteRecord` que aguarda a persistência sem bloquear o `@MainActor`.
+    func deleteRecordAsync(_ record: TranscriptionRecord) async {
+        guard !requiresRecovery, recordsByID[record.id] != nil else { return }
+        let now = Date()
+        var tombstone = record
+        tombstone.updatedAt = now
+        tombstone.deletedAt = now
+        deletedTombstones.removeAll { $0.id == record.id }
+        if !record.localOnly {
+            deletedTombstones.append(tombstone)
+            if trackPendingUploads { pendingUploads.insert(record.id) }
+        }
+        _ = compactDeletedTombstones(referenceDate: now)
+
+        records.removeAll { $0.id == record.id }
+
+        if let fileName = record.audioFileName {
+            preservedAudioFileNames.remove(fileName)
+            deferredAudioRemoval.append(audioDir.appendingPathComponent(fileName))
+        }
+
+        saveJSON()
+        if record.audioFileName != nil {
+            await waitForPendingSavesAsync()
+        }
+        if !record.localOnly { onLocalMutation?() }
+    }
+
     func syncableRecords(since: Date? = nil) -> [MacCloudTranscriptionDTO] {
         guard !requiresRecovery else { return [] }
         let combined = records + deletedTombstones
@@ -567,9 +600,12 @@ final class TranscriptionStore {
         pendingRemoteRetention = nil
         guard !requiresRecovery else { records.removeAll(); return }
         if preserveAudioFiles {
-            // Drena gravações de WAV pendentes para catalogar todos os arquivos existentes
-            persistQueue.sync { }
+            // Preserva imediatamente nomes em memória, pendentes de escrita e já existentes em disco
+            // sem bloquear o @MainActor com `persistQueue.sync`.
             for fileName in records.compactMap(\.audioFileName) {
+                preservedAudioFileNames.insert(fileName)
+            }
+            for fileName in wavTracker.pendingWriteNames() {
                 preservedAudioFileNames.insert(fileName)
             }
             if let existingFiles = try? FileManager.default.contentsOfDirectory(
@@ -600,11 +636,38 @@ final class TranscriptionStore {
     }
 
     /// Retorna URL do arquivo WAV se existir.
+    /// Evita `persistQueue.sync` no `@MainActor` quando não há gravação/remoção pendente para o arquivo.
     func audioURL(for record: TranscriptionRecord) -> URL? {
         guard let fileName = record.audioFileName else { return nil }
-        persistQueue.sync { }
+        if wavTracker.hasPendingOperation(for: fileName) {
+            persistQueue.sync { }
+        }
         let url = audioDir.appendingPathComponent(fileName)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Resolve a URL do arquivo WAV aguardando operações pendentes fora do `@MainActor`.
+    func audioURLAsync(for record: TranscriptionRecord) async -> URL? {
+        guard let fileName = record.audioFileName else { return nil }
+        let url = audioDir.appendingPathComponent(fileName)
+        let hasPending = wavTracker.hasPendingOperation(for: fileName)
+        let queue = hasPending ? persistQueue : DispatchQueue.global(qos: .userInitiated)
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let resolved = FileManager.default.fileExists(atPath: url.path) ? url : nil
+                continuation.resume(returning: resolved)
+            }
+        }
+    }
+
+    /// Aguarda operações enfileiradas de persistência sem bloquear o `@MainActor`.
+    func waitForPendingSavesAsync() async {
+        let queue = persistQueue
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
     }
 
     // MARK: - Persistência JSON
@@ -626,10 +689,20 @@ final class TranscriptionStore {
         let preservedSnapshot = preservedAudioFileNames.sorted()
         let pending = Array(pendingUploads)
         let removals = deferredAudioRemoval
+        let removalNames = removals.map(\.lastPathComponent)
         deferredAudioRemoval.removeAll()
         let file = historyFile
+        let tracker = wavTracker
+        if !removalNames.isEmpty {
+            tracker.beginRemovals(removalNames)
+        }
 
         persistQueue.async {
+            defer {
+                if !removalNames.isEmpty {
+                    tracker.endRemovals(removalNames)
+                }
+            }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -705,10 +778,135 @@ final class TranscriptionStore {
 
     private func enqueueSaveWAV(samples: [Float], fileName: String) {
         let url = audioDir.appendingPathComponent(fileName)
+        let tracker = wavTracker
+        tracker.beginWrite(fileName)
         persistQueue.async {
-            let data = encodeWAV(samples: samples)
+            defer { tracker.endWrite(fileName) }
+            let data = Self.encodeWAV(samples: samples)
             try? data.write(to: url, options: .atomic)
         }
+    }
+
+    /// Codifica samples Float 16kHz mono como WAV PCM 16-bit em buffer único contíguo.
+    nonisolated static func encodeWAV(samples: [Float]) -> Data {
+        let sampleRate: UInt32 = 16000
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let bytesPerSample = bitsPerSample / 8
+        let dataSize = UInt32(samples.count) * UInt32(bytesPerSample)
+        let fileSize = 36 + dataSize
+
+        var fileData = Data(count: 44 + Int(dataSize))
+        fileData.withUnsafeMutableBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+
+            func writeASCII(_ text: StaticString, at offset: Int) {
+                base.advanced(by: offset).copyMemory(from: text.utf8Start, byteCount: text.utf8CodeUnitCount)
+            }
+            func writeUInt32(_ value: UInt32, at offset: Int) {
+                var le = value.littleEndian
+                withUnsafeBytes(of: &le) { bytes in
+                    if let src = bytes.baseAddress {
+                        base.advanced(by: offset).copyMemory(from: src, byteCount: 4)
+                    }
+                }
+            }
+            func writeUInt16(_ value: UInt16, at offset: Int) {
+                var le = value.littleEndian
+                withUnsafeBytes(of: &le) { bytes in
+                    if let src = bytes.baseAddress {
+                        base.advanced(by: offset).copyMemory(from: src, byteCount: 2)
+                    }
+                }
+            }
+
+            // RIFF header
+            writeASCII("RIFF", at: 0)
+            writeUInt32(fileSize, at: 4)
+            writeASCII("WAVE", at: 8)
+
+            // fmt chunk
+            writeASCII("fmt ", at: 12)
+            writeUInt32(16, at: 16)
+            writeUInt16(1, at: 20)
+            writeUInt16(numChannels, at: 22)
+            writeUInt32(sampleRate, at: 24)
+            writeUInt32(sampleRate * UInt32(numChannels) * UInt32(bytesPerSample), at: 28)
+            writeUInt16(numChannels * bytesPerSample, at: 32)
+            writeUInt16(bitsPerSample, at: 34)
+
+            // data chunk
+            writeASCII("data", at: 36)
+            writeUInt32(dataSize, at: 40)
+
+            // PCM16 gravado direto no bloco final sem `append(littleEndian:)` amostra a amostra.
+            let pcmBytes = rawBuffer.bindMemory(to: UInt8.self)
+            samples.withUnsafeBufferPointer { sampleBuffer in
+                var byteOffset = 44
+                for index in 0..<sampleBuffer.count {
+                    let sample = sampleBuffer[index]
+                    let clamped = sample.isFinite ? max(-1.0, min(1.0, sample)) : 0
+                    let raw = UInt16(bitPattern: Int16(clamped * 32767.0))
+                    pcmBytes[byteOffset] = UInt8(truncatingIfNeeded: raw)
+                    pcmBytes[byteOffset + 1] = UInt8(truncatingIfNeeded: raw >> 8)
+                    byteOffset += 2
+                }
+            }
+        }
+        return fileData
+    }
+}
+
+/// Rastreamento thread-safe de contadores de WAVs em escrita/remoção na `persistQueue`.
+private final class PendingWAVTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var writes: [String: Int] = [:]
+    private var removals: [String: Int] = [:]
+
+    func beginWrite(_ fileName: String) {
+        lock.withLock { writes[fileName, default: 0] += 1 }
+    }
+
+    func endWrite(_ fileName: String) {
+        lock.withLock {
+            guard let count = writes[fileName] else { return }
+            if count <= 1 {
+                writes.removeValue(forKey: fileName)
+            } else {
+                writes[fileName] = count - 1
+            }
+        }
+    }
+
+    func beginRemovals(_ fileNames: [String]) {
+        lock.withLock {
+            for name in fileNames {
+                removals[name, default: 0] += 1
+            }
+        }
+    }
+
+    func endRemovals(_ fileNames: [String]) {
+        lock.withLock {
+            for name in fileNames {
+                guard let count = removals[name] else { continue }
+                if count <= 1 {
+                    removals.removeValue(forKey: name)
+                } else {
+                    removals[name] = count - 1
+                }
+            }
+        }
+    }
+
+    func hasPendingOperation(for fileName: String) -> Bool {
+        lock.withLock {
+            writes[fileName] != nil || removals[fileName] != nil
+        }
+    }
+
+    func pendingWriteNames() -> [String] {
+        lock.withLock { Array(writes.keys) }
     }
 }
 
@@ -742,48 +940,6 @@ enum TranscriptionStoreRetention {
     static func audioLabel(for limit: Int) -> String {
         limit == 0 ? "Ilimitado" : "\(limit) áudios"
     }
-}
-
-/// Codifica samples Float 16kHz mono como WAV PCM 16-bit. Pure, safe off-main.
-fileprivate func encodeWAV(samples: [Float]) -> Data {
-    let sampleRate: UInt32 = 16000
-    let numChannels: UInt16 = 1
-    let bitsPerSample: UInt16 = 16
-    let bytesPerSample = bitsPerSample / 8
-    let dataSize = UInt32(samples.count) * UInt32(bytesPerSample)
-    let fileSize = 36 + dataSize
-
-    var header = Data()
-
-    // RIFF header
-    header.append(contentsOf: "RIFF".utf8)
-    header.append(littleEndian: fileSize)
-    header.append(contentsOf: "WAVE".utf8)
-
-    // fmt chunk
-    header.append(contentsOf: "fmt ".utf8)
-    header.append(littleEndian: UInt32(16))
-    header.append(littleEndian: UInt16(1))
-    header.append(littleEndian: numChannels)
-    header.append(littleEndian: sampleRate)
-    header.append(littleEndian: sampleRate * UInt32(numChannels) * UInt32(bytesPerSample))
-    header.append(littleEndian: numChannels * bytesPerSample)
-    header.append(littleEndian: bitsPerSample)
-
-    // data chunk
-    header.append(contentsOf: "data".utf8)
-    header.append(littleEndian: dataSize)
-
-    var pcmData = Data(capacity: Int(dataSize))
-    for sample in samples {
-        let clamped = max(-1.0, min(1.0, sample))
-        let int16Value = Int16(clamped * 32767.0)
-        pcmData.append(littleEndian: int16Value)
-    }
-
-    var fileData = header
-    fileData.append(pcmData)
-    return fileData
 }
 
 // MARK: - Registry de filas de persistência (uma por path)
@@ -828,14 +984,5 @@ final class StoreLog: @unchecked Sendable {
         } catch {
             log("Falha ao criar backup de \(fileURL.lastPathComponent): \(error)")
         }
-    }
-}
-
-// MARK: - Data helper para escrever little-endian
-
-private extension Data {
-    mutating func append<T: FixedWidthInteger>(littleEndian value: T) {
-        var le = value.littleEndian
-        Swift.withUnsafeBytes(of: &le) { self.append(contentsOf: $0) }
     }
 }
