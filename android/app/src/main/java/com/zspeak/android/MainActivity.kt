@@ -783,10 +783,10 @@ class MainActivity : AppCompatActivity() {
     private fun currentVersionInfo(): Pair<String, Int> {
         return runCatching {
             val info = packageManager.getPackageInfo(packageName, 0)
-            val name = info.versionName ?: "1.0.108"
+            val name = info.versionName ?: "1.0.110"
             val code = PackageInfoCompat.getLongVersionCode(info).toInt()
             name to code
-        }.getOrDefault("1.0.108" to 208)
+        }.getOrDefault("1.0.110" to 210)
     }
 
     private fun checkForUpdates(force: Boolean) {

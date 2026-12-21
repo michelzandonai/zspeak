@@ -46,7 +46,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     public AppController()
     {
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.108";
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.110";
         _cloudAccountStore = new CloudAccountStore(tokenStorage: new DpapiCloudTokenStorage());
         _cloudClient = new CloudSyncClient(appVersion: version);
         _cloudSync = new CloudSyncManager(
@@ -142,7 +142,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         ? $"{item.CreatedAt.LocalDateTime:dd/MM/yyyy · HH:mm} · {item.AudioSeconds:F1}s de áudio · RTF {item.RealTimeFactor:F2}"
         : string.Empty;
     public string MicrophoneSummary => SelectedMicrophone?.Name ?? "Não encontrado";
-    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.108"}";
+    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.110"}";
     public string HistoryRetentionSummary => $"{_settings.HistoryRetentionLimit:N0} textos · {_settings.AudioRetentionLimit:N0} áudios";
     public string AudioRetentionDescription => _settings.SaveHistoryAudio
         ? $"Mantém até {_settings.AudioRetentionLimit:N0} áudios recentes neste computador para transcrever novamente."

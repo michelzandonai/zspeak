@@ -75,7 +75,7 @@ final class MacCloudSyncClient: MacCloudSyncClientProtocol, @unchecked Sendable 
             self.session = URLSession(configuration: config)
         }
         self.deviceName = deviceName ?? (Host.current().localizedName ?? "Mac")
-        self.appVersion = appVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.103")
+        self.appVersion = appVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.110")
     }
 
     func authConfig(baseURL: String) async throws -> MacCloudAuthConfigResponse {
