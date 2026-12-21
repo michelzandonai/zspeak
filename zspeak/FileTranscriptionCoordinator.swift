@@ -53,9 +53,9 @@ final class FileTranscriptionCoordinator {
     /// Copia o texto final para o clipboard.
     private let textInserter: any TextInserting
 
-    /// Evita gerar WAVs enormes no histórico para gravações longas importadas.
-    /// O resultado atual ainda mantém os samples em memória para a UI enquanto aberto.
-    private static let maxPersistedAudioDurationSeconds: Double = 30 * 60
+    /// Evita gerar WAVs enormes no histórico e libera os samples completos da RAM
+    /// para gravações longas importadas (> 30 min), preservando apenas previews de voz em reuniões.
+    static let maxPersistedAudioDurationSeconds: Double = 30 * 60
 
     init(
         transcribe: @escaping @MainActor ([Float]) async throws -> String,
@@ -124,7 +124,8 @@ final class FileTranscriptionCoordinator {
             }
         }()
 
-        let samplesForHistory: [Float]? = result.durationSeconds <= Self.maxPersistedAudioDurationSeconds
+        let shouldKeepSamples = result.durationSeconds <= Self.maxPersistedAudioDurationSeconds
+        let samplesForHistory: [Float]? = shouldKeepSamples
             ? result.samples
             : nil
 
@@ -144,7 +145,40 @@ final class FileTranscriptionCoordinator {
             textInserter.copyToClipboard(result.text)
         }
 
-        return FileTranscriptionOutcome(result: result, recordID: newID)
+        let returnedResult = Self.releaseSamplesIfOversized(result, mode: mode)
+        return FileTranscriptionOutcome(result: returnedResult, recordID: newID)
+    }
+
+    /// Libera o buffer PCM completo quando o arquivo ultrapassa `maxPersistedAudioDurationSeconds`.
+    /// No modo `.meeting`, gera antes os recortes curtos (<=10 s) por speaker caso ainda não existam.
+    static func releaseSamplesIfOversized(
+        _ result: FileTranscriptionResult,
+        mode: AudioFileTranscriber.Mode
+    ) -> FileTranscriptionResult {
+        guard result.durationSeconds > maxPersistedAudioDurationSeconds,
+              !result.samples.isEmpty else {
+            return result
+        }
+        var speakerPreviews = result.speakerPreviews
+        if mode == .meeting, speakerPreviews.isEmpty, let segments = result.segments {
+            for (speaker, speakerSegments) in Dictionary(grouping: segments, by: \.speakerId) {
+                speakerPreviews[speaker] = SpeakerSnippetBuilder.buildSnippet(
+                    samples: result.samples,
+                    segments: speakerSegments,
+                    speakerId: speaker
+                )
+            }
+        }
+        return FileTranscriptionResult(
+            text: result.text,
+            segments: result.segments,
+            sourceFileName: result.sourceFileName,
+            durationSeconds: result.durationSeconds,
+            samples: [],
+            speakerPreviews: speakerPreviews,
+            failedSegments: result.failedSegments,
+            meetingRecovery: result.meetingRecovery
+        )
     }
 
     /// Atualiza o map de nomes de speakers de um registro de transcrição (modo Reunião).

@@ -161,7 +161,7 @@ final class PreRollBuffer: @unchecked Sendable {
     private var writeIndex: Int = 0
     private var hasWrapped: Bool = false
     private var lastSampleTime: CFAbsoluteTime?
-    private let lock = NSLock()
+    private var lock = os_unfair_lock()
 
     init(capacity: Int) {
         self.capacity = max(0, capacity)
@@ -170,31 +170,56 @@ final class PreRollBuffer: @unchecked Sendable {
 
     func append(_ newSamples: [Float], at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
         guard capacity > 0, !newSamples.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
+        newSamples.withUnsafeBufferPointer { span in
+            append(span, at: timestamp)
+        }
+    }
+
+    /// Variante sem alocação intermediária para consumo direto do buffer do resampler.
+    func append(_ newSamples: UnsafeBufferPointer<Float>, at timestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        let count = newSamples.count
+        guard capacity > 0, count > 0, let srcBase = newSamples.baseAddress else { return }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         lastSampleTime = timestamp
-        for sample in newSamples {
-            storage[writeIndex] = sample
-            writeIndex += 1
-            if writeIndex >= capacity {
-                writeIndex = 0
-                hasWrapped = true
+        if count >= capacity {
+            let startOffset = count - capacity
+            storage.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                dstBase.update(from: srcBase.advanced(by: startOffset), count: capacity)
             }
+            writeIndex = 0
+            hasWrapped = true
+            return
+        }
+        let firstPart = min(count, capacity - writeIndex)
+        let secondPart = count - firstPart
+        storage.withUnsafeMutableBufferPointer { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            dstBase.advanced(by: writeIndex).update(from: srcBase, count: firstPart)
+            if secondPart > 0 {
+                dstBase.update(from: srcBase.advanced(by: firstPart), count: secondPart)
+            }
+        }
+        writeIndex += count
+        if writeIndex >= capacity {
+            writeIndex -= capacity
+            hasWrapped = true
         }
     }
 
     /// Um engine pode continuar marcado como ativo após o Bluetooth parar de
     /// entregar áudio. Só reutilizamos o pre-roll se houve samples recentes.
     func hasRecentSamples(now: CFAbsoluteTime, maxAge: TimeInterval) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         return hasRecentActivityLocked(now: now, maxAge: maxAge) && (hasWrapped || writeIndex > 0)
     }
 
     /// Drenar o pre-roll não significa que o hardware parou de enviar áudio.
     func hasRecentActivity(now: CFAbsoluteTime, maxAge: TimeInterval) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         return hasRecentActivityLocked(now: now, maxAge: maxAge)
     }
 
@@ -207,8 +232,8 @@ final class PreRollBuffer: @unchecked Sendable {
     /// Retorna as amostras em ordem cronológica (mais antiga primeiro).
     func snapshot() -> [Float] {
         guard capacity > 0 else { return [] }
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         return orderedSamplesLocked()
     }
 
@@ -218,8 +243,8 @@ final class PreRollBuffer: @unchecked Sendable {
     /// ~11 ms do primeiro fonema).
     func drainOrdered() -> [Float] {
         guard capacity > 0 else { return [] }
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         let result = orderedSamplesLocked()
         writeIndex = 0
         hasWrapped = false
@@ -238,8 +263,8 @@ final class PreRollBuffer: @unchecked Sendable {
     }
 
     func clear() {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         writeIndex = 0
         hasWrapped = false
         lastSampleTime = nil
@@ -250,26 +275,34 @@ final class PreRollBuffer: @unchecked Sendable {
 /// Necessário porque o tap roda na audio render thread, fora do actor
 final class SynchronizedBuffer: @unchecked Sendable {
     private var samples: [Float] = []
-    private let lock = NSLock()
+    private var lock = os_unfair_lock()
 
     func append(_ newSamples: [Float]) {
-        lock.lock()
+        guard !newSamples.isEmpty else { return }
+        newSamples.withUnsafeBufferPointer { span in
+            append(span)
+        }
+    }
+
+    func append(_ newSamples: UnsafeBufferPointer<Float>) {
+        guard !newSamples.isEmpty else { return }
+        os_unfair_lock_lock(&lock)
         samples.append(contentsOf: newSamples)
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func drain() -> [Float] {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         let result = samples
         samples.removeAll()
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
         return result
     }
 
     func clear() {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         samples.removeAll()
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     /// Pré-aloca capacidade antes de começar a gravar. Evita realocações do
@@ -277,14 +310,14 @@ final class SynchronizedBuffer: @unchecked Sendable {
     /// uma vez por `start()` — o reset para [] em drain() libera e re-aloca no
     /// próximo start, então este reserveCapacity precisa vir depois de clear()/drain().
     func reserveCapacity(_ capacity: Int) {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         samples.reserveCapacity(capacity)
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
         return samples.count
     }
 }
@@ -573,6 +606,8 @@ actor AudioCapture {
     var isCapturing: Bool { isRunning }
     /// Exposto para testes/diagnóstico — indica se há engine em hot window.
     var isHot: Bool { isHotWindowActive }
+    /// Exposto para testes/diagnóstico — contagem de resets do resampler.
+    var resamplerResetCount: Int { streamResampler.resetCount }
 
     /// Saúde da captura real, inclusive quando o Bluetooth mantém o engine
     /// aparentemente ativo sem entregar buffers. Silêncio válido conta como áudio.
@@ -631,6 +666,7 @@ actor AudioCapture {
         if isRunning && !isHotWindowActive {
             engine.removeInputTap()
             engine.stop()
+            streamResampler.reset()
             isRunning = false
         }
 
@@ -663,6 +699,7 @@ actor AudioCapture {
         firstResampleLogged.reset()
         if !canReusePrewarm {
             preRollBuffer.clear()
+            streamResampler.reset()
         }
         currentDeviceUID = deviceUID
         audioLevelMonitor.reset()
@@ -723,6 +760,7 @@ actor AudioCapture {
                     logger.error("start: engine falhou (\(String(describing: error), privacy: .private)) — retry único após 250ms")
                     engine.stop()
                     engine.removeInputTap()
+                    streamResampler.reset()
                     try await Task.sleep(nanoseconds: 250_000_000)
                     replaceEngine()
                     try await startEngine(deviceUID: deviceUID, baseMeta: baseMeta)
@@ -733,6 +771,7 @@ actor AudioCapture {
         } catch {
             engine.stop()
             engine.removeInputTap()
+            streamResampler.reset()
             isRecordingToMain.set(false)
             isRunning = false
             liveSampleEmitter.deactivate()
@@ -781,7 +820,12 @@ actor AudioCapture {
 
         if let uid = deviceUID {
             logger.debug("warmUp: trocando default input do HAL para \(uid, privacy: .private)")
-            try await overrideSystemDefaultInput(uniqueID: uid, scope: "warmup")
+            do {
+                try await overrideSystemDefaultInput(uniqueID: uid, scope: "warmup")
+            } catch {
+                streamResampler.reset()
+                throw error
+            }
         }
 
         replaceEngine()
@@ -790,11 +834,13 @@ actor AudioCapture {
 
         let hwFormat = engine.inputFormat
         guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
+            streamResampler.reset()
             restoreSystemDefaultInput()
             throw AudioCaptureError.invalidFormat
         }
 
         preRollBuffer.clear()
+        streamResampler.reset()
         isRecordingToMain.set(false)
         timedSamplesHandler = nil
         firstSampleScheduled.reset()
@@ -816,6 +862,7 @@ actor AudioCapture {
             PerfSignposter.end(iStart, metadata: warmMeta)
             engine.removeInputTap()
             engine.stop()
+            streamResampler.reset()
             restoreSystemDefaultInput()
             isRunning = false
             isHotWindowActive = false
@@ -993,31 +1040,44 @@ actor AudioCapture {
             // Mede custo do PRIMEIRO resample (1× por sessão).
             let measureFirstResample = recording && firstResampleLatch.setIfZero()
             do {
-                let resampled: [Float]
+                var sampleCount = 0
+                var timedCopy: [Float]?
+                var emittedLive: LiveSampleEmitter.PendingEmission?
+                let consume: (UnsafeBufferPointer<Float>) -> Void = { span in
+                    guard !span.isEmpty else { return }
+                    sampleCount = span.count
+                    // Ring de pre-roll é alimentado SEMPRE que o tap roda — serve
+                    // tanto para cobrir o gap de abertura quanto para o gap entre
+                    // gravações consecutivas dentro da mesma hot window.
+                    ringBuffer.append(span, at: tapTime)
+                    if recording {
+                        // No modo combinado, a mistura é o único buffer completo:
+                        // não duplica gravações longas em memória no microfone.
+                        if timedHandler != nil {
+                            timedCopy = Array(span)
+                        } else {
+                            mainBuffer.append(span)
+                        }
+                        emittedLive = liveEmitter.ingest(span)
+                    }
+                }
                 if measureFirstResample {
                     let i = PerfSignposter.begin(.firstResample)
-                    resampled = try resampler.process(avBuffer)
+                    try resampler.process(avBuffer, consuming: consume)
                     PerfSignposter.end(i)
                 } else {
-                    resampled = try resampler.process(avBuffer)
+                    try resampler.process(avBuffer, consuming: consume)
                 }
-                // Ring de pre-roll é alimentado SEMPRE que o tap roda — serve
-                // tanto para cobrir o gap de abertura quanto para o gap entre
-                // gravações consecutivas dentro da mesma hot window.
-                guard !resampled.isEmpty else { return }
-                ringBuffer.append(resampled, at: tapTime)
-                if recording {
-                    // No modo combinado, a mistura é o único buffer completo:
-                    // não duplica gravações longas em memória no microfone.
-                    if let timedHandler {
-                        let hostStart = audioTime.isHostTimeValid
-                            ? AVAudioTime.seconds(forHostTime: audioTime.hostTime)
-                            : audioHostTime() - Double(resampled.count) / 16_000
-                        timedHandler(TimestampedAudioChunk(startTime: hostStart, samples: resampled))
-                    } else {
-                        mainBuffer.append(resampled)
-                    }
-                    liveEmitter.append(resampled)
+                guard sampleCount > 0 else { return }
+                // Callbacks externos rodam fora do lock do resampler/emitter.
+                if let timedHandler, let timedCopy {
+                    let hostStart = audioTime.isHostTimeValid
+                        ? AVAudioTime.seconds(forHostTime: audioTime.hostTime)
+                        : audioHostTime() - Double(sampleCount) / 16_000
+                    timedHandler(TimestampedAudioChunk(startTime: hostStart, samples: timedCopy))
+                }
+                if let emittedLive {
+                    liveEmitter.emit(emittedLive)
                 }
                 // Só confirma gravação após converter samples reais. Um tap
                 // vazio/erro de formato não deve desarmar o watchdog.
@@ -1080,6 +1140,7 @@ actor AudioCapture {
     func stop() async -> [Float] {
         guard isRunning else {
             restoreSystemDefaultInput()
+            streamResampler.reset()
             liveSampleEmitter.flush()
             liveSampleEmitter.deactivate()
             audioLevelMonitor.reset()
