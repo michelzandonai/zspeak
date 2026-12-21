@@ -219,7 +219,9 @@ final class RecordingController {
         guard let firstCandidate = microphoneManager.recordingCandidateUIDs().first else { return }
         // Evita sequestrar o microfone padrão global do macOS enquanto ocioso:
         // apenas o microfone já padrão permanece em hot window permanente.
-        if let systemDefault = MicrophoneManager.halDefaultInputUID(),
+        // `firstCandidate == nil` representa explicitamente o microfone padrão do sistema.
+        if let firstCandidate,
+           let systemDefault = MicrophoneManager.halDefaultInputUID(),
            firstCandidate != systemDefault {
             await audioCapture.coolDown()
             return
