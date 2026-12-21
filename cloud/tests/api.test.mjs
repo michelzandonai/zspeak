@@ -466,6 +466,9 @@ describe('zspeak Cloud API (PostgreSQL Multi-Tenant)', () => {
     });
     assert.equal(attackB.status, 200);
     assert.equal(attackB.payload.applied.skippedCrossTenant, 3);
+    assert.deepEqual(attackB.payload.outcomes.vocabulary.crossTenant, [vocabIdA]);
+    assert.deepEqual(attackB.payload.outcomes.transcriptions.crossTenant, [transIdA]);
+    assert.deepEqual(attackB.payload.outcomes.correctionPrompts.crossTenant, [promptIdA]);
 
     // Usuário B tenta revogar sessão de A
     const revokeAttack = await jsonRequest(baseUrl, `/api/auth/sessions/${sessionIdA}`, {
@@ -607,6 +610,8 @@ describe('zspeak Cloud API (PostgreSQL Multi-Tenant)', () => {
     });
     assert.equal(stalePush.status, 200);
     assert.equal(stalePush.payload.applied.vocabulary, 0);
+    assert.deepEqual(stalePush.payload.outcomes.vocabulary.stale, [k8sId]);
+    assert.deepEqual(stalePush.payload.outcomes.vocabulary.applied, []);
 
     const deltaAfterStale = await jsonRequest(
       baseUrl,
@@ -618,6 +623,109 @@ describe('zspeak Cloud API (PostgreSQL Multi-Tenant)', () => {
     assert.equal(deltaAfterStale.payload.transcriptions.length, 0);
     assert.equal(deltaAfterStale.payload.correctionPrompts.length, 0);
     assert.equal(deltaAfterStale.payload.preferences, null);
+  });
+
+  test('SC-5: outcomes por ID (applied/stale/skipped) e soft-delete de existingById no rekey', async () => {
+    const reg = await jsonRequest(baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: { name: 'SC5 User', email: 'sc5@example.com', password: 'Password123' },
+    });
+    const token = reg.payload.token;
+
+    const alphaId = randomUUID();
+    const betaId = randomUUID();
+    const transId = randomUUID();
+    const promptId = randomUUID();
+    const emptyVocabId = randomUUID();
+    const t1 = '2026-12-01T10:00:00.000Z';
+    const t2 = '2026-12-01T11:00:00.000Z';
+    const t0 = '2026-11-30T09:00:00.000Z';
+
+    const seed = await jsonRequest(baseUrl, '/api/sync/push', {
+      method: 'POST',
+      token,
+      body: {
+        vocabulary: [
+          { id: alphaId, term: 'Alpha', aliases: ['alfa'], updatedAt: t1 },
+          { id: betaId, term: 'Beta', aliases: ['b'], updatedAt: t1 },
+        ],
+        transcriptions: [
+          { id: transId, text: 'Texto mais novo', recordedAt: t1, modelName: 'Parakeet Ultra', updatedAt: t1 },
+        ],
+        correctionPrompts: [
+          { id: promptId, name: 'Prompt', systemPrompt: 'Novo', isActive: true, updatedAt: t1 },
+        ],
+        preferences: { values: { pasteMode: 'instant' }, updatedAt: t1 },
+      },
+    });
+    assert.equal(seed.status, 200);
+    assert.equal(seed.payload.applied.vocabulary, 2);
+    assert.equal(seed.payload.applied.preferences, true);
+    assert.deepEqual(seed.payload.outcomes.vocabulary.applied.sort(), [alphaId, betaId].sort());
+    assert.deepEqual(seed.payload.outcomes.transcriptions.applied, [transId]);
+    assert.deepEqual(seed.payload.outcomes.correctionPrompts.applied, [promptId]);
+    assert.equal(seed.payload.outcomes.preferences, 'applied');
+
+    const pullCursor = (await jsonRequest(baseUrl, '/api/sync', { token })).payload.nextCursor;
+
+    // Rename alphaId -> "beta" colide com betaId: deve mesclar em betaId e dar soft-delete em alphaId.
+    // No mesmo batch: stale em trans/prompt/prefs e skipped em vocab vazio sem deletedAt.
+    const mixed = await jsonRequest(baseUrl, '/api/sync/push', {
+      method: 'POST',
+      token,
+      body: {
+        vocabulary: [
+          { id: alphaId, term: 'beta', aliases: ['betinha'], updatedAt: t2 },
+          { id: emptyVocabId, term: '   ', updatedAt: t2 },
+        ],
+        transcriptions: [
+          { id: transId, text: 'Texto stale', recordedAt: t0, modelName: 'Parakeet Ultra', updatedAt: t0 },
+        ],
+        correctionPrompts: [
+          { id: promptId, name: 'Prompt', systemPrompt: 'Velho', isActive: false, updatedAt: t0 },
+        ],
+        preferences: { values: { pasteMode: 'clipboard' }, updatedAt: t0 },
+      },
+    });
+    assert.equal(mixed.status, 200);
+    assert.equal(mixed.payload.applied.vocabulary, 1);
+    assert.equal(mixed.payload.applied.transcriptions, 0);
+    assert.equal(mixed.payload.applied.correctionPrompts, 0);
+    assert.equal(mixed.payload.applied.preferences, false);
+    assert.equal(mixed.payload.rekeyedVocabularyIds[alphaId], betaId);
+    assert.deepEqual(mixed.payload.outcomes.vocabulary.rekeyed, { [alphaId]: betaId });
+    assert.deepEqual(mixed.payload.outcomes.vocabulary.applied, [alphaId]);
+    assert.deepEqual(mixed.payload.outcomes.vocabulary.skipped, [emptyVocabId]);
+    assert.deepEqual(mixed.payload.outcomes.transcriptions.stale, [transId]);
+    assert.deepEqual(mixed.payload.outcomes.correctionPrompts.stale, [promptId]);
+    assert.equal(mixed.payload.outcomes.preferences, 'stale');
+
+    // Próximo pull traz betaId mesclado E tombstone de alphaId (zero duplicata ativa).
+    const delta = await jsonRequest(baseUrl, `/api/sync?cursor=${encodeURIComponent(pullCursor)}`, { token });
+    assert.equal(delta.status, 200);
+    const betaRow = delta.payload.vocabulary.find((v) => v.id === betaId);
+    const alphaRow = delta.payload.vocabulary.find((v) => v.id === alphaId);
+    assert.ok(betaRow, 'betaId deveria aparecer no delta');
+    assert.equal(betaRow.deletedAt, null);
+    assert.deepEqual(betaRow.aliases.sort(), ['b', 'betinha']);
+    assert.ok(alphaRow, 'alphaId tombstone deveria aparecer no delta');
+    assert.ok(alphaRow.deletedAt, 'alphaId deveria receber soft-delete após rekey');
+
+    // Rename stale de um terceiro termo NÃO deve dar soft-delete em registro mais novo.
+    const gammaId = randomUUID();
+    await jsonRequest(baseUrl, '/api/sync/push', {
+      method: 'POST',
+      token,
+      body: { vocabulary: [{ id: gammaId, term: 'Gamma', aliases: ['g'], updatedAt: t2 }] },
+    });
+    const staleRekey = await jsonRequest(baseUrl, '/api/sync/push', {
+      method: 'POST',
+      token,
+      body: { vocabulary: [{ id: gammaId, term: 'beta', aliases: ['via-stale'], updatedAt: t0 }] },
+    });
+    assert.equal(staleRekey.status, 200);
+    const gammaCheck = await pool.query(`SELECT deleted_at FROM vocabulary_entries WHERE id = $1`, [gammaId]);
+    assert.equal(gammaCheck.rows[0].deleted_at, null);
   });
 
   test('paginação determinística em GET /api/sync com limit, nextCursor e hasMore', async () => {

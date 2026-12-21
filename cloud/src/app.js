@@ -18,6 +18,53 @@ const DEFAULT_BEARER_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const AUTH_MAX_BODY_BYTES = 32 * 1024;
 const SYNC_MAX_BODY_BYTES = 3 * 1024 * 1024;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DEFAULT_ALLOWED_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '::1']);
+
+function normalizeHostPattern(entry) {
+  if (typeof entry !== 'string') return null;
+  const trimmed = entry.trim().toLowerCase();
+  if (!trimmed || /[\s/?#@\\]/.test(trimmed)) return null;
+  const candidate = trimmed.includes(':') && !trimmed.startsWith('[') && trimmed.split(':').length > 2
+    ? `[${trimmed}]`
+    : trimmed;
+  try {
+    const parsed = new URL(`http://${candidate}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      return null;
+    }
+    const portMatch = candidate.match(/]:(\d+)$/) ?? (!candidate.startsWith('[') ? candidate.match(/:(\d+)$/) : null);
+    return {
+      hostname: parsed.hostname.toLowerCase().replace(/^\[|\]$/g, ''),
+      explicitPort: portMatch ? portMatch[1] : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function resolveAllowedHosts(configured = process.env.ZSPEAK_ALLOWED_HOSTS) {
+  const rawList = Array.isArray(configured)
+    ? configured
+    : (typeof configured === 'string' && configured.trim().length > 0
+      ? configured.split(',')
+      : DEFAULT_ALLOWED_HOSTS);
+  return rawList.map(normalizeHostPattern).filter(Boolean);
+}
+
+function effectivePort(parsedUrl) {
+  if (parsedUrl.port) return parsedUrl.port;
+  return parsedUrl.protocol === 'https:' ? '443' : '80';
+}
+
+function isAllowedHost(parsedUrl, allowedHosts) {
+  const hostname = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const port = effectivePort(parsedUrl);
+  return allowedHosts.some((entry) => {
+    if (entry.hostname !== hostname) return false;
+    if (entry.explicitPort !== null) return entry.explicitPort === port;
+    return true;
+  });
+}
 
 function parseBooleanEnv(value, fallback = false) {
   if (typeof value === 'boolean') return value;
@@ -66,17 +113,35 @@ function parseCookies(rawCookie = '') {
   return cookies;
 }
 
-function requestOrigin(request, trustProxy) {
-  const forwardedProto = trustProxy ? request.headers['x-forwarded-proto'] : undefined;
+function requestOrigin(request, trustProxy, allowedHosts) {
+  const rawHost = request.headers.host;
+  if (typeof rawHost !== 'string' || !rawHost.trim() || /[\s/?#@\\]/.test(rawHost)) {
+    return null;
+  }
+  const forwardedProto = trustProxy
+    ? String(request.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase()
+    : '';
   const protocol = forwardedProto === 'https' ? 'https' : request.socket.encrypted ? 'https' : 'http';
-  return `${protocol}://${request.headers.host}`;
+  let parsed;
+  try {
+    parsed = new URL(`${protocol}://${rawHost.trim()}`);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    return null;
+  }
+  if (!isAllowedHost(parsed, allowedHosts)) {
+    return null;
+  }
+  return parsed.origin;
 }
 
-function isSameOrigin(request, trustProxy) {
+function isSameOrigin(request, expectedOrigin) {
   const origin = request.headers.origin;
-  if (!origin) return false;
+  if (!origin || !expectedOrigin) return false;
   try {
-    return new URL(origin).origin === new URL(requestOrigin(request, trustProxy)).origin;
+    return new URL(origin).origin === expectedOrigin;
   } catch {
     return false;
   }
@@ -179,11 +244,18 @@ export async function createCloudApp(options = {}) {
   const pool = options.pool;
   const repo = options.repo ?? new CloudRepository(pool);
   const rateLimiter = options.rateLimiter ?? new FixedWindowRateLimiter(options.rateLimit);
+  const loginIpRateLimiter = options.loginIpRateLimiter
+    ?? options.rateLimiter
+    ?? new FixedWindowRateLimiter(options.loginIpRateLimit ?? options.rateLimit);
+  const loginEmailRateLimiter = options.loginEmailRateLimiter
+    ?? options.rateLimiter
+    ?? new FixedWindowRateLimiter(options.loginEmailRateLimit ?? options.rateLimit);
   const syncPushRateLimiter = options.syncPushRateLimiter ?? new FixedWindowRateLimiter(
     options.syncPushRateLimit ?? { limit: 60, windowMs: 60 * 1000 },
   );
   const production = options.production ?? process.env.NODE_ENV === 'production';
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === 'true';
+  const allowedHosts = resolveAllowedHosts(options.allowedHosts);
   const allowPublicRegistration = options.allowPublicRegistration
     ?? parseBooleanEnv(process.env.ZSPEAK_ALLOW_PUBLIC_REGISTRATION, false);
   const rawInviteCode = options.registerInviteCode !== undefined
@@ -232,16 +304,27 @@ export async function createCloudApp(options = {}) {
     response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 
     try {
-      const url = new URL(request.url, requestOrigin(request, trustProxy));
+      const origin = requestOrigin(request, trustProxy, allowedHosts);
+      if (!origin) {
+        return sendJson(response, 400, { error: 'Host não permitido' });
+      }
+      const rawUrl = request.url ?? '/';
+      if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+        return sendJson(response, 400, { error: 'URL inválida' });
+      }
+      const url = new URL(rawUrl, origin);
+      if (url.origin !== origin) {
+        return sendJson(response, 400, { error: 'Host não permitido' });
+      }
       const method = request.method ?? 'GET';
       const hasOrigin = Boolean(request.headers.origin);
       const hasBearer = Boolean(extractBearerToken(request));
       const hasCookie = Boolean(parseCookies(request.headers.cookie)[cookieName]);
 
-      if (hasOrigin && !isSameOrigin(request, trustProxy)) {
+      if (hasOrigin && !isSameOrigin(request, origin)) {
         return sendJson(response, 403, { error: 'Origem não permitida' });
       }
-      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !hasBearer && hasCookie && !isSameOrigin(request, trustProxy)) {
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !hasBearer && hasCookie && !isSameOrigin(request, origin)) {
         return sendJson(response, 403, { error: 'Verificação CSRF falhou' });
       }
 
@@ -321,7 +404,7 @@ export async function createCloudApp(options = {}) {
 
       if (method === 'POST' && url.pathname === '/api/auth/login') {
         const address = clientAddress(request, trustProxy);
-        const ipAttempt = rateLimiter.consume(`login-ip:${address}`);
+        const ipAttempt = loginIpRateLimiter.consume(`login-ip:${address}`);
         if (!ipAttempt.allowed) {
           return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
             'Retry-After': ipAttempt.retryAfterSeconds,
@@ -335,7 +418,7 @@ export async function createCloudApp(options = {}) {
         }
 
         // Limite por e-mail sem IP impede bypass por rotação de IPs e evita chaves inválidas.
-        const emailAttempt = rateLimiter.consume(`login-email:${validation.value.email}`);
+        const emailAttempt = loginEmailRateLimiter.consume(`login-email:${validation.value.email}`);
         if (!emailAttempt.allowed) {
           return sendJson(response, 429, { error: 'Muitas tentativas. Tente novamente mais tarde.' }, {
             'Retry-After': emailAttempt.retryAfterSeconds,
@@ -520,7 +603,21 @@ export async function createCloudApp(options = {}) {
           }
           throw error;
         }
-        const parsed = JSON.parse(raw);
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return sendJson(response, 503, {
+            error: 'Metadados OTA temporariamente indisponíveis',
+            code: 'OTA_METADATA_INVALID',
+          });
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return sendJson(response, 503, {
+            error: 'Metadados OTA temporariamente indisponíveis',
+            code: 'OTA_METADATA_INVALID',
+          });
+        }
         return sendJson(response, 200, parsed);
       }
 

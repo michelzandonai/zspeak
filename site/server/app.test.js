@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, test } from 'node:test';
@@ -551,6 +551,74 @@ test('rate limiter limita memória com evicção LRU sem lockout global', () => 
   assert.equal(limiter.consume('segunda').allowed, true);
 });
 
+test('login-ip e login-email usam Maps LRU separados no site server', async () => {
+  const limiter = new FixedWindowRateLimiter({ limit: 2, windowMs: 60_000, maxEntries: 2 });
+  limiter.consume('login-email:vitima@example.com');
+  limiter.consume('login-email:vitima@example.com');
+  for (let i = 1; i <= 5; i += 1) limiter.consume(`login-ip:198.51.100.${i}`);
+  assert.equal(limiter.consume('login-email:vitima@example.com').allowed, false);
+
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  server = await createApp({
+    dataFile: path.join(temporaryDirectory, 'data-split-lru.json'),
+    allowPublicRegistration: true,
+    trustProxy: true,
+    loginIpRateLimit: { limit: 10, windowMs: 60_000, maxEntries: 2 },
+    loginEmailRateLimit: { limit: 2, windowMs: 60_000, maxEntries: 2 },
+    rateLimit: { limit: 100, windowMs: 60_000, maxEntries: 2 },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  origin = baseUrl;
+
+  for (let i = 1; i <= 2; i += 1) {
+    const res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${i}` },
+      body: JSON.stringify({ email: 'vitima@example.com', password: 'WrongPassword1' }),
+    });
+    assert.equal(res.status, 401);
+  }
+  for (let i = 10; i <= 15; i += 1) {
+    const res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Forwarded-For': `192.0.2.${i}` },
+      body: JSON.stringify({ email: 'noise@example.com', password: 'WrongPassword1' }),
+    });
+    assert.ok(res.status === 401 || res.status === 429);
+  }
+  const blocked = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.99' },
+    body: JSON.stringify({ email: 'vitima@example.com', password: 'WrongPassword1' }),
+  });
+  assert.equal(blocked.status, 429);
+
+  // Satura IP atacante e inunda login-email a partir de um único outro IP sem evictar login-ip.
+  for (let i = 1; i <= 10; i += 1) {
+    const res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.77' },
+      body: JSON.stringify({ email: `ip-hit-${i}@example.com`, password: 'WrongPassword1' }),
+    });
+    assert.equal(res.status, 401);
+  }
+  for (let i = 1; i <= 6; i += 1) {
+    const res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.50' },
+      body: JSON.stringify({ email: `flood-${i}@example.com`, password: 'WrongPassword1' }),
+    });
+    assert.equal(res.status, 401);
+  }
+  const blockedIp = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.77' },
+    body: JSON.stringify({ email: 'fresh@example.com', password: 'WrongPassword1' }),
+  });
+  assert.equal(blockedIp.status, 429);
+});
+
 test('ipAttempt bloqueia antes de criar chaves login-email/login-account e scrypt é serializado', async () => {
   const consumedKeys = [];
   const baseLimiter = new FixedWindowRateLimiter({ limit: 2, windowMs: 60_000 });
@@ -622,6 +690,24 @@ test('download com URI malformada responde 404 sem expor erro interno', async ()
     error: 'Download não encontrado',
     message: 'Download não encontrado',
   });
+});
+
+test('download recusa symlinks em downloadDirectory via lstat/O_NOFOLLOW', async () => {
+  const secretOutside = path.join(temporaryDirectory, 'secret.txt');
+  await writeFile(secretOutside, 'segredo fora de downloads');
+  const downloadDirectory = path.join(temporaryDirectory, 'downloads');
+  await symlink(secretOutside, path.join(downloadDirectory, 'leak-outside.dmg'));
+  await symlink(path.join(downloadDirectory, 'zspeak.dmg'), path.join(downloadDirectory, 'leak-inside.dmg'));
+
+  const registration = await register();
+  const cookie = cookieFrom(registration);
+
+  const outside = await fetch(`${baseUrl}/api/downloads/leak-outside.dmg`, { headers: { Cookie: cookie } });
+  assert.equal(outside.status, 404);
+  const inside = await fetch(`${baseUrl}/api/downloads/leak-inside.dmg`, { headers: { Cookie: cookie } });
+  assert.equal(inside.status, 404);
+  const regular = await fetch(`${baseUrl}/api/downloads/zspeak.dmg`, { headers: { Cookie: cookie } });
+  assert.equal(regular.status, 200);
 });
 
 test('catálogo expõe URL somente quando configurada explicitamente', async () => {

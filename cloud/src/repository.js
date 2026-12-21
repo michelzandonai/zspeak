@@ -777,6 +777,28 @@ export class CloudRepository {
     const client = await this.#pool.connect();
     const serverNow = new Date();
     const rekeyedVocabularyIds = {};
+    const outcomes = {
+      vocabulary: {
+        applied: [],
+        stale: [],
+        crossTenant: [],
+        skipped: [],
+        rekeyed: {},
+      },
+      transcriptions: {
+        applied: [],
+        stale: [],
+        crossTenant: [],
+        skipped: [],
+      },
+      correctionPrompts: {
+        applied: [],
+        stale: [],
+        crossTenant: [],
+        skipped: [],
+      },
+      preferences: 'skipped',
+    };
     const applied = {
       vocabulary: 0,
       transcriptions: 0,
@@ -795,11 +817,18 @@ export class CloudRepository {
         const result = await this.#upsertVocabularyItem(client, userId, item, serverNow);
         if (result.rekeyedTo) {
           rekeyedVocabularyIds[result.sourceId] = result.rekeyedTo;
+          outcomes.vocabulary.rekeyed[result.sourceId] = result.rekeyedTo;
         }
         if (result.skippedCrossTenant) {
           applied.skippedCrossTenant += 1;
+          outcomes.vocabulary.crossTenant.push(result.sourceId);
+        } else if (result.status === 'stale') {
+          outcomes.vocabulary.stale.push(result.sourceId);
         } else if (result.applied) {
           applied.vocabulary += 1;
+          outcomes.vocabulary.applied.push(result.sourceId);
+        } else {
+          outcomes.vocabulary.skipped.push(result.sourceId);
         }
       }
 
@@ -810,8 +839,14 @@ export class CloudRepository {
         const result = await this.#upsertTranscriptionItem(client, userId, item, serverNow);
         if (result.skippedCrossTenant) {
           applied.skippedCrossTenant += 1;
+          outcomes.transcriptions.crossTenant.push(result.sourceId);
+        } else if (result.status === 'stale') {
+          outcomes.transcriptions.stale.push(result.sourceId);
         } else if (result.applied) {
           applied.transcriptions += 1;
+          outcomes.transcriptions.applied.push(result.sourceId);
+        } else {
+          outcomes.transcriptions.skipped.push(result.sourceId);
         }
       }
 
@@ -820,19 +855,27 @@ export class CloudRepository {
         const result = await this.#upsertPromptItem(client, userId, item, serverNow);
         if (result.skippedCrossTenant) {
           applied.skippedCrossTenant += 1;
+          outcomes.correctionPrompts.crossTenant.push(result.sourceId);
+        } else if (result.status === 'stale') {
+          outcomes.correctionPrompts.stale.push(result.sourceId);
         } else if (result.applied) {
           applied.correctionPrompts += 1;
+          outcomes.correctionPrompts.applied.push(result.sourceId);
+        } else {
+          outcomes.correctionPrompts.skipped.push(result.sourceId);
         }
       }
 
       if (payload.preferences && typeof payload.preferences === 'object') {
-        applied.preferences = await this.#upsertPreferences(client, userId, payload.preferences, serverNow);
+        const prefStatus = await this.#upsertPreferences(client, userId, payload.preferences, serverNow);
+        outcomes.preferences = prefStatus;
+        applied.preferences = prefStatus === 'applied';
       }
 
       const serverTimeRes = await client.query('SELECT clock_timestamp() AS server_time');
       const serverTime = serverTimeRes.rows[0].server_time.toISOString();
       await client.query('COMMIT');
-      return { serverTime, applied, rekeyedVocabularyIds };
+      return { serverTime, applied, rekeyedVocabularyIds, outcomes };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -891,7 +934,7 @@ export class CloudRepository {
     const id = normalizeUuid(item?.id) ?? randomUUID();
     const term = typeof item?.term === 'string' ? item.term.trim() : '';
     const deletedAt = parseNullableTimestamp(item?.deletedAt);
-    if (!term && !deletedAt) return { applied: false };
+    if (!term && !deletedAt) return { applied: false, status: 'skipped', sourceId: id };
 
     const aliases = normalizeAliases(item?.aliases);
     const weight = Number.isFinite(Number(item?.weight)) ? Math.max(0.1, Math.min(50.0, Number(item.weight))) : 10.0;
@@ -907,7 +950,7 @@ export class CloudRepository {
     );
     const existingById = existingByIdRes.rows[0];
     if (existingById && existingById.user_id !== userId) {
-      return { applied: false, skippedCrossTenant: true };
+      return { applied: false, status: 'crossTenant', sourceId: id, skippedCrossTenant: true };
     }
 
     if (!deletedAt && term) {
@@ -944,12 +987,24 @@ export class CloudRepository {
             userId,
           ],
         );
-        return { applied: true, sourceId: id, rekeyedTo: canonical.id };
+        // Soft-delete do registro antigo ao mesclar rename em canonical para não deixar duplicata ativa.
+        if (existingById && existingById.id !== canonical.id && !existingById.deleted_at && updatedAt >= existingById.updated_at) {
+          const tombstoneAt = updatedAt > fallbackDate ? updatedAt : fallbackDate;
+          await client.query(
+            `UPDATE vocabulary_entries
+             SET deleted_at = $2,
+                 updated_at = GREATEST(updated_at, $2),
+                 server_synced_at = GREATEST(clock_timestamp(), server_synced_at + interval '1 microsecond')
+             WHERE id = $1 AND user_id = $3 AND deleted_at IS NULL`,
+            [existingById.id, tombstoneAt, userId],
+          );
+        }
+        return { applied: true, status: 'applied', sourceId: id, rekeyedTo: canonical.id };
       }
     }
 
     if (existingById && updatedAt < existingById.updated_at) {
-      return { applied: false };
+      return { applied: false, status: 'stale', sourceId: id };
     }
 
     await client.query(
@@ -980,14 +1035,14 @@ export class CloudRepository {
         deletedAt,
       ],
     );
-    return { applied: true };
+    return { applied: true, status: 'applied', sourceId: id };
   }
 
   async #upsertTranscriptionItem(client, userId, item, fallbackDate) {
     const id = normalizeUuid(item?.id) ?? randomUUID();
     const deletedAt = parseNullableTimestamp(item?.deletedAt);
     const text = typeof item?.text === 'string' ? item.text : '';
-    if (!text.trim() && !deletedAt) return { applied: false };
+    if (!text.trim() && !deletedAt) return { applied: false, status: 'skipped', sourceId: id };
 
     const existingByIdRes = await client.query(
       `SELECT id, user_id, updated_at, text FROM transcriptions WHERE id = $1 LIMIT 1`,
@@ -995,13 +1050,13 @@ export class CloudRepository {
     );
     const existingById = existingByIdRes.rows[0];
     if (existingById && existingById.user_id !== userId) {
-      return { applied: false, skippedCrossTenant: true };
+      return { applied: false, status: 'crossTenant', sourceId: id, skippedCrossTenant: true };
     }
 
     const recordedAt = parseTimestamp(item?.recordedAt, fallbackDate);
     const updatedAt = parseTimestamp(item?.updatedAt, recordedAt);
     if (existingById && updatedAt < existingById.updated_at) {
-      return { applied: false };
+      return { applied: false, status: 'stale', sourceId: id };
     }
 
     let sourceRecordId = normalizeUuid(item?.sourceRecordId);
@@ -1078,7 +1133,7 @@ export class CloudRepository {
         deletedAt,
       ],
     );
-    return { applied: true };
+    return { applied: true, status: 'applied', sourceId: id };
   }
 
   async #upsertPromptItem(client, userId, item, fallbackDate) {
@@ -1086,7 +1141,7 @@ export class CloudRepository {
     const deletedAt = parseNullableTimestamp(item?.deletedAt);
     const name = typeof item?.name === 'string' ? item.name.trim() : '';
     const systemPrompt = typeof item?.systemPrompt === 'string' ? item.systemPrompt : '';
-    if ((!name || !systemPrompt.trim()) && !deletedAt) return { applied: false };
+    if ((!name || !systemPrompt.trim()) && !deletedAt) return { applied: false, status: 'skipped', sourceId: id };
 
     const existingByIdRes = await client.query(
       `SELECT id, user_id, name, system_prompt, updated_at
@@ -1095,12 +1150,12 @@ export class CloudRepository {
     );
     const existingById = existingByIdRes.rows[0];
     if (existingById && existingById.user_id !== userId) {
-      return { applied: false, skippedCrossTenant: true };
+      return { applied: false, status: 'crossTenant', sourceId: id, skippedCrossTenant: true };
     }
 
     const updatedAt = parseTimestamp(item?.updatedAt, fallbackDate);
     if (existingById && updatedAt < existingById.updated_at) {
-      return { applied: false };
+      return { applied: false, status: 'stale', sourceId: id };
     }
 
     await client.query(
@@ -1126,14 +1181,14 @@ export class CloudRepository {
         deletedAt,
       ],
     );
-    return { applied: true };
+    return { applied: true, status: 'applied', sourceId: id };
   }
 
   async #upsertPreferences(client, userId, prefInput, fallbackDate) {
     const rawValues = prefInput?.values && typeof prefInput.values === 'object' && !Array.isArray(prefInput.values)
       ? prefInput.values
       : (!Array.isArray(prefInput) && !prefInput?.values ? prefInput : null);
-    if (!rawValues) return false;
+    if (!rawValues) return 'skipped';
 
     const cleanValues = { ...rawValues };
     delete cleanValues.updatedAt;
@@ -1145,7 +1200,7 @@ export class CloudRepository {
     );
     const existing = existingRes.rows[0];
     if (existing && updatedAt < existing.updated_at) {
-      return false;
+      return 'stale';
     }
 
     await client.query(
@@ -1158,6 +1213,6 @@ export class CloudRepository {
        WHERE user_preferences.updated_at <= EXCLUDED.updated_at`,
       [userId, JSON.stringify(cleanValues), updatedAt],
     );
-    return true;
+    return 'applied';
   }
 }

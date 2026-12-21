@@ -43,8 +43,58 @@ docker run --rm \
 | `POSTGRES_PASSWORD` | *(obrigatória)* | Senha forte do PostgreSQL |
 | `ZSPEAK_ALLOW_PUBLIC_REGISTRATION` | `false` | Cadastro público **fechado por padrão** (`403 REGISTRATION_CLOSED`) |
 | `ZSPEAK_REGISTER_INVITE_CODE` | *(vazio)* | Quando definido (e cadastro público `false`), libera `/api/auth/register` apenas com `inviteCode` igual em comparação constant-time (`timingSafeEqual`) |
+| `ZSPEAK_ALLOWED_HOSTS` | `zspeak.barberon.zandonais.com:8444,127.0.0.1,localhost,::1` | Allowlist de `Host` aceitos em `requestOrigin` (se omitida fora do Compose, aceita apenas loopback `127.0.0.1`, `localhost`, `::1`) |
 | `ZSPEAK_TOMBSTONE_RETENTION_DAYS` | `30` | Dias de retenção para compactação automática de tombstones deletados |
 | `ZSPEAK_OTA_LATEST_FILE` | `/opt/zspeak/ota/latest.json` | Arquivo servido por `GET /api/ota/latest` (autenticado via sessão Cloud) |
+
+## Rate limit de borda (Nginx)
+
+- `/api/auth/login` e `/api/auth/register` usam zona dedicada `zspeak_auth` (`rate=10r/m`, `burst=10 nodelay`, `limit_req_status 429`, `client_max_body_size 32k`).
+- As demais rotas `/api/*` continuam na zona `zspeak_cloud` (`rate=20r/s`).
+
+## Backup e restore do PostgreSQL (`backup-postgres.sh`)
+
+O script `deploy/vps/backup-postgres.sh` executa `pg_dump --format=custom`, valida com `pg_restore --list`, gera `.sha256`, grava tudo com permissão `0600` (diretório `0700`), cifra opcionalmente via `age` ou `gpg` e aplica retenção por dias.
+
+| Variável | Padrão | Descrição |
+| --- | --- | --- |
+| `BACKUP_DIR` | `/opt/zspeak/backups/postgres` | Destino absoluto dos backups (`0700`) |
+| `POSTGRES_CONTAINER` | `zspeak-db` | Container usado quando `PG_DUMP_MODE=docker` |
+| `PG_DUMP_MODE` | `docker` | `docker` ou `local` (sem senha em argumento de CLI; use `.pgpass`/`PGPASSWORD` no env) |
+| `BACKUP_ENCRYPT_MODE` | `auto` | `auto` (cifra se `AGE_RECIPIENT`/`GPG_RECIPIENT` estiver definido), `age`, `gpg` ou `none` |
+| `AGE_RECIPIENT` / `GPG_RECIPIENT` | *(vazio)* | Chave pública `age` ou ID/e-mail da chave pública `gpg` |
+| `RETENTION_DAYS` | `14` | Remove backups e `.sha256` mais antigos que N dias |
+| `VERIFY_BACKUP` | `true` | Executa `pg_restore --list` antes de cifrar e promover o arquivo |
+
+### Cron diário recomendado (VPS)
+
+```cron
+# Instala em /opt/zspeak/bin/backup-postgres.sh (chmod 0700) com /opt/zspeak/backup.env (chmod 0600)
+0 3 * * * set -a && . /opt/zspeak/backup.env && set +a && /opt/zspeak/bin/backup-postgres.sh 2>&1 | logger -t zspeak-backup
+```
+
+Copie os backups cifrados para armazenamento externo (fora da VPS) após a geração.
+
+### Procedimento de restore (validar periodicamente em banco isolado)
+
+```bash
+cd /opt/zspeak/backups/postgres
+BACKUP_FILE="zspeak-YYYYMMDDTHHMMSSZ.dump.age" # ou .dump.gpg / .dump
+sha256sum -c "${BACKUP_FILE}.sha256"
+
+# 1) Decifrar para arquivo temporario 0600 (pule se for .dump sem cifragem)
+umask 077
+age -d -i /caminho/chave-privada.age -o /tmp/restore.dump "$BACKUP_FILE"
+# Ou com GPG:
+# gpg --decrypt --output /tmp/restore.dump "$BACKUP_FILE"
+
+# 2) Validar indice e restaurar (prefira testar antes em banco temporario!)
+docker exec -i zspeak-db pg_restore --list < /tmp/restore.dump >/dev/null
+docker exec -i zspeak-db pg_restore \
+  -U zspeak -d zspeak --clean --if-exists --no-owner --no-acl \
+  < /tmp/restore.dump
+rm -f /tmp/restore.dump
+```
 
 ### Site (`site/`)
 
