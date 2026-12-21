@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 struct LiveTranscriptionUpdate: Sendable, Equatable {
@@ -49,6 +50,9 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
 
     /// Janela corrente de áudio (o prefixo já commitado é descartado).
     private var samples: [Float] = []
+    /// Buffers reutilizáveis para evitar realocações repetidas a cada prévia/commit.
+    private var reusableWorkBuffer: [Float] = []
+    private var reusablePaddedBuffer: [Float] = []
     /// Texto dos trechos já commitados — prefixo estável do preview.
     private var confirmedText = ""
     private var lastRequestedSampleCount = 0
@@ -101,6 +105,8 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         }
         processingTask = nil
         samples = []
+        reusableWorkBuffer = []
+        reusablePaddedBuffer = []
     }
 
     private func requestPreviewIfNeeded(force: Bool) {
@@ -127,10 +133,7 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
                 windowSize: Self.commitCutWindowSamples,
                 searchEnd: Self.commitWindowSamples
             )
-            let commitChunk = Self.prepareChunkForPreview(
-                samples[0..<cut],
-                conditionAudio: conditionAudio
-            )
+            let commitChunk = takePreparedBuffer(from: samples[0..<cut])
             samples.removeFirst(cut)
             lastRequestedSampleCount = samples.count
             pendingPreview = true
@@ -141,9 +144,8 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         }
 
         lastRequestedSampleCount = samples.count
-        // Snapshot já independente: append não precisa copiar toda a janela
-        // enquanto a inferência aguarda, além da cópia feita para o padding.
-        let snapshot = Self.prepareForPreview(samples, conditionAudio: conditionAudio)
+        // Reutiliza buffer único padded e devolve após a inferência (COW protege leitores externos).
+        let snapshot = takePreparedBuffer(from: samples[...])
         processingTask = Task { [weak self] in
             await self?.processPreview(snapshot)
         }
@@ -163,6 +165,7 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
             // Preview ao vivo é best-effort. A transcrição final continua intacta.
         }
 
+        reclaimPreviewBuffer(snapshot)
         completePreview()
     }
 
@@ -185,6 +188,7 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
             // Best-effort — o trecho some do preview mas não da transcrição final.
         }
 
+        reclaimPreviewBuffer(chunk)
         completePreview()
     }
 
@@ -216,34 +220,58 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         [lhs, rhs].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    private static func prepareForPreview(_ samples: [Float], conditionAudio: Bool) -> [Float] {
-        guard conditionAudio else {
-            return AudioSamplePadding.addingSilence(
-                to: samples, trailing: trailingPaddingSamples, minimumCount: minimumPreviewSamples
+    private func takePreparedBuffer(from slice: ArraySlice<Float>) -> [Float] {
+        var destination: [Float] = []
+        swap(&destination, &reusablePaddedBuffer)
+
+        if conditionAudio {
+            reusableWorkBuffer.removeAll(keepingCapacity: true)
+            reusableWorkBuffer.append(contentsOf: slice)
+            SpeechSignalConditioner.conditionAudioInPlaceIfEnabled(&reusableWorkBuffer)
+            Self.writePadded(
+                from: reusableWorkBuffer[...],
+                into: &destination,
+                leading: Self.leadingPaddingSamples,
+                trailing: Self.trailingPaddingSamples,
+                minimumCount: Self.minimumPreviewSamples
+            )
+        } else {
+            Self.writePadded(
+                from: slice,
+                into: &destination,
+                leading: 0,
+                trailing: Self.trailingPaddingSamples,
+                minimumCount: Self.minimumPreviewSamples
             )
         }
-        let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(samples)
-        return AudioSamplePadding.addingSilence(
-            to: conditioned,
-            leading: leadingPaddingSamples,
-            trailing: trailingPaddingSamples,
-            minimumCount: minimumPreviewSamples
-        )
+        return destination
     }
 
-    private static func prepareChunkForPreview(_ slice: ArraySlice<Float>, conditionAudio: Bool) -> [Float] {
-        guard conditionAudio else {
-            return AudioSamplePadding.addingSilence(
-                to: slice, trailing: trailingPaddingSamples, minimumCount: minimumPreviewSamples
-            )
+    private func reclaimPreviewBuffer(_ buffer: [Float]) {
+        guard !isClosed else { return }
+        reusablePaddedBuffer = buffer
+    }
+
+    private static func writePadded(
+        from source: ArraySlice<Float>,
+        into destination: inout [Float],
+        leading: Int,
+        trailing: Int,
+        minimumCount: Int
+    ) {
+        let safeLeading = max(0, leading)
+        let safeTrailing = max(0, trailing)
+        let count = max(minimumCount, source.count + safeLeading + safeTrailing)
+        destination.removeAll(keepingCapacity: true)
+        destination.reserveCapacity(count)
+        if safeLeading > 0 {
+            destination.append(contentsOf: repeatElement(Float(0), count: safeLeading))
         }
-        let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(Array(slice))
-        return AudioSamplePadding.addingSilence(
-            to: conditioned,
-            leading: leadingPaddingSamples,
-            trailing: trailingPaddingSamples,
-            minimumCount: minimumPreviewSamples
-        )
+        destination.append(contentsOf: source)
+        let trailingZeros = count - destination.count
+        if trailingZeros > 0 {
+            destination.append(contentsOf: repeatElement(Float(0), count: trailingZeros))
+        }
     }
 
     /// Encontra o índice de corte para o commit: o centro da janela de menor
@@ -268,16 +296,17 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         var quietestEnergy = Float.greatestFiniteMagnitude
         var index = start
 
-        while index <= end - window {
-            var sum: Float = 0
-            for sample in samples[index..<(index + window)] {
-                sum += sample * sample
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            while index <= end - window {
+                var sum: Float = 0
+                vDSP_svesq(base.advanced(by: index), 1, &sum, vDSP_Length(window))
+                if sum < quietestEnergy {
+                    quietestEnergy = sum
+                    quietestStart = index
+                }
+                index += hop
             }
-            if sum < quietestEnergy {
-                quietestEnergy = sum
-                quietestStart = index
-            }
-            index += hop
         }
 
         return quietestStart + window / 2

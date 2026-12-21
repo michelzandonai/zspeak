@@ -41,6 +41,9 @@ final class FileTranscriptionCoordinator {
     /// Hook opcional em memória para arquivos longos (>30s) com `dualDecodeArbitration: true`.
     var transcribeLongSamples: (@MainActor (_ samples: [Float], _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> String)?
 
+    /// Hook opcional com progresso real de diarização (`chunksProcessed / totalChunks`) para a UI.
+    var onDiarizationProgress: (@MainActor (AudioFileTranscriber.DiarizationProgress) -> Void)?
+
     /// Persiste o record completo no histórico (opcionalmente com samples).
     /// Retorna o UUID do record criado, ou nil se o store não foi configurado.
     var persistTranscription: (@MainActor (_ text: String, _ modelName: String, _ duration: Double, _ targetAppName: String?, _ samples: [Float]?) -> UUID?)?
@@ -101,6 +104,7 @@ final class FileTranscriptionCoordinator {
             numSpeakers: numSpeakers,
             preTranscodedURL: preTranscodedURL,
             retryMeeting: retryMeeting,
+            onDiarizationProgress: onDiarizationProgress,
             onProgress: onProgress
         )
 

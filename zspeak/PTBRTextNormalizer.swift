@@ -110,6 +110,9 @@ enum PTBRTextNormalizer {
         options: .caseInsensitive
     )
     private static let malformedPunctuationRules: [(regex: NSRegularExpression, template: String)] = [
+        (try! NSRegularExpression(pattern: #"[ \t]+([,.;!?])"#), "$1"),
+        (try! NSRegularExpression(pattern: #"[ \t]+:(?![()/\-DPp])"#), ":"),
+        (try! NSRegularExpression(pattern: #",[ \t]*,+"#), ","),
         (try! NSRegularExpression(pattern: #"\.+\?"#), "?"),
         (try! NSRegularExpression(pattern: #"\?\."#), "?"),
         (try! NSRegularExpression(pattern: #"\.+!"#), "!"),
@@ -526,8 +529,14 @@ enum PTBRTextNormalizer {
                 continue
             }
 
-            // Dígitos já escritos: só interessa para "% / vírgula" adiante
+            // Dígitos já escritos: tenta sequência ancorada (ex.: "porta 80 80" → "porta 8080")
+            // antes de avaliar contexto "% / vírgula / moeda".
             if token.isWord, isWrittenDigits(token.text) {
+                if let sequence = parseAnchoredDigitSequence(tokens: tokens, start: index) {
+                    output += sequence.rendered
+                    index = sequence.endIndex
+                    continue
+                }
                 let consumed = renderDigitContext(
                     tokens: tokens, index: index, into: &output
                 )
@@ -573,6 +582,11 @@ enum PTBRTextNormalizer {
     private static let versionAnchorWords: Set<String> = [
         "versão", "versao", "v", "release", "tag", "build",
         "swift", "ios", "macos", "python", "node", "xcode", "parakeet", "fluidaudio",
+        "android", "windows", "linux", "ubuntu", "debian",
+        "docker", "kubernetes", "postgres", "postgresql", "redis", "nginx",
+        "react", "next", "nextjs", "vite", "typescript", "javascript", "rust",
+        "go", "golang", "java", "kotlin", "dotnet", "cuda", "mlx", "qwen",
+        "whisper", "api", "sdk", "cli", "firmware", "kernel", "branch", "pr",
     ]
 
     private static let digitCodeAnchorWords: Set<String> = [
@@ -740,16 +754,22 @@ enum PTBRTextNormalizer {
         }
     }
 
+    private enum CurrencySymbol: String {
+        case brl = "R$"
+        case usd = "US$"
+        case eur = "€"
+    }
+
     private enum SpanContext {
         case none
         /// "por cento" logo após o span (índice do 1º token após "cento")
         case percent(endIndex: Int)
-        /// "vírgula" + números após o span (fração e índice pós-fração)
-        case decimal(fraction: String, percent: Bool, currency: Bool, endIndex: Int)
+        /// "vírgula" + números após o span (fração, moeda opcional e índice pós-fração)
+        case decimal(fraction: String, percent: Bool, currency: CurrencySymbol?, endIndex: Int)
         /// "de <mês>" logo após o span
         case dateDay
-        /// "<n> reais" / "um real" (opcionalmente "e <c> centavos")
-        case currency(cents: Int?, endIndex: Int)
+        /// "<n> reais|dólares|euros" (opcionalmente "e <c> centavos|cents")
+        case currency(symbol: CurrencySymbol, cents: Int?, endIndex: Int)
     }
 
     private static func spanContext(
@@ -793,7 +813,7 @@ enum PTBRTextNormalizer {
                 }
                 guard numberWords[fractionToken.text.lowercased()] != nil,
                       let part = parseNumber(tokens: tokens, start: next),
-                      part.value < 100 else { break }
+                      part.value < 1_000 else { break }
                 // "zero cinco" → "05": zero contribui como dígito literal
                 if part.value == 0 {
                     fraction += "0"
@@ -804,12 +824,12 @@ enum PTBRTextNormalizer {
             }
             guard !fraction.isEmpty else { return .none }
             if let endIndex = percentEndIndex(tokens: tokens, after: cursor) {
-                return .decimal(fraction: fraction, percent: true, currency: false, endIndex: endIndex)
+                return .decimal(fraction: fraction, percent: true, currency: nil, endIndex: endIndex)
             }
-            if let currencyEnd = currencyWordEndIndex(tokens: tokens, after: cursor) {
-                return .decimal(fraction: fraction, percent: false, currency: true, endIndex: currencyEnd)
+            if let currency = currencyWord(tokens: tokens, after: cursor) {
+                return .decimal(fraction: fraction, percent: false, currency: currency.symbol, endIndex: currency.endIndex)
             }
-            return .decimal(fraction: fraction, percent: false, currency: false, endIndex: cursor)
+            return .decimal(fraction: fraction, percent: false, currency: nil, endIndex: cursor)
         }
 
         // "<n 1..31> de <mês>"
@@ -823,35 +843,51 @@ enum PTBRTextNormalizer {
             return .none
         }
 
-        // "<n> reais" / "um real" (conservador para evitar adjetivo "real")
-        if let parsed, (word == "reais" || word == "real") {
+        // "<n> reais|dólares|euros" / "um real|dólar|euro" (conservador para evitar adjetivo "real")
+        if let parsed, let currency = currencyMatch(for: word) {
             let firstWord = tokens[startIndex].text.lowercased()
-            if word == "real" {
+            if currency.isSingular {
                 guard parsed.value == 1, firstWord == "um" else { return .none }
-                if !isValidSingularRealFollower(tokens: tokens, after: index + 1) {
+                if currency.symbol == .brl, !isValidSingularRealFollower(tokens: tokens, after: index + 1) {
                     return .none
                 }
             } else {
-                // "reais": rejeita "uma reais" e "duas reais" (gênero feminino).
+                // Rejeita gênero feminino ("uma reais", "duas dólares", "uma euros").
                 guard firstWord != "uma", firstWord != "duas" else { return .none }
-                // Valores em milhões/bilhões usam "de reais"; evita "1 milhão reais".
+                // Valores em milhões/bilhões usam "de reais/dólares/euros".
                 guard parsed.value < 1_000_000 else { return .none }
             }
-            if let cents = parseCentsSuffix(tokens: tokens, after: index + 1) {
-                return .currency(cents: cents.value, endIndex: cents.endIndex)
+            if let cents = parseCentsSuffix(tokens: tokens, after: index + 1, allowEnglishCents: currency.symbol == .usd) {
+                return .currency(symbol: currency.symbol, cents: cents.value, endIndex: cents.endIndex)
             }
-            return .currency(cents: nil, endIndex: index + 1)
+            return .currency(symbol: currency.symbol, cents: nil, endIndex: index + 1)
         }
 
         return .none
     }
 
-    private static func currencyWordEndIndex(tokens: [Token], after start: Int) -> Int? {
+    private static func currencyMatch(for lowerWord: String) -> (symbol: CurrencySymbol, isSingular: Bool)? {
+        switch lowerWord {
+        case "real": return (.brl, true)
+        case "reais": return (.brl, false)
+        case "dólar", "dolar": return (.usd, true)
+        case "dólares", "dolares": return (.usd, false)
+        case "euro": return (.eur, true)
+        case "euros": return (.eur, false)
+        default: return nil
+        }
+    }
+
+    private static func currencyWord(tokens: [Token], after start: Int) -> (symbol: CurrencySymbol, endIndex: Int)? {
         var index = start
         while index < tokens.count, isSpanSeparator(tokens[index]) { index += 1 }
         guard index < tokens.count, tokens[index].isWord,
-              tokens[index].text.lowercased() == "reais" else { return nil }
-        return index + 1
+              let match = currencyMatch(for: tokens[index].text.lowercased()) else { return nil }
+        return (match.symbol, index + 1)
+    }
+
+    private static func paddedCurrencyFraction(_ fraction: String) -> String {
+        fraction.count == 1 ? fraction + "0" : fraction
     }
 
     private static func isValidSingularRealFollower(tokens: [Token], after start: Int) -> Bool {
@@ -863,7 +899,11 @@ enum PTBRTextNormalizer {
         return singularRealAllowedFollowers.contains(next.text.lowercased())
     }
 
-    private static func parseCentsSuffix(tokens: [Token], after start: Int) -> (value: Int, endIndex: Int)? {
+    private static func parseCentsSuffix(
+        tokens: [Token],
+        after start: Int,
+        allowEnglishCents: Bool = false
+    ) -> (value: Int, endIndex: Int)? {
         var index = start
         while index < tokens.count, isSpanSeparator(tokens[index]) { index += 1 }
         guard index < tokens.count, tokens[index].isWord,
@@ -890,7 +930,9 @@ enum PTBRTextNormalizer {
         while centIdx < tokens.count, isSpanSeparator(tokens[centIdx]) { centIdx += 1 }
         guard centIdx < tokens.count, tokens[centIdx].isWord else { return nil }
         let centWord = tokens[centIdx].text.lowercased()
-        guard centWord == "centavos" || centWord == "centavo" else { return nil }
+        let isValidCentWord = centWord == "centavos" || centWord == "centavo"
+            || (allowEnglishCents && (centWord == "cents" || centWord == "cent"))
+        guard isValidCentWord else { return nil }
         return (centsValue, centIdx + 1)
     }
 
@@ -943,17 +985,17 @@ enum PTBRTextNormalizer {
             output += "\(parsed.value)%"
             return endIndex
         case .decimal(let fraction, let percent, let currency, let endIndex):
-            if currency {
-                output += "R$ \(parsed.value),\(fraction)"
+            if let currency {
+                output += "\(currency.rawValue) \(parsed.value),\(paddedCurrencyFraction(fraction))"
             } else {
                 output += "\(parsed.value),\(fraction)\(percent ? "%" : "")"
             }
             return endIndex
-        case .currency(let cents, let endIndex):
+        case .currency(let symbol, let cents, let endIndex):
             if let cents {
-                output += "R$ \(formatted(parsed.value)),\(String(format: "%02d", cents))"
+                output += "\(symbol.rawValue) \(formatted(parsed.value)),\(String(format: "%02d", cents))"
             } else {
-                output += "R$ \(formatted(parsed.value))"
+                output += "\(symbol.rawValue) \(formatted(parsed.value))"
             }
             return endIndex
         case .dateDay, .none:
@@ -981,8 +1023,8 @@ enum PTBRTextNormalizer {
             output += "\(digits)%"
             return endIndex
         case .decimal(let fraction, let percent, let currency, let endIndex):
-            if currency {
-                output += "R$ \(digits),\(fraction)"
+            if let currency {
+                output += "\(currency.rawValue) \(digits),\(paddedCurrencyFraction(fraction))"
             } else {
                 output += "\(digits),\(fraction)\(percent ? "%" : "")"
             }
@@ -1016,6 +1058,12 @@ enum PTBRTextNormalizer {
         "vite", "pnpm", "npx", "uvicorn", "gunicorn",
         "systemd", "launchd", "launchctl", "osascript", "sqlite3",
         "psql", "pg_ctl", "initdb", "nginx",
+        "npm", "yarn", "bun", "nvm", "docker", "podman", "helm", "terraform",
+        "curl", "wget", "grep", "ripgrep", "awk", "sed", "jq", "yq",
+        "pytest", "vitest", "jest", "playwright", "cypress", "eslint", "prettier",
+        "ruff", "mypy", "cargo", "rustc", "rustup", "dotnet", "gradle", "maven",
+        "redis", "mongosh", "mysqld", "tmux", "ssh", "scp", "rsync", "crontab",
+        "sysctl", "xcrun", "spm", "ollama", "mlx",
     ]
 
     /// Maiúscula no início do texto e após pontuação final de frase.
