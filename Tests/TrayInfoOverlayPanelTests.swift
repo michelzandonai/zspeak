@@ -39,7 +39,7 @@ struct TrayInfoOverlayPanelTests {
             // tray; NSScreen.main no fallback) e fica FIXO até o dismiss.
             var cycleFrame: NSRect?
 
-            for text in texts {
+            for (index, text) in texts.enumerated() {
                 let presentation = TrayLivePreview.presentation(
                     state: .recording,
                     previewText: text,
@@ -47,9 +47,16 @@ struct TrayInfoOverlayPanelTests {
                     maxWidth: TrayLivePreview.defaultMaxWidth
                 )
                 panel.present(presentation, anchoredTo: nil)
-                // Turnos de runloop para transições SwiftUI e datilografia
-                // rodarem antes de medir (nada disso pode tocar o frame).
-                try await Task.sleep(for: .milliseconds(200))
+                panel.contentView?.layoutSubtreeIfNeeded()
+                if index == 0 {
+                    // Garante que a transição de entrada disparou no runloop.
+                    try await waitUntilOnMain(timeout: .milliseconds(500), interval: .milliseconds(5)) {
+                        panel.overlayModel.isShown
+                    }
+                }
+                // Permite que SwiftUI processe layout/datilografia antes de medir o frame.
+                try await Task.sleep(for: .milliseconds(40))
+                panel.contentView?.layoutSubtreeIfNeeded()
 
                 if cycleFrame == nil {
                     cycleFrame = panel.frame
@@ -80,8 +87,10 @@ struct TrayInfoOverlayPanelTests {
             }
 
             panel.dismiss()
-            // Espera a transição de saída (0.16s) + orderOut agendado (240ms).
-            try await Task.sleep(for: .milliseconds(400))
+            // Aguarda deterministicamente o orderOut agendado (240ms) sem folga fixa extra.
+            try await waitUntilOnMain(timeout: .milliseconds(800), interval: .milliseconds(10)) {
+                !panel.isVisible
+            }
             #expect(!panel.isVisible, "ciclo \(cycle): painel continuou em cena após dismiss")
         }
     }
@@ -99,16 +108,18 @@ struct TrayInfoOverlayPanelTests {
         let presentation = TrayLivePreview.presentation(
             state: .recording, previewText: "primeira fala", enabled: true, maxWidth: 220)
         panel.present(presentation, anchoredTo: nil)
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitUntilOnMain(timeout: .milliseconds(500), interval: .milliseconds(5)) {
+            panel.overlayModel.isShown
+        }
 
         // Usuário para e recomeça a ditar dentro da janela de saída (240ms).
         panel.dismiss()
         try await Task.sleep(for: .milliseconds(60))
         panel.present(presentation, anchoredTo: nil)
 
-        // Passado o prazo do orderOut da 1ª dispensa, o painel deve seguir
+        // Passado o prazo do orderOut da 1ª dispensa (240ms), o painel deve seguir
         // em cena (a geração invalida o orderOut antigo).
-        try await Task.sleep(for: .milliseconds(400))
+        try await Task.sleep(for: .milliseconds(300))
         #expect(panel.isVisible, "orderOut da dispensa antiga derrubou o present novo")
     }
 }

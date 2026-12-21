@@ -5,6 +5,26 @@ import UIKit
 #endif
 import XCTest
 
+// MARK: - Helper de espera determinística
+
+private func waitUntil(
+    timeoutMs: UInt64 = 2_000,
+    intervalMs: UInt64 = 10,
+    isolation: isolated (any Actor)? = #isolation,
+    _ description: String = "condição não satisfeita",
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    _ condition: () async -> Bool
+) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .milliseconds(timeoutMs))
+    while ContinuousClock.now < deadline {
+        if await condition() { return }
+        try await Task.sleep(for: .milliseconds(intervalMs))
+    }
+    if await condition() { return }
+    XCTFail("Timeout após \(timeoutMs)ms: \(description)", file: file, line: line)
+}
+
 // MARK: - Mock URLProtocol para testes de ZSpeakAPIClient
 
 private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
@@ -77,9 +97,11 @@ private actor MockRemoteClientState {
     var fetchedHistoryOffsets: [Int] = []
     var recordedActions: [(action: String, requestId: String)] = []
     var transcribeCallsCount = 0
+    var completedPings = 0
     var simulatedDelayMs: UInt64 = 0
 
     func setSimulatedDelayMs(_ ms: UInt64) { simulatedDelayMs = ms }
+    func recordPingCompleted() { completedPings += 1 }
 
     func setPing(_ ping: RemotePingResponse) { pingResponse = ping }
     func setPingError(_ error: Error?) { pingError = error }
@@ -139,9 +161,12 @@ private final class MockRemoteClient: ZSpeakRemoteClientProtocol, @unchecked Sen
         let delay = await state.simulatedDelayMs
         if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
         if let err = await state.pingError {
+            await state.recordPingCompleted()
             throw err
         }
-        return await state.pingResponse
+        let response = await state.pingResponse
+        await state.recordPingCompleted()
+        return response
     }
 
     func sendCommand(config: PairingConfig, action: String, requestId: String) async throws -> RemoteCommandResponse {
@@ -952,7 +977,12 @@ final class KeyboardSessionControllerTests: XCTestCase {
 
         // Grava e para com ■ (cola diretamente no cursor sem submeter)
         controller.toggleDictation()
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitUntil("estado .recording com prévia 'Olá mundo'") {
+            if case .recording = controller.state, controller.livePreviewText == "Olá mundo" {
+                return true
+            }
+            return false
+        }
 
         guard case .recording = controller.state else {
             return XCTFail("Esperado estado .recording, atual: \(controller.state)")
@@ -961,7 +991,9 @@ final class KeyboardSessionControllerTests: XCTestCase {
         XCTAssertEqual(insertedBuffer, "Oi")
 
         controller.stopForReview()
-        try await Task.sleep(for: .milliseconds(80))
+        try await waitUntil("retorno a .idle após stopForReview") {
+            controller.state == .idle
+        }
 
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(insertedBuffer, "Oi Olá mundo!")
@@ -1163,7 +1195,9 @@ final class KeyboardSessionControllerTests: XCTestCase {
 
         store.livePreviewRequestID = reqID
         store.livePreviewText = "Prévia rápida via App Group"
-        try await Task.sleep(for: .milliseconds(220))
+        try await waitUntil("prévia via App Group propagada") {
+            controller.livePreviewText == "Prévia rápida via App Group"
+        }
 
         XCTAssertEqual(controller.livePreviewText, "Prévia rápida via App Group")
         XCTAssertEqual(buffer, "")
@@ -1217,7 +1251,9 @@ final class KeyboardSessionControllerTests: XCTestCase {
         store.completedResultLatencyMs = 72
         store.lastSequence = 19
 
-        try await Task.sleep(for: .milliseconds(160))
+        try await waitUntil("resultado local consumido no App Group") {
+            controller.state == .idle && buffer == "Finalizado localmente no iPhone"
+        }
 
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(buffer, "Finalizado localmente no iPhone")
@@ -1338,7 +1374,10 @@ final class HighLatency5GPerformanceTests: XCTestCase {
         XCTAssertTrue(controller.isMacReachable)
         XCTAssertEqual(controller.state, .idle)
 
-        try await Task.sleep(for: .milliseconds(1350))
+        try await waitUntil(timeoutMs: 3_000, "refreshPing com latência 5G concluído") {
+            await client.state.completedPings >= 1
+        }
+        await Task.yield()
         XCTAssertEqual(controller.state, .idle)
     }
 
@@ -1468,7 +1507,7 @@ final class HighLatency5GPerformanceTests: XCTestCase {
         }
         XCTAssertEqual(store.localControlAction, "stop")
 
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(25))
         store.completedResultRequestID = reqID
         store.completedResultText = "Texto via IPC local"
         store.completedResultLatencyMs = 85
@@ -1602,7 +1641,9 @@ final class HighLatency5GPerformanceTests: XCTestCase {
         )
 
         controller.onAppear()
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitUntil("falha de rede do servidor confirmada mantendo companion pronto") {
+            !controller.isMacReachable && controller.hasConfirmedMacOffline
+        }
         // Mesmo com falha de ping no servidor, o ponto continua pronto/verde localmente e marca falha de rede do servidor.
         XCTAssertTrue(controller.isCompanionConnected)
         XCTAssertFalse(controller.isMacReachable)
@@ -1645,7 +1686,9 @@ final class HighLatency5GPerformanceTests: XCTestCase {
         store.updateCompanionHeartbeat(state: "ready", macReachable: true, modelName: "Parakeet Ultra")
         SharedDarwinBridge.post(.resultReady)
 
-        try await Task.sleep(for: .milliseconds(160))
+        try await waitUntil("resultado offline entregue após reconexão") {
+            controller.state == .idle && buffer == "Gravado offline e enviado ao conectar"
+        }
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(buffer, "Gravado offline e enviado ao conectar")
     }
@@ -2086,13 +2129,16 @@ final class HighLatency5GPerformanceTests: XCTestCase {
         store.autoRecordOnOpen = false
         store.updateCompanionHeartbeat(state: "ready", macReachable: true, modelName: "Parakeet Ultra")
 
+        var ackSent = false
         let companionAckObserver = SharedDarwinObserver(events: [.localCommand]) { _ in
             if store.localControlAction == "start", let ackID = store.localControlRequestID {
                 Task { @MainActor in
+                    // Latência simulada real (> 500ms) exigida pelo contrato do teste.
                     try? await Task.sleep(for: .milliseconds(600))
                     store.companionAckRequestID = ackID
                     store.updateCompanionHeartbeat(state: "recording", macReachable: true, modelName: "Parakeet Ultra")
                     SharedDarwinBridge.post(.companionStateChanged)
+                    ackSent = true
                 }
             }
         }
@@ -2107,7 +2153,10 @@ final class HighLatency5GPerformanceTests: XCTestCase {
         )
 
         controller.toggleDictation()
-        try await Task.sleep(for: .milliseconds(720))
+        try await waitUntil(timeoutMs: 2_000, "ACK lento de 600ms recebido") {
+            ackSent
+        }
+        await Task.yield()
 
         guard case .recording = controller.state else {
             return XCTFail("ACK em 600 ms deveria manter .recording sem falso erro; atual: \(controller.state)")
@@ -2517,7 +2566,11 @@ final class SharedAudioAndRetryTests: XCTestCase {
         store.updateCompanionHeartbeat(state: "offline", macReachable: true, modelName: "Parakeet Ultra")
         SharedDarwinBridge.post(.resultReady)
 
-        try await Task.sleep(for: .milliseconds(160))
+        try await waitUntil("resultado pendente entregue no modo onClick") {
+            controller.state == .idle
+                && buffer == "Entregue mesmo voltando antes do fim"
+                && store.pendingRequestID == nil
+        }
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(buffer, "Entregue mesmo voltando antes do fim")
         XCTAssertNil(store.pendingRequestID)
@@ -2984,7 +3037,9 @@ final class HistoryAndSubmitBehaviorTests: XCTestCase {
         controller.toggleDictation()
         try await Task.sleep(for: .milliseconds(40))
         controller.stopAndInsert()
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitUntil("texto inserido e retorno a .idle") {
+            controller.state == .idle && events == ["insert:Olá mundo"]
+        }
 
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(events, ["insert:Olá mundo"])
@@ -3828,7 +3883,7 @@ final class OTAInstallHandoffTests: XCTestCase {
         let manager = CompanionSessionManager(
             store: store,
             retryStore: retryStore,
-            otaHandoffDelayMs: 200,
+            otaHandoffDelayMs: 50,
             shouldScheduleOTANotification: false,
             onTerminateForOTAInstall: {
                 terminationCount += 1
@@ -3838,7 +3893,11 @@ final class OTAInstallHandoffTests: XCTestCase {
         manager.beginMonitoringSystemOTAInstall(version: "1.0.94", build: 194)
         manager.cancelPendingOTAInstall()
 
-        try await Task.sleep(for: .milliseconds(260))
+        // Aguarda além da janela de handoff (50ms) encerrando cedo se houver falha.
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(90))
+        while terminationCount == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
 
         XCTAssertEqual(terminationCount, 0)
         XCTAssertEqual(store.pendingOTAInstallBuild, 0)
@@ -3860,6 +3919,7 @@ private actor MockLocalEngineState {
     var warmUpCount = 0
     var deleteCount = 0
     var transcribeCalls = 0
+    var transcribeCompletedCalls = 0
     var downloadDelayMs: UInt64 = 0
     var loadDelayMs: UInt64 = 0
     var transcribeDelayMs: UInt64 = 0
@@ -3913,6 +3973,10 @@ private actor MockLocalEngineState {
         transcribeCalls += 1
         return transcribeResult
     }
+
+    func recordTranscribeCompleted() {
+        transcribeCompletedCalls += 1
+    }
 }
 
 private final class MockLocalASREngine: LocalASREngineProtocol, @unchecked Sendable {
@@ -3956,8 +4020,10 @@ private final class MockLocalASREngine: LocalASREngineProtocol, @unchecked Senda
 
     func transcribeFinal(_ samples: [Float]) async throws -> String {
         let delay = await state.transcribeDelayMs
-        if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
-        return await state.nextTranscription()
+        if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+        let text = await state.nextTranscription()
+        await state.recordTranscribeCompleted()
+        return text
     }
 
     func makeLivePreviewTranscriber() async throws -> (@Sendable ([Float]) async throws -> String) {
@@ -4107,14 +4173,18 @@ final class LocalLiveTranscriptionSessionTests: XCTestCase {
         // Envia 1,5 s para disparar a primeira prévia.
         let activeChunk = [Float](repeating: 0.2, count: 24_000)
         await session.append(activeChunk)
-        try? await Task.sleep(for: .milliseconds(60))
+        try? await waitUntil("primeira prévia executada") {
+            await capture.calls >= 1
+        }
 
         // Envia silêncio entre 8s..12s e mais áudio para cruzar a janela de 12s.
         let middleActive = [Float](repeating: 0.2, count: 108_000)
         let quietBand = [Float](repeating: 0.001, count: 32_000)
         let tail = [Float](repeating: 0.2, count: 40_000)
         await session.append(middleActive + quietBand + tail)
-        try? await Task.sleep(for: .milliseconds(120))
+        try? await waitUntil("commit do bloco de 12s executado") {
+            await capture.calls >= 2
+        }
 
         let finalPreview = await session.finish()
         XCTAssertEqual(finalPreview, "bloco confirmado cauda atual")
@@ -5370,15 +5440,18 @@ final class LocalCompanionAndKeyboardTests: XCTestCase {
 
         // Inicia transcrição local via retry (evitando dependência de microfone TCC no xctest).
         manager.retryPendingTranscription()
-        for _ in 0..<25 {
-            if case .transcribing = manager.phase { break }
-            try await Task.sleep(for: .milliseconds(10))
+        try await waitUntil(timeoutMs: 1_500, "manager entrar em .transcribing") {
+            if case .transcribing = manager.phase { return true }
+            return false
         }
         XCTAssertEqual(manager.phase, .transcribing(requestId: reqID))
 
-        // Cancela no meio da transcrição.
+        // Cancela no meio da transcrição e aguarda conclusão efetiva do mock.
         manager.cancelActiveRecording(requestId: reqID)
-        try await Task.sleep(for: .milliseconds(250))
+        try await waitUntil(timeoutMs: 2_000, "transcrição cancelada encerrar no mock") {
+            await engine.state.transcribeCompletedCalls >= 1
+        }
+        await Task.yield()
 
         XCTAssertNil(store.completedResultText, "Transcrição cancelada não pode publicar resultado no App Group")
         XCTAssertNil(store.completedResultRequestID)
@@ -5463,9 +5536,9 @@ final class LocalCompanionAndKeyboardTests: XCTestCase {
         )
 
         controller.toggleDictation()
-        for _ in 0..<90 {
-            if case .recording = controller.state { break }
-            try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil(timeoutMs: 2_000, intervalMs: 20, "ACK de 'recording' após 'starting'") {
+            if case .recording = controller.state { return true }
+            return false
         }
 
         guard case .recording = controller.state else {
@@ -5619,9 +5692,12 @@ private final class MockKeyboardClipboardReader: KeyboardClipboardReading {
     var itemToReturn: KeyboardClipboardItem?
     var ocrResult: String?
     var ocrDelayMs: UInt64 = 0
+    var useManualOCRGate = false
     var attachmentReady: Bool = true
     private(set) var readCalls: [(changeCount: Int, allowPayloadRead: Bool)] = []
     private(set) var ocrKinds: [KeyboardClipboardKind] = []
+    private(set) var ocrCompletedCount = 0
+    private var pendingOCRContinuation: CheckedContinuation<Void, Never>?
 
     var ocrCallsCount: Int { ocrKinds.count }
 
@@ -5634,11 +5710,31 @@ private final class MockKeyboardClipboardReader: KeyboardClipboardReading {
         return itemToReturn
     }
 
+    func releaseOCR() {
+        pendingOCRContinuation?.resume()
+        pendingOCRContinuation = nil
+    }
+
     func recognizeTextFromCurrentAttachment(expectedKind: KeyboardClipboardKind) async -> String? {
         ocrKinds.append(expectedKind)
-        if ocrDelayMs > 0 {
+        if useManualOCRGate {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        pendingOCRContinuation = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.releaseOCR()
+                }
+            }
+        } else if ocrDelayMs > 0 {
             try? await Task.sleep(for: .milliseconds(ocrDelayMs))
         }
+        ocrCompletedCount += 1
         return ocrResult
     }
 
@@ -5851,7 +5947,7 @@ final class KeyboardClipboardPreviewTests: XCTestCase {
             requiresFieldPasteForAttachment: true,
             permissionRestricted: false
         )
-        reader.ocrDelayMs = 100
+        reader.useManualOCRGate = true
         reader.ocrResult = "Texto atrasado"
 
         reloaded.toggleClipboardPreview()
@@ -5862,14 +5958,18 @@ final class KeyboardClipboardPreviewTests: XCTestCase {
         // 1. Minimizar teclado durante OCR cancela e impede colagem atrasada
         reloaded.extractAndInsertClipboardImageText()
         XCTAssertTrue(reloaded.isExtractingClipboardOCR)
+        try await waitUntil("OCR 1 iniciado") { reader.ocrCallsCount == 1 }
         reloaded.handleKeyboardDisappear()
         XCTAssertFalse(reloaded.isClipboardPreviewExpanded)
         XCTAssertFalse(reloaded.isExtractingClipboardOCR)
-        try await Task.sleep(for: .milliseconds(130))
+        reader.releaseOCR()
+        try await waitUntil("OCR 1 encerrado") { reader.ocrCompletedCount == 1 }
+        await Task.yield()
         XCTAssertTrue(pasted.isEmpty)
 
         // 2. Mudança de changeCount no meio do OCR descarta resultado antigo
         reloaded.extractAndInsertClipboardImageText()
+        try await waitUntil("OCR 2 iniciado") { reader.ocrCallsCount == 2 }
         reader.changeCount = 31
         reader.itemToReturn = KeyboardClipboardItem(
             changeCount: 31,
@@ -5881,7 +5981,9 @@ final class KeyboardClipboardPreviewTests: XCTestCase {
             typeBadge: "TEXTO"
         )
         reloaded.refreshClipboardIfNeeded()
-        try await Task.sleep(for: .milliseconds(130))
+        reader.releaseOCR()
+        try await waitUntil("OCR 2 encerrado") { reader.ocrCompletedCount == 2 }
+        await Task.yield()
         XCTAssertTrue(pasted.isEmpty, "OCR de changeCount antigo nunca pode colar após nova cópia")
 
         // 3. Teclado oculto (isKeyboardVisible == false) no retorno do await impede colagem
@@ -5898,8 +6000,11 @@ final class KeyboardClipboardPreviewTests: XCTestCase {
         )
         reloaded.refreshClipboardIfNeeded()
         reloaded.extractAndInsertClipboardImageText()
+        try await waitUntil("OCR 3 iniciado") { reader.ocrCallsCount == 3 }
         visible = false
-        try await Task.sleep(for: .milliseconds(130))
+        reader.releaseOCR()
+        try await waitUntil("OCR 3 encerrado") { reader.ocrCompletedCount == 3 }
+        await Task.yield()
         XCTAssertTrue(pasted.isEmpty, "OCR não pode colar quando teclado não está visível")
         XCTAssertEqual(reader.ocrKinds.last, .document)
 
@@ -5913,8 +6018,11 @@ final class KeyboardClipboardPreviewTests: XCTestCase {
         reloaded.closeHistory()
 
         reloaded.extractAndInsertClipboardImageText()
+        try await waitUntil("OCR 4 iniciado") { reader.ocrCallsCount == 4 }
         reloaded.dismissClipboardPreview()
-        try await Task.sleep(for: .milliseconds(130))
+        reader.releaseOCR()
+        try await waitUntil("OCR 4 encerrado") { reader.ocrCompletedCount == 4 }
+        await Task.yield()
         XCTAssertTrue(pasted.isEmpty)
         XCTAssertNil(reloaded.clipboardItem)
     }

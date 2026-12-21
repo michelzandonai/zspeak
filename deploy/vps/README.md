@@ -61,10 +61,14 @@ O script `deploy/vps/backup-postgres.sh` executa `pg_dump --format=custom`, vali
 | `BACKUP_DIR` | `/opt/zspeak/backups/postgres` | Destino absoluto dos backups (`0700`) |
 | `POSTGRES_CONTAINER` | `zspeak-db` | Container usado quando `PG_DUMP_MODE=docker` |
 | `PG_DUMP_MODE` | `docker` | `docker` ou `local` (sem senha em argumento de CLI; use `.pgpass`/`PGPASSWORD` no env) |
-| `BACKUP_ENCRYPT_MODE` | `auto` | `auto` (cifra se `AGE_RECIPIENT`/`GPG_RECIPIENT` estiver definido), `age`, `gpg` ou `none` |
+| `BACKUP_ENCRYPT_MODE` | `auto` | `auto` (cifra se `AGE_RECIPIENT`, `GPG_RECIPIENT` ou `BACKUP_GPG_FINGERPRINT` estiver definido), `age`, `gpg` ou `none` |
 | `AGE_RECIPIENT` / `GPG_RECIPIENT` | *(vazio)* | Chave pública `age` ou ID/e-mail da chave pública `gpg` |
+| `BACKUP_GPG_FINGERPRINT` | *(vazio)* | Fingerprint hexadecimal completo (40 ou 64 chars) para fixar a chave GPG em cron sem `--trust-model always` |
+| `BACKUP_GPG_KEYRING_FILE` | *(vazio)* | Arquivo opcional de chave pública `.gpg`/`.asc` importado em keyring isolado temporário |
 | `RETENTION_DAYS` | `14` | Remove backups e `.sha256` mais antigos que N dias |
 | `VERIFY_BACKUP` | `true` | Executa `pg_restore --list` antes de cifrar e promover o arquivo |
+
+Use `deploy/vps/backup-postgres.sh --dry-run` para validar configuração, ferramentas e resolução/confiança da chave GPG sem gravar dump nem aplicar retenção. Quando `BACKUP_GPG_FINGERPRINT` não é definido, o script exige chave confiável no keyring (`--trust-model pgp`).
 
 ### Cron diário recomendado (VPS)
 
