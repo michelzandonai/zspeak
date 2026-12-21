@@ -99,7 +99,7 @@ public sealed class CloudSyncClient : ICloudSyncClient, IDisposable
         }
 
         _deviceName = string.IsNullOrWhiteSpace(deviceName) ? Environment.MachineName : deviceName;
-        _appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.0.108" : appVersion;
+        _appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.0.110" : appVersion;
     }
 
     public Task<CloudAuthConfigResponse> GetAuthConfigAsync(string baseUrl, CancellationToken cancellationToken = default)
@@ -259,6 +259,13 @@ public sealed class CloudSyncClient : ICloudSyncClient, IDisposable
             throw new CloudApiException(CloudApiErrorKind.InvalidUrl, "URL do servidor na nuvem inválida.");
         }
 
+        if (baseUri.Scheme == Uri.UriSchemeHttp && !IsLoopbackHost(baseUri))
+        {
+            throw new CloudApiException(
+                CloudApiErrorKind.InvalidUrl,
+                "URL do servidor na nuvem deve usar HTTPS (HTTP permitido apenas para localhost, 127.0.0.1 ou ::1).");
+        }
+
         var fullUri = new Uri(baseUri, pathAndQuery);
         var request = new HttpRequestMessage(method, fullUri);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
@@ -268,6 +275,17 @@ public sealed class CloudSyncClient : ICloudSyncClient, IDisposable
         }
 
         return request;
+    }
+
+    private static bool IsLoopbackHost(Uri uri)
+    {
+        var host = uri.DnsSafeHost;
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            return ip.Equals(IPAddress.Loopback) || ip.Equals(IPAddress.IPv6Loopback);
+        }
+
+        return string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<T> SendAndDecodeAsync<T>(

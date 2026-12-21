@@ -9,7 +9,7 @@ Resumo dos suites e como executá-los localmente e em CI.
 | `AppStateTests`, `IntegrationTests`, ... | Unitário     | Nenhuma                  | <5s     |
 | `AudioCaptureTests` (hardware)           | Unitário*    | Permissão de microfone   | ~1s     |
 | `VisualSnapshotTests`                    | Snapshot     | PNGs em `__Snapshots__/` | ~2s     |
-| `TranscriberIntegrationTests`            | Integração   | Modelo Parakeet (~496MB) | 1-10min |
+| `TranscriberIntegrationTests`            | Integração   | Modelo Parakeet Ultra (~630 MB) | 1-10min |
 
 \* Alguns testes de hardware se auto-pulam em CI via `ProcessInfo.processInfo.environment["CI"]`.
 
@@ -38,7 +38,7 @@ swift test --skip "Transcriber Integration"
 swift test
 ```
 
-Primeira execução: baixa ~496 MB do HuggingFace (modelo Parakeet TDT v3).
+Primeira execução: baixa ~630 MB do HuggingFace (modelo Parakeet Ultra).
 Execuções seguintes: cache em `~/Library/Application Support/zspeak/Models/`.
 
 ### Rodar só o suite de integração
@@ -184,6 +184,18 @@ e limites de páginas no mixer, emissão grande sem perda/duplicação no emitte
 | Benchmark otimizado | Apple Silicon, toolchain Swift, fontes atuais | Executar 10 min e 1 h simulados, antes/depois | Preservar samples e manter folga para tempo real; assertions no runner e gate do CI |
 | Latência nativa | Microfone/captura autorizados, fixture local | Iniciar captura combinada, reproduzir WAV, parar e transcrever | Primeiro sample antes de 2 s e fixture reconhecida; `SystemAudioCaptureIntegrationTests` registra início/stop/ASR |
 
+Para inspecionar a latência real do app (`PerfSignposter`, subsystem `com.zspeak`,
+category `PerfAudio`) após rodar ciclos de gravação localmente:
+
+```bash
+./scripts/perf_audio_bench.sh --last 10m
+./scripts/perf_audio_bench.sh --last 10m --csv
+./scripts/perf_audio_bench.sh --last 10m --raw
+```
+
+O script lê linhas `PERF event=` via `log show`, imprime p50/p95/min/max por etapa
+e grava CSV em `/tmp/zspeak-perf-<timestamp>.csv`.
+
 ### Acurácia e velocidade — 1.0.69
 
 ```bash
@@ -248,8 +260,9 @@ Usa `say` (nativo macOS, voz `Luciana` PT-BR) e gera:
 - `pt-short.wav` — "Olá mundo, teste de transcrição local." (~2.8s)
 - `pt-long.wav` — parágrafo com code-switching (deploy/Kubernetes/PostgreSQL/Redis, ~13s)
 - `silence.wav` — 5s de silêncio (via `afconvert`)
+- `trailing-som.wav` — ~1.6s com fala ativa nos últimos 25 ms (regressão de pós-roll)
 
-Todos em WAV PCM 16-bit mono 16kHz (formato nativo do pipeline Parakeet).
+Todos em WAV PCM 16-bit mono 16kHz (formato nativo do pipeline Parakeet Ultra).
 
 ### Adicionar nova fixture
 
@@ -293,11 +306,14 @@ Falha se o pixel diff ultrapassar a tolerância configurada.
 
 ## Variáveis de ambiente reconhecidas
 
-| Variável                   | Efeito                                                         |
-| -------------------------- | -------------------------------------------------------------- |
-| `ZSPEAK_SKIP_SLOW=1`       | Pula `TranscriberIntegrationTests` (download de modelo).       |
-| `ZSPEAK_RECORD_SNAPSHOTS=1`| Regrava os PNGs de referência em vez de comparar.              |
-| `CI=1` (auto no GH Actions)| Pula testes que dependem de microfone real.                    |
+| Variável                     | Efeito                                                                              |
+| ---------------------------- | ----------------------------------------------------------------------------------- |
+| `ZSPEAK_SKIP_SLOW=1`         | Pula `TranscriberIntegrationTests` (download de modelo).                            |
+| `ZSPEAK_RECORD_SNAPSHOTS=1`  | Regrava os PNGs de referência em vez de comparar.                                   |
+| `ZSPEAK_TEST_SYSTEM_AUDIO=1` | Habilita `SystemAudioCaptureIntegrationTests` (exige permissão de captura nativa).  |
+| `ZSPEAK_TEST_ASR_QUALITY=1`  | Habilita `SpeechQualityPerformanceTests` (A/B com Parakeet Ultra e Silero VAD).     |
+| `ZSPEAK_QUALITY_REPORT_PATH` | Caminho opcional do relatório JSON gerado por `SpeechQualityPerformanceTests`.      |
+| `CI=1` (auto no GH Actions)  | Pula suites dependentes de microfone, Keychain, AX/hotkey e snapshots no runner CI. |
 
 ---
 

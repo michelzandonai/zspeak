@@ -84,8 +84,8 @@ enum FileTranscriptionPhase: Sendable, Equatable {
     /// Lendo e convertendo para 16 kHz mono (rápido, geralmente <1s)
     case loadingSamples
     /// Identificando speakers (modo meeting). `elapsed` é o tempo decorrido desde
-    /// o início da chamada do diarizer, e `estimated` é uma estimativa baseada
-    /// em RTFx ~8x. Não é progresso real (a lib não dá callback) — apenas honesto.
+    /// o início da chamada do diarizer; `estimated` começa com RTFx ~8x e passa a
+    /// refletir o progresso real vindo de `OfflineDiarizerManager.progressCallback`.
     case diarizing(elapsed: TimeInterval, estimated: TimeInterval)
     /// Transcrevendo etapa atual/total.
     /// Em modo .plain: single-pass do arquivo. Em modo .meeting: segmentos de speaker.
@@ -297,26 +297,37 @@ final class AudioFileTranscriber {
                 throw TranscriberError.diarizerUnavailable
             }
 
-            // Polling cosmético: a lib não dá progresso real, então apenas reportamos
-            // tempo decorrido + estimativa baseada em RTFx ~8x do diarizer FluidAudio
-            let estimated = Double(samples.count) / 16000.0 / Self.diarizerRTFx
-            let started = Date()
-            onProgress(.diarizing(elapsed: 0, estimated: estimated))
+            // Começa com estimativa RTFx ~8x e refina em tempo real com o
+            // `progressCallback` (chunksProcessed, totalChunks) do OfflineDiarizerManager.
+            let initialEstimated = Double(samples.count) / 16000.0 / Self.diarizerRTFx
+            let tracker = DiarizationProgressTracker(
+                fallbackEstimated: initialEstimated,
+                onProgress: onProgress
+            )
+            tracker.emitInitial()
             let pollTask = Task { @MainActor in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     if Task.isCancelled { return }
-                    let elapsed = Date().timeIntervalSince(started)
-                    onProgress(.diarizing(elapsed: elapsed, estimated: estimated))
+                    tracker.tick()
                 }
             }
 
             let speakerSegments: [SpeakerSegment]
             do {
-                speakerSegments = try await diarizer.diarize(samples: samples, numSpeakers: numSpeakers)
+                speakerSegments = try await diarizer.diarize(
+                    samples: samples,
+                    numSpeakers: numSpeakers
+                ) { chunksProcessed, totalChunks in
+                    Task { @MainActor in
+                        tracker.update(chunksProcessed: chunksProcessed, totalChunks: totalChunks)
+                    }
+                }
+                tracker.close()
                 pollTask.cancel()
                 try Task.checkCancellation()
             } catch {
+                tracker.close()
                 pollTask.cancel()
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 throw TranscriberError.transcriptionFailed(error.localizedDescription)
@@ -559,7 +570,78 @@ final class AudioFileTranscriber {
         }
     }
 
-    /// Executa condicionamento, padding e gravação opcional do WAV temporário fora do MainActor,
+    /// Gate de progresso no MainActor para combinar `progressCallback` real do
+    /// `OfflineDiarizerManager` com ticks periódicos sem sobrescrever a estimativa
+    /// real nem emitir atualizações tardias após o fim/cancelamento da diarização.
+    @MainActor
+    private final class DiarizationProgressTracker {
+        private let started = Date()
+        private let fallbackEstimated: TimeInterval
+        private let onProgress: @MainActor (FileTranscriptionPhase) -> Void
+        private var latestEstimated: TimeInterval
+        private var hasRealProgress = false
+        private var closed = false
+
+        init(
+            fallbackEstimated: TimeInterval,
+            onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
+        ) {
+            self.fallbackEstimated = fallbackEstimated
+            self.latestEstimated = fallbackEstimated
+            self.onProgress = onProgress
+        }
+
+        func emitInitial() {
+            guard !closed else { return }
+            onProgress(.diarizing(elapsed: 0, estimated: fallbackEstimated))
+        }
+
+        func update(chunksProcessed: Int, totalChunks: Int) {
+            guard !closed else { return }
+            let elapsed = Date().timeIntervalSince(started)
+            let updated = AudioFileTranscriber.diarizationEstimatedTotal(
+                elapsed: elapsed,
+                chunksProcessed: chunksProcessed,
+                totalChunks: totalChunks,
+                fallback: latestEstimated
+            )
+            if chunksProcessed > 0, totalChunks > 0, updated.isFinite, updated > 0 {
+                latestEstimated = updated
+                hasRealProgress = true
+            }
+            onProgress(.diarizing(elapsed: elapsed, estimated: latestEstimated))
+        }
+
+        func tick() {
+            guard !closed else { return }
+            let elapsed = Date().timeIntervalSince(started)
+            let estimated = hasRealProgress ? max(elapsed, latestEstimated) : fallbackEstimated
+            onProgress(.diarizing(elapsed: elapsed, estimated: estimated))
+        }
+
+        func close() {
+            closed = true
+        }
+    }
+
+    /// Calcula a duração total estimada da diarização a partir de `(chunksProcessed, totalChunks)`.
+    nonisolated static func diarizationEstimatedTotal(
+        elapsed: TimeInterval,
+        chunksProcessed: Int,
+        totalChunks: Int,
+        fallback: TimeInterval
+    ) -> TimeInterval {
+        guard elapsed.isFinite, elapsed >= 0, chunksProcessed > 0, totalChunks > 0 else {
+            return fallback
+        }
+        let clampedProcessed = min(totalChunks, chunksProcessed)
+        let fraction = Double(clampedProcessed) / Double(totalChunks)
+        guard fraction > 0 else { return fallback }
+        let eta = elapsed / fraction
+        return eta.isFinite && eta > 0 ? max(elapsed, eta) : fallback
+    }
+
+    /// Executa condicionamento in-place, padding e gravação opcional do WAV temporário fora do MainActor,
     /// respeitando cancelamento e limpando o arquivo temporário caso a task seja cancelada no meio.
     nonisolated static func preparePlainAudioOffMainActor(
         samples: [Float],
@@ -571,13 +653,22 @@ final class AudioFileTranscriber {
         try Task.checkCancellation()
         let task = Task.detached(priority: .userInitiated) { () throws -> (samples: [Float], tempWAV: URL?) in
             try Task.checkCancellation()
-            let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(samples)
+            var working = samples
+            SpeechSignalConditioner.conditionAudioInPlaceIfEnabled(&working)
             try Task.checkCancellation()
-            let shouldPadBoundaries = shouldApplyPlainBoundaryPadding(sampleCount: conditioned.count)
-            let prepared = prepareSamplesForASR(
-                conditioned,
-                addBoundaryPadding: shouldPadBoundaries
-            )
+            let shouldPadBoundaries = shouldApplyPlainBoundaryPadding(sampleCount: working.count)
+            let prepared: [Float]
+            if !shouldPadBoundaries && working.count >= 16_000 {
+                // Evita cópia extra em arquivos >8s quando não há padding de borda nem mínimo.
+                prepared = working
+                working = []
+            } else {
+                prepared = prepareSamplesForASR(
+                    working,
+                    addBoundaryPadding: shouldPadBoundaries
+                )
+                working = []
+            }
             try Task.checkCancellation()
 
             guard writeDiskBackedWAV else {
@@ -619,7 +710,8 @@ final class AudioFileTranscriber {
         try Task.checkCancellation()
         let task = Task.detached(priority: .userInitiated) { () throws -> [Float] in
             try Task.checkCancellation()
-            let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(slice)
+            var conditioned = slice
+            SpeechSignalConditioner.conditionAudioInPlaceIfEnabled(&conditioned)
             try Task.checkCancellation()
             return prepareSamplesForASR(conditioned)
         }

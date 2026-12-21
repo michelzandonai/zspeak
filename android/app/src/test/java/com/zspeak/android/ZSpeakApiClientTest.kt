@@ -392,11 +392,12 @@ class ZSpeakApiClientTest {
             assertEquals(payload.size.toLong(), progressReports.last().first)
 
             val badTarget = File(tempDir, "ota/bad.apk")
+            val wrongValidSha = "0".repeat(64)
             try {
                 client.downloadApkAndVerifySha256(
                     apkUrl = "${server.baseUrl}/apk",
                     destinationFile = badTarget,
-                    expectedSha256 = "0000",
+                    expectedSha256 = wrongValidSha,
                     requireHttps = false,
                 )
                 fail("Era esperada falha de SHA-256")
@@ -407,5 +408,69 @@ class ZSpeakApiClientTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun downloadApkAndVerifySha256RejectsEmptyAndInvalidHashBeforeHttpRequest() {
+        var requestCount = 0
+        val server = LocalStubServer {
+            requestCount += 1
+            StubHttpResponse(200, "", bodyBytes = "apk".toByteArray(StandardCharsets.UTF_8))
+        }.also {
+            activeServer = it
+            it.start()
+        }
+
+        val tempDir = Files.createTempDirectory("zspeak-ota-invalid-sha-").toFile()
+        try {
+            val client = ZSpeakApiClient()
+            val target = File(tempDir, "ota/existing.apk")
+            val invalidHashes = listOf(
+                "",
+                "   ",
+                "0000",
+                "a".repeat(63),
+                "a".repeat(65),
+                "g".repeat(64),
+                "null",
+            )
+            for (invalid in invalidHashes) {
+                try {
+                    client.downloadApkAndVerifySha256(
+                        apkUrl = "${server.baseUrl}/apk",
+                        destinationFile = target,
+                        expectedSha256 = invalid,
+                        requireHttps = false,
+                    )
+                    fail("Esperava rejeição para sha256='$invalid'")
+                } catch (e: ZSpeakApiException.ServerError) {
+                    assertTrue(e.message.orEmpty().contains("SHA-256"))
+                }
+            }
+            assertEquals(0, requestCount)
+            assertFalse(target.exists())
+            assertFalse(File(tempDir, "ota/existing.apk.tmp").exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun otaSha256AndParseOtaReleaseJsonNormalizeUppercaseAndNull() {
+        val validUpper = "  " + "A1B2C3D4".repeat(8) + "  "
+        val validLower = "a1b2c3d4".repeat(8)
+        assertEquals(validLower, OtaSha256.normalizeOrNull(validUpper))
+        assertNull(OtaSha256.normalizeOrNull(""))
+        assertNull(OtaSha256.normalizeOrNull("abc123"))
+
+        val parsedUpper = CloudSyncClient.parseOtaReleaseJson(
+            """{"version":"1.0.109","build":209,"android":{"version":"1.0.109","versionCode":209,"apkUrl":"https://zspeak.example.com/app.apk","sha256":"$validUpper"}}""",
+        )
+        assertEquals(validLower, parsedUpper.android?.sha256)
+
+        val parsedNull = CloudSyncClient.parseOtaReleaseJson(
+            """{"version":"1.0.109","build":209,"android":{"version":"1.0.109","versionCode":209,"apkUrl":"https://zspeak.example.com/app.apk","sha256":null}}""",
+        )
+        assertEquals("", parsedNull.android?.sha256)
     }
 }

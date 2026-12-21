@@ -1930,13 +1930,11 @@ final class CompanionSessionManager {
             recorder.onCapturedSamples = nil
         }
 
-        recorder.onRemoteLimitReached = nil
-        if engineMode == .remote {
-            recorder.onRemoteLimitReached = { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeRequestID == requestId else { return }
-                    await self.finishAndTranscribe(requestId: requestId)
-                }
+        // Aplica teto de captura tanto no modo remoto quanto no local para evitar crescimento ilimitado de RAM.
+        recorder.onRemoteLimitReached = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeRequestID == requestId else { return }
+                await self.finishAndTranscribe(requestId: requestId)
             }
         }
         do {
@@ -2288,11 +2286,16 @@ final class CompanionSessionManager {
                 return
             }
 
-            let normalizedForBackup = PCM16AudioEncoder.normalizeForSpeech(rawSamples)
-            let pcmBackup = PCM16AudioEncoder.encodePCM16LE(normalizedForBackup)
             let duration = Double(rawSamples.count) / Double(LocalASRAudioPreparer.sampleRate)
-            if !pcmBackup.isEmpty {
+            // Libera buffers temporários de normalização/codificação antes da inferência Core ML.
+            let savedBackup: Bool = autoreleasepool {
+                let normalizedForBackup = PCM16AudioEncoder.normalizeForSpeech(rawSamples)
+                let pcmBackup = PCM16AudioEncoder.encodePCM16LE(normalizedForBackup)
+                guard !pcmBackup.isEmpty else { return false }
                 retryStore.save(pcmData: pcmBackup, requestId: requestId, durationSeconds: duration)
+                return true
+            }
+            if savedBackup {
                 refreshPendingRetryState()
             }
 
@@ -2710,7 +2713,7 @@ final class CompanionSessionManager {
     // MARK: - Autenticação & Sincronização Multi-Tenant
 
     func cloudRegister(name: String, email: String, password: String, inviteCode: String? = nil) async throws {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.108"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.110"
         let res = try await cloudSyncClient.register(
             baseURL: cloudAccountStore.baseURL,
             name: name,
@@ -2725,7 +2728,7 @@ final class CompanionSessionManager {
     }
 
     func cloudLogin(email: String, password: String) async throws {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.108"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.110"
         let res = try await cloudSyncClient.login(
             baseURL: cloudAccountStore.baseURL,
             email: email,

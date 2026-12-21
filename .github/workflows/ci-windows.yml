@@ -3,9 +3,9 @@ name: CI Windows
 on:
   push:
     branches: [main]
-    paths: ["windows/**", ".github/workflows/ci-windows.yml"]
+    paths: ["windows/**", "global.json", ".github/workflows/ci-windows.yml"]
   pull_request:
-    paths: ["windows/**", ".github/workflows/ci-windows.yml"]
+    paths: ["windows/**", "global.json", ".github/workflows/ci-windows.yml"]
   workflow_dispatch:
 
 permissions:
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          global-json-file: global.json
           cache: true
           cache-dependency-path: windows/**/packages.lock.json
       - name: Restore
@@ -29,6 +29,10 @@ jobs:
         run: dotnet build windows/ZSpeak.Windows.sln -c Release --no-restore
       - name: Testes unitários
         run: dotnet test windows/tests/ZSpeak.Core.Tests/ZSpeak.Core.Tests.csproj -c Release --no-build
+      - name: Testes de integração (sem hardware/ASR)
+        # Exclui 1 teste WASAPI (Category=Hardware, requer microfone físico) e
+        # 2 testes ASR offline (Category=ASR, requerem modelo/archive Parakeet local).
+        run: dotnet test windows/tests/ZSpeak.IntegrationTests/ZSpeak.IntegrationTests.csproj -c Release --no-build --filter "Category!=Hardware&Category!=ASR"
       - name: Vulnerabilidades NuGet
         run: dotnet list windows/ZSpeak.Windows.sln package --vulnerable --include-transitive
       - name: Publish autocontido x64

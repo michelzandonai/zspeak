@@ -40,7 +40,15 @@ struct AudioSamplePaddingTests {
             let actual = SpeechSampleTrimmer.trimForASR(filtered)
             #expect(reference.startSampleIndex == actual.startSampleIndex)
             #expect(reference.endSampleIndex == actual.endSampleIndex)
-            #expect(SpeechSignalConditioner.normalizedLoudness(actual.samples) == SpeechPreparationReference.normalizedLoudness(reference.samples))
+            let actualNormalized = SpeechSignalConditioner.normalizedLoudness(actual.samples)
+            let referenceNormalized = SpeechPreparationReference.normalizedLoudness(reference.samples)
+            #expect(actualNormalized.count == referenceNormalized.count)
+            // vDSP_svesq reduz em precisão diferente da soma sequencial Float32 congelada (~3.2 ppm).
+            let maxDiff = zip(actualNormalized, referenceNormalized).reduce(Float(0)) { current, pair in
+                let diff = abs(pair.0 - pair.1)
+                return diff.isNaN ? .nan : max(current, diff)
+            }
+            #expect(maxDiff <= 1e-5)
         }
     }
 }

@@ -783,10 +783,10 @@ class MainActivity : AppCompatActivity() {
     private fun currentVersionInfo(): Pair<String, Int> {
         return runCatching {
             val info = packageManager.getPackageInfo(packageName, 0)
-            val name = info.versionName ?: "1.0.108"
+            val name = info.versionName ?: "1.0.110"
             val code = PackageInfoCompat.getLongVersionCode(info).toInt()
             name to code
-        }.getOrDefault("1.0.108" to 208)
+        }.getOrDefault("1.0.110" to 210)
     }
 
     private fun checkForUpdates(force: Boolean) {
@@ -850,6 +850,16 @@ class MainActivity : AppCompatActivity() {
         val androidInfo = availableUpdate?.android ?: return
         if (isDownloadingUpdate) return
 
+        val expectedSha256 = OtaSha256.normalizeOrNull(androidInfo.sha256)
+        if (expectedSha256 == null) {
+            Toast.makeText(
+                this,
+                "Atualização OTA bloqueada: SHA-256 ausente ou inválido.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             Toast.makeText(
                 this,
@@ -879,7 +889,7 @@ class MainActivity : AppCompatActivity() {
                 val apkFile = apiClient.downloadApkAndVerifySha256(
                     apkUrl = androidInfo.apkUrl,
                     destinationFile = targetFile,
-                    expectedSha256 = androidInfo.sha256,
+                    expectedSha256 = expectedSha256,
                 ) { _, _, percent ->
                     runOnUiThread {
                         progressOta.progress = percent

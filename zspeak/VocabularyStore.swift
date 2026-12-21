@@ -61,6 +61,21 @@ final class VocabularyStore {
 
     var onLocalMutation: (@MainActor () -> Void)?
 
+    /// Último erro de persistência (observável para UI e testes).
+    private(set) var lastSaveError: String?
+
+    private static let seedFlagNames: [String] = [
+        ".vocab_defaults_seeded",
+        ".vocab_defaults_seeded_v2",
+        ".vocab_defaults_seeded_v3",
+        ".vocab_aliases_seeded_v3",
+        ".vocab_defaults_seeded_v4",
+        ".vocab_defaults_seeded_v5",
+        ".vocab_alias_cleanup_v6",
+        ".vocab_dev_scope_v7",
+        ".vocab_ptbr_hygiene_v8",
+    ]
+
     private var deletedTombstones: [VocabularyEntry] = []
     private var lastKnownEntriesByID: [UUID: VocabularyEntry] = [:]
     private let baseDirectory: URL
@@ -76,7 +91,11 @@ final class VocabularyStore {
         baseDirectory = appDir
         vocabularyFile = appDir.appendingPathComponent("vocabulary.json")
         persistQueue = StorePersistQueue.shared(forFileAt: vocabularyFile)
-        try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        } catch {
+            StoreLog.shared.log("VocabularyStore: falha ao criar diretório \(appDir.lastPathComponent): \(error)")
+        }
         entries = loadEntries()
         seedDefaultsIfNeeded(in: appDir)
         captureSyncSnapshot()
@@ -87,7 +106,11 @@ final class VocabularyStore {
         self.baseDirectory = baseDirectory
         vocabularyFile = baseDirectory.appendingPathComponent("vocabulary.json")
         persistQueue = StorePersistQueue.shared(forFileAt: vocabularyFile)
-        try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        } catch {
+            StoreLog.shared.log("VocabularyStore: falha ao criar diretório \(baseDirectory.lastPathComponent): \(error)")
+        }
         entries = loadEntries()
         seedDefaultsIfNeeded(in: baseDirectory)
         captureSyncSnapshot()
@@ -521,9 +544,8 @@ final class VocabularyStore {
         }
 
         if changed {
-            markAllSeedFlags()
             captureSyncSnapshot()
-            saveJSON()
+            saveJSON(completionMarkers: seedFlagURLs())
         }
         return changed
     }
@@ -531,29 +553,16 @@ final class VocabularyStore {
     func resetForAccountSwitch() {
         entries.removeAll()
         deletedTombstones.removeAll()
-        markAllSeedFlags()
         captureSyncSnapshot()
-        saveJSON()
+        saveJSON(completionMarkers: seedFlagURLs())
     }
 
-    private func markAllSeedFlags() {
-        let flags = [
-            ".vocab_defaults_seeded",
-            ".vocab_defaults_seeded_v2",
-            ".vocab_defaults_seeded_v3",
-            ".vocab_aliases_seeded_v3",
-            ".vocab_defaults_seeded_v4",
-            ".vocab_defaults_seeded_v5",
-            ".vocab_alias_cleanup_v6",
-            ".vocab_dev_scope_v7",
-            ".vocab_ptbr_hygiene_v8",
-        ]
-        for flag in flags {
-            let url = baseDirectory.appendingPathComponent(flag)
-            if !FileManager.default.fileExists(atPath: url.path) {
-                try? Data().write(to: url)
-            }
-        }
+    func waitForPendingSaves() {
+        persistQueue.sync { }
+    }
+
+    private func seedFlagURLs() -> [URL] {
+        Self.seedFlagNames.map { baseDirectory.appendingPathComponent($0) }
     }
 
     /// Envelope versionado: `{ schemaVersion: 1, entries: [...], tombstones?: [...] }`.
@@ -563,26 +572,65 @@ final class VocabularyStore {
         let tombstones: [VocabularyEntry]?
     }
 
-    /// Captura snapshot no main e enfileira encode+write no background.
-    private func saveJSON(completionMarker: URL? = nil) {
-        let snapshot = entries
-        let tombstoneSnapshot = deletedTombstones
+    /// Grava o envelope de forma atômica e, somente após sucesso, grava os marcadores de seed/migração.
+    nonisolated private static func persistEnvelope(
+        _ envelope: Envelope,
+        to file: URL,
+        completionMarkers: [URL]
+    ) -> String? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+
+        let data: Data
+        do {
+            data = try encoder.encode(envelope)
+        } catch {
+            StoreLog.shared.log("VocabularyStore: falha ao codificar \(file.lastPathComponent): \(error)")
+            return "Não foi possível salvar o vocabulário."
+        }
+
+        do {
+            try data.write(to: file, options: .atomic)
+        } catch {
+            StoreLog.shared.log("VocabularyStore: falha ao gravar \(file.lastPathComponent): \(error)")
+            return "Não foi possível salvar o vocabulário."
+        }
+
+        writeCompletionMarkers(completionMarkers)
+        return nil
+    }
+
+    nonisolated private static func writeCompletionMarkers(_ markers: [URL]) {
+        let fm = FileManager.default
+        for marker in markers where !fm.fileExists(atPath: marker.path) {
+            do {
+                try Data().write(to: marker, options: .atomic)
+            } catch {
+                StoreLog.shared.log("VocabularyStore: falha ao gravar flag \(marker.lastPathComponent): \(error)")
+            }
+        }
+    }
+
+    /// Captura snapshot no main e enfileira encode+write no background (ou síncrono em seeds/migrações).
+    private func saveJSON(completionMarkers: [URL] = [], synchronous: Bool = false) {
+        let envelope = Envelope(
+            schemaVersion: VocabularyStoreSchema.currentVersion,
+            entries: entries,
+            tombstones: deletedTombstones.isEmpty ? nil : deletedTombstones
+        )
         let file = vocabularyFile
-        persistQueue.async {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-            let envelope = Envelope(
-                schemaVersion: VocabularyStoreSchema.currentVersion,
-                entries: snapshot,
-                tombstones: tombstoneSnapshot.isEmpty ? nil : tombstoneSnapshot
-            )
-
-            guard let data = try? encoder.encode(envelope),
-                  (try? data.write(to: file, options: .atomic)) != nil else { return }
-            if let completionMarker {
-                try? Data().write(to: completionMarker, options: .atomic)
+        if synchronous {
+            let errorMessage = persistQueue.sync {
+                Self.persistEnvelope(envelope, to: file, completionMarkers: completionMarkers)
+            }
+            lastSaveError = errorMessage
+            return
+        }
+        persistQueue.async { [weak self] in
+            let errorMessage = Self.persistEnvelope(envelope, to: file, completionMarkers: completionMarkers)
+            Task { @MainActor [weak self] in
+                self?.lastSaveError = errorMessage
             }
         }
     }
@@ -799,43 +847,37 @@ final class VocabularyStore {
     /// Cada batch usa sua própria flag para permitir upgrades incrementais sem
     /// ressuscitar defaults antigos removidos pelo usuário.
     private func seedDefaultsIfNeeded(in directory: URL) {
-        seedDefaults(
-            Self.defaultEntriesV1,
-            flagName: ".vocab_defaults_seeded",
-            in: directory
-        )
-        seedDefaults(
-            Self.defaultEntriesV2,
-            flagName: ".vocab_defaults_seeded_v2",
-            in: directory
-        )
-        seedDefaults(
-            Self.defaultEntriesV3,
-            flagName: ".vocab_defaults_seeded_v3",
-            in: directory
-        )
-        seedAliasUpdates(
-            Self.defaultAliasUpdatesV3,
-            flagName: ".vocab_aliases_seeded_v3",
-            in: directory
-        )
-        seedDefaults(
-            Self.defaultEntriesV4,
-            flagName: ".vocab_defaults_seeded_v4",
-            in: directory
-        )
-        seedDefaults(
-            Self.defaultEntriesV5,
-            flagName: ".vocab_defaults_seeded_v5",
-            in: directory
-        )
-        seedAliasRemovals(
-            Self.dangerousAliasRemovalsV6,
-            flagName: ".vocab_alias_cleanup_v6",
-            in: directory
-        )
-        migrateDefaultCommands(toDevelopmentIn: directory)
-        migratePTBRHygieneV8(in: directory)
+        var pendingMarkers: [URL] = []
+        var anyMutated = false
+
+        let steps: [() -> (mutated: Bool, flagURL: URL?)] = [
+            { self.seedDefaults(Self.defaultEntriesV1, flagName: ".vocab_defaults_seeded", in: directory) },
+            { self.seedDefaults(Self.defaultEntriesV2, flagName: ".vocab_defaults_seeded_v2", in: directory) },
+            { self.seedDefaults(Self.defaultEntriesV3, flagName: ".vocab_defaults_seeded_v3", in: directory) },
+            { self.seedAliasUpdates(Self.defaultAliasUpdatesV3, flagName: ".vocab_aliases_seeded_v3", in: directory) },
+            { self.seedDefaults(Self.defaultEntriesV4, flagName: ".vocab_defaults_seeded_v4", in: directory) },
+            { self.seedDefaults(Self.defaultEntriesV5, flagName: ".vocab_defaults_seeded_v5", in: directory) },
+            { self.seedAliasRemovals(Self.dangerousAliasRemovalsV6, flagName: ".vocab_alias_cleanup_v6", in: directory) },
+            { self.migrateDefaultCommands(toDevelopmentIn: directory) },
+            { self.migratePTBRHygieneV8(in: directory) },
+        ]
+
+        for step in steps {
+            let result = step()
+            if result.mutated {
+                anyMutated = true
+            }
+            if let flagURL = result.flagURL {
+                pendingMarkers.append(flagURL)
+            }
+        }
+
+        guard !pendingMarkers.isEmpty else { return }
+        if anyMutated || !FileManager.default.fileExists(atPath: vocabularyFile.path) {
+            saveJSON(completionMarkers: pendingMarkers, synchronous: true)
+        } else {
+            Self.writeCompletionMarkers(pendingMarkers)
+        }
     }
 
     private static let devScopedDefaultTerms: Set<String> = [
@@ -896,11 +938,12 @@ final class VocabularyStore {
     /// 3. Limpa aliases redundantes idênticos ao próprio termo;
     /// 4. Atualiza `Parakeet TDT` → `Parakeet Ultra`;
     /// 5. Semeia/mescla `zspeak` e termos reais de IA/dev sem duplicar entradas.
-    private func migratePTBRHygieneV8(in directory: URL) {
+    private func migratePTBRHygieneV8(in directory: URL) -> (mutated: Bool, flagURL: URL?) {
         let flag = directory.appendingPathComponent(".vocab_ptbr_hygiene_v8")
-        guard !FileManager.default.fileExists(atPath: flag.path) else { return }
+        guard !FileManager.default.fileExists(atPath: flag.path) else { return (false, nil) }
 
         let now = Date()
+        var mutated = false
         var migrated: [VocabularyEntry] = []
         migrated.reserveCapacity(entries.count + Self.seedEntriesV8.count)
 
@@ -915,6 +958,7 @@ final class VocabularyStore {
                         .filter { !$0.isEmpty && $0 != normTerm }
                 )
                 if entryAliasKeys.isSubset(of: allowedSeedAliases) {
+                    mutated = true
                     continue
                 }
             }
@@ -923,6 +967,7 @@ final class VocabularyStore {
             if entry.context == .global, Self.moveToDevTermsV8.contains(normTerm) {
                 entry.context = .dev
                 entry.updatedAt = now
+                mutated = true
             }
 
             // 3. Remove aliases redundantes idênticos ao próprio termo.
@@ -934,6 +979,7 @@ final class VocabularyStore {
             if cleanedAliases != entry.aliases {
                 entry.aliases = cleanedAliases
                 entry.updatedAt = now
+                mutated = true
             }
 
             // 4. Atualiza Parakeet TDT → Parakeet Ultra preservando o ID/customizações.
@@ -945,6 +991,7 @@ final class VocabularyStore {
                     excludingTerm: "Parakeet Ultra"
                 )
                 entry.updatedAt = now
+                mutated = true
             }
 
             migrated.append(entry)
@@ -962,6 +1009,7 @@ final class VocabularyStore {
                     excludingTerm: deduplicated[existingIdx].term
                 )
                 deduplicated[existingIdx].updatedAt = now
+                mutated = true
             } else {
                 if !key.isEmpty {
                     indexByNormTerm[key] = deduplicated.count
@@ -982,6 +1030,7 @@ final class VocabularyStore {
                 if merged != deduplicated[existingIdx].aliases {
                     deduplicated[existingIdx].aliases = merged
                     deduplicated[existingIdx].updatedAt = now
+                    mutated = true
                 }
             } else {
                 let cleaned = Self.mergeAliases(existing: [], incoming: seed.aliases, excludingTerm: seed.term)
@@ -994,23 +1043,25 @@ final class VocabularyStore {
                     createdAt: now,
                     updatedAt: now
                 ))
+                mutated = true
             }
         }
 
         entries = deduplicated
-        saveJSON(completionMarker: flag)
+        return (mutated, flag)
     }
 
     /// Move somente entradas cujo conteúdo coincide com os defaults anteriores.
     /// Entradas editadas, desabilitadas ou removidas continuam como o usuário deixou.
-    private func migrateDefaultCommands(toDevelopmentIn directory: URL) {
+    private func migrateDefaultCommands(toDevelopmentIn directory: URL) -> (mutated: Bool, flagURL: URL?) {
         let flag = directory.appendingPathComponent(".vocab_dev_scope_v7")
-        guard !FileManager.default.fileExists(atPath: flag.path) else { return }
+        guard !FileManager.default.fileExists(atPath: flag.path) else { return (false, nil) }
 
         let seeds = Self.defaultEntriesV1 + Self.defaultEntriesV3 + Self.defaultEntriesV4
         let commands = Dictionary(uniqueKeysWithValues: seeds.filter { Self.defaultContext(for: $0.term) == .dev }
             .map { ($0.term, (aliases: $0.aliases, weight: $0.weight)) })
         let aliasUpdates = Dictionary(uniqueKeysWithValues: Self.defaultAliasUpdatesV3.map { ($0.term, $0.aliases) })
+        var mutated = false
         var migrated = entries
         for index in migrated.indices {
             let entry = migrated[index]
@@ -1019,9 +1070,10 @@ final class VocabularyStore {
                   Set(entry.aliases) == Set(command.aliases + (aliasUpdates[entry.term] ?? [])) else { continue }
             migrated[index].context = .dev
             migrated[index].aliases = Self.defaultAliases(for: entry.term, previous: entry.aliases)
+            mutated = true
         }
         entries = migrated
-        saveJSON(completionMarker: flag)
+        return (mutated, flag)
     }
 
     /// Aliases de seeds antigos que sequestravam palavras reais: "wave",
@@ -1038,9 +1090,9 @@ final class VocabularyStore {
         _ defaults: [(term: String, aliases: [String], weight: Float)],
         flagName: String,
         in directory: URL
-    ) {
+    ) -> (mutated: Bool, flagURL: URL?) {
         let flagURL = directory.appendingPathComponent(flagName)
-        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return }
+        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return (false, nil) }
 
         var mutated = false
         for def in defaults {
@@ -1058,19 +1110,16 @@ final class VocabularyStore {
             }
         }
 
-        if mutated {
-            saveJSON()
-        }
-        try? Data().write(to: flagURL)
+        return (mutated, flagURL)
     }
 
     private func seedAliasUpdates(
         _ updates: [(term: String, aliases: [String])],
         flagName: String,
         in directory: URL
-    ) {
+    ) -> (mutated: Bool, flagURL: URL?) {
         let flagURL = directory.appendingPathComponent(flagName)
-        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return }
+        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return (false, nil) }
 
         var mutated = false
         for update in updates {
@@ -1091,10 +1140,7 @@ final class VocabularyStore {
             }
         }
 
-        if mutated {
-            saveJSON()
-        }
-        try? Data().write(to: flagURL)
+        return (mutated, flagURL)
     }
 
     /// Remove aliases específicos de entradas existentes (migração one-shot).
@@ -1102,9 +1148,9 @@ final class VocabularyStore {
         _ removals: [(term: String, aliases: [String])],
         flagName: String,
         in directory: URL
-    ) {
+    ) -> (mutated: Bool, flagURL: URL?) {
         let flagURL = directory.appendingPathComponent(flagName)
-        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return }
+        guard !FileManager.default.fileExists(atPath: flagURL.path) else { return (false, nil) }
 
         var mutated = false
         for removal in removals {
@@ -1123,10 +1169,7 @@ final class VocabularyStore {
             }
         }
 
-        if mutated {
-            saveJSON()
-        }
-        try? Data().write(to: flagURL)
+        return (mutated, flagURL)
     }
 }
 

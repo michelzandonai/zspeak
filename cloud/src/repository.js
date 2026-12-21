@@ -9,7 +9,160 @@ const VALID_ORIGINS = new Set(['local', 'mobile', 'file']);
 export const DEFAULT_SYNC_LIMIT = 200;
 export const MAX_SYNC_LIMIT = 500;
 export const DEFAULT_TOMBSTONE_RETENTION_DAYS = 30;
+export const SYNC_LIMITS = Object.freeze({
+  maxTotalItems: 5000,
+  maxVocabularyItems: 3000,
+  maxTranscriptionItems: 3000,
+  maxPromptItems: 500,
+  maxTermLength: 200,
+  maxAliasesPerItem: 100,
+  maxAliasLength: 120,
+  maxTranscriptionTextLength: 500_000,
+  maxSpeakerNameEntries: 50,
+  maxSpeakerKeyLength: 64,
+  maxSpeakerValueLength: 120,
+  maxPromptNameLength: 120,
+  maxSystemPromptLength: 20_000,
+  maxPreferencesDepth: 4,
+  maxPreferencesKeys: 100,
+  maxPreferencesBytes: 64 * 1024,
+});
 const CURSOR_PREFIX = 'v1.';
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function createBadRequestError(message) {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+}
+
+function validateJsonDepthAndKeys(value, maxDepth, maxKeys) {
+  let keys = 0;
+  const visit = (node, depth) => {
+    if (node === null || typeof node !== 'object') return;
+    if (depth > maxDepth) {
+      throw createBadRequestError('Preferências excedem a profundidade máxima permitida');
+    }
+    if (Array.isArray(node)) {
+      keys += node.length;
+      if (keys > maxKeys) {
+        throw createBadRequestError('Preferências excedem o limite máximo de itens');
+      }
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    const entries = Object.entries(node);
+    keys += entries.length;
+    if (keys > maxKeys) {
+      throw createBadRequestError('Preferências excedem o limite máximo de chaves');
+    }
+    for (const [, child] of entries) visit(child, depth + 1);
+  };
+  visit(value, 1);
+}
+
+function ensureOptionalArray(value, fieldName, maxLength) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw createBadRequestError(`Campo ${fieldName} deve ser uma lista`);
+  }
+  if (value.length > maxLength) {
+    throw createBadRequestError(`Campo ${fieldName} excede o limite de ${maxLength} itens`);
+  }
+  return value;
+}
+
+export function validateSyncPushPayload(payload) {
+  if (!isPlainObject(payload)) {
+    throw createBadRequestError('Payload de sincronização inválido');
+  }
+
+  const vocabulary = ensureOptionalArray(payload.vocabulary, 'vocabulary', SYNC_LIMITS.maxVocabularyItems);
+  const transcriptions = ensureOptionalArray(payload.transcriptions, 'transcriptions', SYNC_LIMITS.maxTranscriptionItems);
+  const correctionPrompts = ensureOptionalArray(payload.correctionPrompts, 'correctionPrompts', SYNC_LIMITS.maxPromptItems);
+
+  const totalItems = vocabulary.length + transcriptions.length + correctionPrompts.length;
+  if (totalItems > SYNC_LIMITS.maxTotalItems) {
+    throw createBadRequestError(`Sincronização excede o limite total de ${SYNC_LIMITS.maxTotalItems} itens`);
+  }
+
+  for (const item of vocabulary) {
+    if (!isPlainObject(item)) throw createBadRequestError('Item inválido em vocabulary');
+    if (item.term !== undefined && item.term !== null) {
+      if (typeof item.term !== 'string' || item.term.length > SYNC_LIMITS.maxTermLength) {
+        throw createBadRequestError(`Campo term excede o limite de ${SYNC_LIMITS.maxTermLength} caracteres`);
+      }
+    }
+    if (item.aliases !== undefined && item.aliases !== null) {
+      if (!Array.isArray(item.aliases) || item.aliases.length > SYNC_LIMITS.maxAliasesPerItem) {
+        throw createBadRequestError(`Campo aliases excede o limite de ${SYNC_LIMITS.maxAliasesPerItem} itens`);
+      }
+      for (const alias of item.aliases) {
+        if (typeof alias !== 'string' || alias.length > SYNC_LIMITS.maxAliasLength) {
+          throw createBadRequestError(`Alias inválido ou acima de ${SYNC_LIMITS.maxAliasLength} caracteres`);
+        }
+      }
+    }
+  }
+
+  for (const item of transcriptions) {
+    if (!isPlainObject(item)) throw createBadRequestError('Item inválido em transcriptions');
+    if (item.text !== undefined && item.text !== null) {
+      if (typeof item.text !== 'string' || item.text.length > SYNC_LIMITS.maxTranscriptionTextLength) {
+        throw createBadRequestError(`Campo text excede o limite de ${SYNC_LIMITS.maxTranscriptionTextLength} caracteres`);
+      }
+    }
+    if (item.speakerNames !== undefined && item.speakerNames !== null) {
+      if (!isPlainObject(item.speakerNames)) {
+        throw createBadRequestError('Campo speakerNames deve ser um objeto');
+      }
+      const entries = Object.entries(item.speakerNames);
+      if (entries.length > SYNC_LIMITS.maxSpeakerNameEntries) {
+        throw createBadRequestError(`Campo speakerNames excede o limite de ${SYNC_LIMITS.maxSpeakerNameEntries} entradas`);
+      }
+      for (const [key, value] of entries) {
+        if (key.length > SYNC_LIMITS.maxSpeakerKeyLength || typeof value !== 'string' || value.length > SYNC_LIMITS.maxSpeakerValueLength) {
+          throw createBadRequestError('Entrada inválida em speakerNames');
+        }
+      }
+    }
+  }
+
+  for (const item of correctionPrompts) {
+    if (!isPlainObject(item)) throw createBadRequestError('Item inválido em correctionPrompts');
+    if (item.name !== undefined && item.name !== null) {
+      if (typeof item.name !== 'string' || item.name.length > SYNC_LIMITS.maxPromptNameLength) {
+        throw createBadRequestError(`Campo name do prompt excede o limite de ${SYNC_LIMITS.maxPromptNameLength} caracteres`);
+      }
+    }
+    if (item.systemPrompt !== undefined && item.systemPrompt !== null) {
+      if (typeof item.systemPrompt !== 'string' || item.systemPrompt.length > SYNC_LIMITS.maxSystemPromptLength) {
+        throw createBadRequestError(`Campo systemPrompt excede o limite de ${SYNC_LIMITS.maxSystemPromptLength} caracteres`);
+      }
+    }
+  }
+
+  if (payload.preferences !== undefined && payload.preferences !== null) {
+    if (!isPlainObject(payload.preferences)) {
+      throw createBadRequestError('Campo preferences deve ser um objeto');
+    }
+    if (payload.preferences.values !== undefined && payload.preferences.values !== null && !isPlainObject(payload.preferences.values)) {
+      throw createBadRequestError('Campo preferences.values deve ser um objeto');
+    }
+    const rawValues = isPlainObject(payload.preferences.values)
+      ? payload.preferences.values
+      : (payload.preferences.values === undefined ? payload.preferences : null);
+    if (rawValues) {
+      validateJsonDepthAndKeys(rawValues, SYNC_LIMITS.maxPreferencesDepth, SYNC_LIMITS.maxPreferencesKeys);
+      if (Buffer.byteLength(JSON.stringify(rawValues), 'utf8') > SYNC_LIMITS.maxPreferencesBytes) {
+        throw createBadRequestError(`Preferências excedem o limite de ${SYNC_LIMITS.maxPreferencesBytes} bytes`);
+      }
+    }
+  }
+}
 
 export function normalizeEmail(value) {
   return String(value ?? '').trim().toLocaleLowerCase('en-US');
@@ -620,9 +773,32 @@ export class CloudRepository {
   }
 
   async pushSync(userId, payload = {}) {
+    validateSyncPushPayload(payload);
     const client = await this.#pool.connect();
     const serverNow = new Date();
     const rekeyedVocabularyIds = {};
+    const outcomes = {
+      vocabulary: {
+        applied: [],
+        stale: [],
+        crossTenant: [],
+        skipped: [],
+        rekeyed: {},
+      },
+      transcriptions: {
+        applied: [],
+        stale: [],
+        crossTenant: [],
+        skipped: [],
+      },
+      correctionPrompts: {
+        applied: [],
+        stale: [],
+        crossTenant: [],
+        skipped: [],
+      },
+      preferences: 'skipped',
+    };
     const applied = {
       vocabulary: 0,
       transcriptions: 0,
@@ -641,11 +817,18 @@ export class CloudRepository {
         const result = await this.#upsertVocabularyItem(client, userId, item, serverNow);
         if (result.rekeyedTo) {
           rekeyedVocabularyIds[result.sourceId] = result.rekeyedTo;
+          outcomes.vocabulary.rekeyed[result.sourceId] = result.rekeyedTo;
         }
         if (result.skippedCrossTenant) {
           applied.skippedCrossTenant += 1;
+          outcomes.vocabulary.crossTenant.push(result.sourceId);
+        } else if (result.status === 'stale') {
+          outcomes.vocabulary.stale.push(result.sourceId);
         } else if (result.applied) {
           applied.vocabulary += 1;
+          outcomes.vocabulary.applied.push(result.sourceId);
+        } else {
+          outcomes.vocabulary.skipped.push(result.sourceId);
         }
       }
 
@@ -656,8 +839,14 @@ export class CloudRepository {
         const result = await this.#upsertTranscriptionItem(client, userId, item, serverNow);
         if (result.skippedCrossTenant) {
           applied.skippedCrossTenant += 1;
+          outcomes.transcriptions.crossTenant.push(result.sourceId);
+        } else if (result.status === 'stale') {
+          outcomes.transcriptions.stale.push(result.sourceId);
         } else if (result.applied) {
           applied.transcriptions += 1;
+          outcomes.transcriptions.applied.push(result.sourceId);
+        } else {
+          outcomes.transcriptions.skipped.push(result.sourceId);
         }
       }
 
@@ -666,19 +855,27 @@ export class CloudRepository {
         const result = await this.#upsertPromptItem(client, userId, item, serverNow);
         if (result.skippedCrossTenant) {
           applied.skippedCrossTenant += 1;
+          outcomes.correctionPrompts.crossTenant.push(result.sourceId);
+        } else if (result.status === 'stale') {
+          outcomes.correctionPrompts.stale.push(result.sourceId);
         } else if (result.applied) {
           applied.correctionPrompts += 1;
+          outcomes.correctionPrompts.applied.push(result.sourceId);
+        } else {
+          outcomes.correctionPrompts.skipped.push(result.sourceId);
         }
       }
 
       if (payload.preferences && typeof payload.preferences === 'object') {
-        applied.preferences = await this.#upsertPreferences(client, userId, payload.preferences, serverNow);
+        const prefStatus = await this.#upsertPreferences(client, userId, payload.preferences, serverNow);
+        outcomes.preferences = prefStatus;
+        applied.preferences = prefStatus === 'applied';
       }
 
       const serverTimeRes = await client.query('SELECT clock_timestamp() AS server_time');
       const serverTime = serverTimeRes.rows[0].server_time.toISOString();
       await client.query('COMMIT');
-      return { serverTime, applied, rekeyedVocabularyIds };
+      return { serverTime, applied, rekeyedVocabularyIds, outcomes };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -737,7 +934,7 @@ export class CloudRepository {
     const id = normalizeUuid(item?.id) ?? randomUUID();
     const term = typeof item?.term === 'string' ? item.term.trim() : '';
     const deletedAt = parseNullableTimestamp(item?.deletedAt);
-    if (!term && !deletedAt) return { applied: false };
+    if (!term && !deletedAt) return { applied: false, status: 'skipped', sourceId: id };
 
     const aliases = normalizeAliases(item?.aliases);
     const weight = Number.isFinite(Number(item?.weight)) ? Math.max(0.1, Math.min(50.0, Number(item.weight))) : 10.0;
@@ -753,7 +950,7 @@ export class CloudRepository {
     );
     const existingById = existingByIdRes.rows[0];
     if (existingById && existingById.user_id !== userId) {
-      return { applied: false, skippedCrossTenant: true };
+      return { applied: false, status: 'crossTenant', sourceId: id, skippedCrossTenant: true };
     }
 
     if (!deletedAt && term) {
@@ -790,12 +987,24 @@ export class CloudRepository {
             userId,
           ],
         );
-        return { applied: true, sourceId: id, rekeyedTo: canonical.id };
+        // Soft-delete do registro antigo ao mesclar rename em canonical para não deixar duplicata ativa.
+        if (existingById && existingById.id !== canonical.id && !existingById.deleted_at && updatedAt >= existingById.updated_at) {
+          const tombstoneAt = updatedAt > fallbackDate ? updatedAt : fallbackDate;
+          await client.query(
+            `UPDATE vocabulary_entries
+             SET deleted_at = $2,
+                 updated_at = GREATEST(updated_at, $2),
+                 server_synced_at = GREATEST(clock_timestamp(), server_synced_at + interval '1 microsecond')
+             WHERE id = $1 AND user_id = $3 AND deleted_at IS NULL`,
+            [existingById.id, tombstoneAt, userId],
+          );
+        }
+        return { applied: true, status: 'applied', sourceId: id, rekeyedTo: canonical.id };
       }
     }
 
     if (existingById && updatedAt < existingById.updated_at) {
-      return { applied: false };
+      return { applied: false, status: 'stale', sourceId: id };
     }
 
     await client.query(
@@ -826,14 +1035,14 @@ export class CloudRepository {
         deletedAt,
       ],
     );
-    return { applied: true };
+    return { applied: true, status: 'applied', sourceId: id };
   }
 
   async #upsertTranscriptionItem(client, userId, item, fallbackDate) {
     const id = normalizeUuid(item?.id) ?? randomUUID();
     const deletedAt = parseNullableTimestamp(item?.deletedAt);
     const text = typeof item?.text === 'string' ? item.text : '';
-    if (!text.trim() && !deletedAt) return { applied: false };
+    if (!text.trim() && !deletedAt) return { applied: false, status: 'skipped', sourceId: id };
 
     const existingByIdRes = await client.query(
       `SELECT id, user_id, updated_at, text FROM transcriptions WHERE id = $1 LIMIT 1`,
@@ -841,13 +1050,13 @@ export class CloudRepository {
     );
     const existingById = existingByIdRes.rows[0];
     if (existingById && existingById.user_id !== userId) {
-      return { applied: false, skippedCrossTenant: true };
+      return { applied: false, status: 'crossTenant', sourceId: id, skippedCrossTenant: true };
     }
 
     const recordedAt = parseTimestamp(item?.recordedAt, fallbackDate);
     const updatedAt = parseTimestamp(item?.updatedAt, recordedAt);
     if (existingById && updatedAt < existingById.updated_at) {
-      return { applied: false };
+      return { applied: false, status: 'stale', sourceId: id };
     }
 
     let sourceRecordId = normalizeUuid(item?.sourceRecordId);
@@ -924,7 +1133,7 @@ export class CloudRepository {
         deletedAt,
       ],
     );
-    return { applied: true };
+    return { applied: true, status: 'applied', sourceId: id };
   }
 
   async #upsertPromptItem(client, userId, item, fallbackDate) {
@@ -932,7 +1141,7 @@ export class CloudRepository {
     const deletedAt = parseNullableTimestamp(item?.deletedAt);
     const name = typeof item?.name === 'string' ? item.name.trim() : '';
     const systemPrompt = typeof item?.systemPrompt === 'string' ? item.systemPrompt : '';
-    if ((!name || !systemPrompt.trim()) && !deletedAt) return { applied: false };
+    if ((!name || !systemPrompt.trim()) && !deletedAt) return { applied: false, status: 'skipped', sourceId: id };
 
     const existingByIdRes = await client.query(
       `SELECT id, user_id, name, system_prompt, updated_at
@@ -941,12 +1150,12 @@ export class CloudRepository {
     );
     const existingById = existingByIdRes.rows[0];
     if (existingById && existingById.user_id !== userId) {
-      return { applied: false, skippedCrossTenant: true };
+      return { applied: false, status: 'crossTenant', sourceId: id, skippedCrossTenant: true };
     }
 
     const updatedAt = parseTimestamp(item?.updatedAt, fallbackDate);
     if (existingById && updatedAt < existingById.updated_at) {
-      return { applied: false };
+      return { applied: false, status: 'stale', sourceId: id };
     }
 
     await client.query(
@@ -972,14 +1181,14 @@ export class CloudRepository {
         deletedAt,
       ],
     );
-    return { applied: true };
+    return { applied: true, status: 'applied', sourceId: id };
   }
 
   async #upsertPreferences(client, userId, prefInput, fallbackDate) {
     const rawValues = prefInput?.values && typeof prefInput.values === 'object' && !Array.isArray(prefInput.values)
       ? prefInput.values
       : (!Array.isArray(prefInput) && !prefInput?.values ? prefInput : null);
-    if (!rawValues) return false;
+    if (!rawValues) return 'skipped';
 
     const cleanValues = { ...rawValues };
     delete cleanValues.updatedAt;
@@ -991,7 +1200,7 @@ export class CloudRepository {
     );
     const existing = existingRes.rows[0];
     if (existing && updatedAt < existing.updated_at) {
-      return false;
+      return 'stale';
     }
 
     await client.query(
@@ -1004,6 +1213,6 @@ export class CloudRepository {
        WHERE user_preferences.updated_at <= EXCLUDED.updated_at`,
       [userId, JSON.stringify(cleanValues), updatedAt],
     );
-    return true;
+    return 'applied';
   }
 }

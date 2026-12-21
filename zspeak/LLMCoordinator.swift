@@ -217,12 +217,12 @@ final class LLMCoordinator {
                 if Task.isCancelled { return nil }
                 guard let self, self.llmCorrectionRunID == runID else { return nil }
 
-                let finalOutput = self.applyPostProcessing(to: corrected)
-                guard !finalOutput.isEmpty else { return nil }
-
                 let selectedModel = await self.llmManager.selectedModel
                 if Task.isCancelled { return nil }
                 guard self.llmCorrectionRunID == runID else { return nil }
+
+                let finalOutput = self.applyPostProcessing(to: corrected, modelID: selectedModel.id)
+                guard !finalOutput.isEmpty else { return nil }
 
                 self.persistLLMResult?(
                     finalOutput,
@@ -429,10 +429,11 @@ final class LLMCoordinator {
                 if Task.isCancelled { return }
                 guard llmCorrectionRunID == runID else { return }
 
-                let trimmed = applyPostProcessing(to: corrected)
+                let selectedModel = await llmManager.selectedModel
+                guard !Task.isCancelled, llmCorrectionRunID == runID else { return }
+
+                let trimmed = applyPostProcessing(to: corrected, modelID: selectedModel.id)
                 if !trimmed.isEmpty {
-                    let selectedModel = await llmManager.selectedModel
-                    guard !Task.isCancelled, llmCorrectionRunID == runID else { return }
 
                     switch deliveryMode {
                     case .replaceLastPaste:
@@ -511,8 +512,11 @@ final class LLMCoordinator {
         )
     }
 
-    private func applyPostProcessing(to rawOutput: String) -> String {
-        let sanitized = LLMCorrectionManager.sanitizedLLMOutput(rawOutput)
+    private func applyPostProcessing(to rawOutput: String, modelID: String) -> String {
+        let sanitized = LLMCorrectionManager.sanitizedLLMOutput(
+            rawOutput,
+            stripOrphanCloseThink: LLMGenerationProfile.supportsThinkingToggle(modelID: modelID)
+        )
         let withVocabulary = postProcessLLMOutput?(sanitized) ?? sanitized
         return withVocabulary.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -530,6 +534,8 @@ final class LLMCoordinator {
     func downloadModel() async -> LLMCorrectionManager.ModelState {
         do {
             try await llmManager.downloadModel()
+        } catch is CancellationError {
+            logger.debug("Download do modelo LLM cancelado")
         } catch {
             errorMessage = "Erro no download do modelo LLM: \(ErrorMapper.friendlyMessage(for: error))"
             logger.error("Erro no download do modelo LLM: \(error.localizedDescription)")

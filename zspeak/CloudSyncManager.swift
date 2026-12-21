@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import Observation
 
@@ -21,6 +22,8 @@ final class CloudSyncManager {
     static let defaultBaseRetryDelaySeconds: TimeInterval = 5
     static let defaultMaxRetryDelaySeconds: TimeInterval = 300
     static let maxAutomaticRetries = 6
+    static let privateSyncDirectoryName = "cloud-sync-private"
+    static let defaultPreCloudBackupRetention: TimeInterval = 30 * 24 * 60 * 60
 
     var user: MacCloudUserProfile?
     var sessions: [MacCloudSessionInfo] = []
@@ -43,6 +46,8 @@ final class CloudSyncManager {
     private(set) var pendingResync = false
     /// Contador de falhas transitórias consecutivas (controla backoff exponencial).
     private(set) var consecutiveSyncFailures = 0
+    /// Quantidade de itens do último ciclo que perderam LWW (sem abortar o lote inteiro).
+    private(set) var lastStaleConflictCount = 0
 
     private let accountStore: MacCloudAccountStore
     private let client: any MacCloudSyncClientProtocol
@@ -625,6 +630,8 @@ final class CloudSyncManager {
                 : nil
 
             var finalDisplaySyncTime = latestPullServerTime ?? CloudISO8601.string(from: Date())
+            var staleConflictCount = 0
+            var hasRejectedItems = false
             if !dirtyVocab.isEmpty || !dirtyTranscriptions.isEmpty || !dirtyPrompts.isEmpty || localPrefs != nil {
                 let request = MacCloudSyncPushRequest(
                     vocabulary: dirtyVocab, transcriptions: dirtyTranscriptions,
@@ -635,10 +642,37 @@ final class CloudSyncManager {
                     guard sameSession() else { return false }
                     let pushRes = try await client.pushSync(baseURL: accountStore.baseURL, token: token, payload: batch)
                     guard sameSession() else { return false }
-                    guard batch.confirmed(by: pushRes) else {
-                        throw MacCloudAPIError.serverError("Parte do envio ficou pendente. Sincronize novamente.")
+
+                    let appliedVocab: [MacCloudVocabularyDTO]
+                    let appliedTrans: [MacCloudTranscriptionDTO]
+                    let appliedPrompts: [MacCloudPromptDTO]
+                    let rekeyed: [String: String]
+                    let prefsApplied: Bool
+
+                    if let reconciliation = batch.reconcile(with: pushRes) {
+                        appliedVocab = batch.vocabulary.filter { reconciliation.appliedVocabularyIDs.contains($0.id.lowercased()) }
+                        appliedTrans = batch.transcriptions.filter { reconciliation.appliedTranscriptionIDs.contains($0.id.lowercased()) }
+                        appliedPrompts = batch.correctionPrompts.filter { reconciliation.appliedPromptIDs.contains($0.id.lowercased()) }
+                        rekeyed = reconciliation.rekeyedVocabularyIDs
+                        prefsApplied = reconciliation.preferencesApplied
+                        staleConflictCount += reconciliation.staleCount
+                        if reconciliation.rejectedCount > 0 {
+                            hasRejectedItems = true
+                        }
+                    } else {
+                        guard batch.confirmed(by: pushRes) else {
+                            throw MacCloudAPIError.serverError("Parte do envio ficou pendente. Sincronize novamente.")
+                        }
+                        appliedVocab = batch.vocabulary
+                        appliedTrans = batch.transcriptions
+                        appliedPrompts = batch.correctionPrompts
+                        rekeyed = Dictionary(
+                            (pushRes.rekeyedVocabularyIds ?? [:]).map { ($0.key.lowercased(), $0.value.lowercased()) },
+                            uniquingKeysWith: { _, latest in latest }
+                        )
+                        prefsApplied = batch.preferences != nil
                     }
-                    let rekeyed = pushRes.rekeyedVocabularyIds ?? [:]
+
                     if !rekeyed.isEmpty {
                         let rekeyChanged = vocabularyStore?.applyRemoteDelta([], rekeyedIds: rekeyed) ?? false
                         if rekeyChanged {
@@ -647,11 +681,11 @@ final class CloudSyncManager {
                         }
                     }
 
-                    // Confirma no manifesto apenas os digests exatos que foram enviados com sucesso.
-                    for word in batch.vocabulary {
+                    // Confirma no manifesto apenas os digests exatos que foram aceitos pelo servidor.
+                    for word in appliedVocab {
                         let sentID = word.id
                         let sentDigest = sentVocabDigests[sentID]
-                        if let canonicalID = rekeyed[sentID] {
+                        if let canonicalID = rekeyed[sentID.lowercased()] {
                             manifest.vocabulary.removeValue(forKey: sentID)
                             let sentCanonical = MacCloudVocabularyDTO(
                                 id: canonicalID, term: word.term, aliases: word.aliases, weight: word.weight,
@@ -663,15 +697,17 @@ final class CloudSyncManager {
                             manifest.vocabulary[sentID] = sentDigest
                         }
                     }
-                    transcriptionStore?.confirmUploaded(batch.transcriptions)
-                    for text in batch.transcriptions {
+                    if !appliedTrans.isEmpty {
+                        transcriptionStore?.confirmUploaded(appliedTrans)
+                    }
+                    for text in appliedTrans {
                         manifest.transcriptions[text.id] = sentTransDigests[text.id]
                     }
-                    for prompt in batch.correctionPrompts {
+                    for prompt in appliedPrompts {
                         manifest.prompts[prompt.id] = sentPromptDigests[prompt.id]
                     }
 
-                    if batch.preferences != nil {
+                    if prefsApplied {
                         accountStore.lastSyncedPreferences = currentPrefs
                         if currentPreferencesValues() == currentPrefs {
                             preferencesDirty = false
@@ -681,16 +717,21 @@ final class CloudSyncManager {
                     }
 
                     finalDisplaySyncTime = pushRes.serverTime
-                    if index + 1 < batches.count {
+                    if hasRejectedItems || index + 1 < batches.count {
                         syncedManifest = manifest
                         manifestLoadedFromPersistence = true
                         saveSyncedManifest(manifest)
+                    }
+                    if hasRejectedItems {
+                        lastStaleConflictCount = staleConflictCount
+                        throw MacCloudAPIError.serverError("Parte do envio ficou pendente. Sincronize novamente.")
                     }
                 }
             } else if accountStore.lastSyncedPreferences == nil {
                 accountStore.lastSyncedPreferences = currentPrefs
                 lastObservedPreferencesValues = currentPrefs
             }
+            lastStaleConflictCount = staleConflictCount
 
             // Compacta o manifesto removendo IDs que não existem mais nos stores locais.
             pruneManifest(&manifest)
@@ -705,6 +746,8 @@ final class CloudSyncManager {
                 accountStore.syncCursor = latestPullCursor
             }
             if let url = try? pendingURL(for: activeUser.id) { try? FileManager.default.removeItem(at: url) }
+            if let legacyURL = try? legacyPendingURL(for: activeUser.id) { try? FileManager.default.removeItem(at: legacyURL) }
+            cleanupOldPreCloudBackups()
             accountStore.lastSyncAt = finalDisplaySyncTime
             lastSyncAt = finalDisplaySyncTime
             lastSyncSucceeded = true
@@ -789,7 +832,86 @@ final class CloudSyncManager {
         }
     }
 
-    private func pendingURL(for owner: String) throws -> URL {
+    static func privateSyncDirectory(in appSupportDirectory: URL) -> URL {
+        appSupportDirectory.appendingPathComponent(privateSyncDirectoryName, isDirectory: true)
+    }
+
+    private static func ensurePrivateDirectory(at directory: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    }
+
+    /// Grava o arquivo já com permissão `0o600` na criação do arquivo temporário e faz
+    /// `rename` atômico para eliminar qualquer janela `0o644` em disco.
+    static func writePrivateFile(
+        _ data: Data,
+        to url: URL,
+        enforceDirectoryPermissions: Bool = true
+    ) throws {
+        let directory = url.deletingLastPathComponent()
+        if enforceDirectoryPermissions {
+            try ensurePrivateDirectory(at: directory)
+        } else {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+
+        let tempURL = directory.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var moved = false
+        defer {
+            if !moved {
+                unlink(tempURL.path)
+            }
+        }
+
+        guard fchmod(fd, 0o600) == 0 else {
+            let err = errno
+            close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = Darwin.write(fd, baseAddress.advanced(by: offset), rawBuffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    let err = errno
+                    close(fd)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                }
+                offset += written
+            }
+        }
+
+        _ = fsync(fd)
+        guard close(fd) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        guard rename(tempURL.path, url.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        moved = true
+    }
+
+    func pendingURL(for owner: String) throws -> URL {
+        guard let appSupportDirectory else { throw CocoaError(.fileNoSuchFile) }
+        let key = Self.recordDigest([accountStore.baseURL, owner])
+        return Self.privateSyncDirectory(in: appSupportDirectory).appendingPathComponent("pending-\(key).json")
+    }
+
+    private func legacyPendingURL(for owner: String) throws -> URL {
         guard let appSupportDirectory else { throw CocoaError(.fileNoSuchFile) }
         let key = Self.recordDigest([accountStore.baseURL, owner])
         return appSupportDirectory.appendingPathComponent("pending-\(key).json")
@@ -800,6 +922,7 @@ final class CloudSyncManager {
         guard transcriptionStore?.requiresRecovery != true else { throw CocoaError(.fileReadCorruptFile) }
         let manifest = syncedManifest?.userId == owner ? syncedManifest : nil
         let url = try pendingURL(for: owner)
+        let legacyURL = try legacyPendingURL(for: owner)
         let prefs = currentPreferencesValues()
         let dirtyPrefs = preferencesDirty || accountStore.localPreferencesUpdatedAt != nil
             || (accountStore.lastSyncedPreferences.map { $0 != prefs } ?? false)
@@ -815,12 +938,14 @@ final class CloudSyncManager {
         )
         if pending.isEmpty {
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            if FileManager.default.fileExists(atPath: legacyURL.path) { try FileManager.default.removeItem(at: legacyURL) }
             return
         }
         let data = try JSONEncoder().encode(pending)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try Self.writePrivateFile(data, to: url)
+        if FileManager.default.fileExists(atPath: legacyURL.path) {
+            try? FileManager.default.removeItem(at: legacyURL)
+        }
         guard try Data(contentsOf: url) == data else { throw CocoaError(.fileWriteUnknown) }
     }
 
@@ -829,12 +954,18 @@ final class CloudSyncManager {
             throw MacCloudAPIError.serverError("Recupere o histórico local antes de trocar de conta.")
         }
         let url = try pendingURL(for: newUser.id)
+        let legacyURL = try legacyPendingURL(for: newUser.id)
         var pending: PendingChanges?
         do {
             pending = try JSONDecoder().decode(PendingChanges.self, from: Data(contentsOf: url))
             guard pending?.owner == newUser.id else { throw CocoaError(.fileReadCorruptFile) }
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            pending = nil
+            do {
+                pending = try JSONDecoder().decode(PendingChanges.self, from: Data(contentsOf: legacyURL))
+                guard pending?.owner == newUser.id else { throw CocoaError(.fileReadCorruptFile) }
+            } catch let legacyError as CocoaError where legacyError.code == .fileReadNoSuchFile {
+                pending = nil
+            }
         }
         if let previous = user?.id ?? accountStore.lastSyncedUserId, previous != newUser.id {
             try savePendingChanges(for: previous)
@@ -902,13 +1033,69 @@ final class CloudSyncManager {
     private func createPreCloudBackupsIfNeeded() {
         guard let dir = appSupportDirectory else { return }
         let fm = FileManager.default
+        let privateDir = Self.privateSyncDirectory(in: dir)
         for filename in ["vocabulary.json", "history.json", "correction-prompts.json"] {
+            let backupName = "\(filename).pre-cloud-sync.bak"
             let source = dir.appendingPathComponent(filename)
-            let backup = dir.appendingPathComponent("\(filename).pre-cloud-sync.bak")
+            let legacyBackup = dir.appendingPathComponent(backupName)
+            let backup = privateDir.appendingPathComponent(backupName)
+
+            if fm.fileExists(atPath: legacyBackup.path), !fm.fileExists(atPath: backup.path) {
+                do {
+                    let data = try Data(contentsOf: legacyBackup)
+                    try Self.writePrivateFile(data, to: backup)
+                    try fm.removeItem(at: legacyBackup)
+                } catch {
+                    StoreLog.shared.log("CloudSyncManager: falha ao migrar backup \(backupName): \(error)")
+                }
+                continue
+            }
+
             if fm.fileExists(atPath: source.path), !fm.fileExists(atPath: backup.path) {
-                try? fm.copyItem(at: source, to: backup)
+                do {
+                    let data = try Data(contentsOf: source)
+                    try Self.writePrivateFile(data, to: backup)
+                } catch {
+                    StoreLog.shared.log("CloudSyncManager: falha ao criar backup privado \(backupName): \(error)")
+                }
             }
         }
+    }
+
+    /// Remove backups `.pre-cloud-sync.bak` mais antigos que `maxAge` (tanto no diretório
+    /// privado `0o700` quanto no diretório legado de `appSupportDirectory`).
+    @discardableResult
+    func cleanupOldPreCloudBackups(
+        olderThan maxAge: TimeInterval = CloudSyncManager.defaultPreCloudBackupRetention,
+        referenceDate: Date = Date()
+    ) -> Int {
+        guard let dir = appSupportDirectory else { return 0 }
+        let fm = FileManager.default
+        let cutoff = referenceDate.addingTimeInterval(-max(0, maxAge))
+        let searchDirs = [
+            Self.privateSyncDirectory(in: dir),
+            dir,
+        ]
+        var removed = 0
+        for searchDir in searchDirs {
+            guard let items = try? fm.contentsOfDirectory(
+                at: searchDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in items where url.lastPathComponent.hasSuffix(".pre-cloud-sync.bak") {
+                let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                if let modified, modified < cutoff {
+                    do {
+                        try fm.removeItem(at: url)
+                        removed += 1
+                    } catch {
+                        StoreLog.shared.log("CloudSyncManager: falha ao remover backup antigo \(url.lastPathComponent): \(error)")
+                    }
+                }
+            }
+        }
+        return removed
     }
 
     // MARK: - Manifesto de estado sincronizado (dirty tracking)
@@ -992,16 +1179,34 @@ final class CloudSyncManager {
         manifest.prompts = manifest.prompts.filter { validPromptIDs.contains($0.key) }
     }
 
-    private static func vocabularyMatchesRemote(local: MacCloudVocabularyDTO, remote: MacCloudVocabularyDTO) -> Bool {
-        local.term == remote.term
+    static func vocabularyMatchesRemote(local: MacCloudVocabularyDTO, remote: MacCloudVocabularyDTO) -> Bool {
+        let localWeight = local.weight ?? 10.0
+        let remoteWeight = remote.weight ?? 10.0
+        return local.term == remote.term
             && Set(local.aliases) == Set(remote.aliases)
+            && abs(localWeight - remoteWeight) < 0.001
             && local.isEnabled == remote.isEnabled
             && (local.context ?? "global") == (remote.context ?? "global")
             && (local.deletedAt != nil) == (remote.deletedAt != nil)
     }
 
-    private static func transcriptionMatchesRemote(local: MacCloudTranscriptionDTO, remote: MacCloudTranscriptionDTO) -> Bool {
-        local.text == remote.text
+    static func transcriptionMatchesRemote(local: MacCloudTranscriptionDTO, remote: MacCloudTranscriptionDTO) -> Bool {
+        let normalizeApp: (String?) -> String? = { value in
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+        let durationMatches: Bool
+        switch (local.durationSeconds, remote.durationSeconds) {
+        case (nil, nil): durationMatches = true
+        case (let lhs?, let rhs?): durationMatches = abs(lhs - rhs) < 0.001
+        default: durationMatches = false
+        }
+        return local.text == remote.text
+            && local.modelName == remote.modelName
+            && normalizeApp(local.targetAppName) == normalizeApp(remote.targetAppName)
+            && durationMatches
             && local.speakerNames == remote.speakerNames
             && (local.deletedAt != nil) == (remote.deletedAt != nil)
     }
@@ -1045,10 +1250,11 @@ final class CloudSyncManager {
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(manifest) else { return }
         if let fileURL = manifestFileURL {
-            if let dir = appSupportDirectory {
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            do {
+                try Self.writePrivateFile(data, to: fileURL, enforceDirectoryPermissions: false)
+            } catch {
+                StoreLog.shared.log("CloudSyncManager: falha ao gravar manifesto \(fileURL.lastPathComponent): \(error)")
             }
-            try? data.write(to: fileURL, options: .atomic)
         } else {
             userDefaults.set(data, forKey: Self.manifestDefaultsKey)
         }

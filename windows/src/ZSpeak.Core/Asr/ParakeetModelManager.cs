@@ -81,6 +81,18 @@ public sealed class ParakeetModelManager
             throw new InvalidDataException("O arquivo do modelo foi extraído, mas está incompleto.");
         }
 
+        try
+        {
+            if (File.Exists(archivePath))
+            {
+                File.Delete(archivePath);
+            }
+        }
+        catch
+        {
+            // Não invalida o modelo já extraído se antivírus ou SO retiver o arquivo temporariamente.
+        }
+
         return extracted!;
     }
 

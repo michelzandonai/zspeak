@@ -17,7 +17,7 @@ interface CloudSyncClientApi {
         password: String,
         inviteCode: String? = null,
         deviceName: String = "Android",
-        appVersion: String = "1.0.108",
+        appVersion: String = "1.0.110",
     ): CloudAuthResponse
 
     fun login(
@@ -25,7 +25,7 @@ interface CloudSyncClientApi {
         email: String,
         password: String,
         deviceName: String = "Android",
-        appVersion: String = "1.0.108",
+        appVersion: String = "1.0.110",
     ): CloudAuthResponse
 
     fun logout(baseUrl: String, token: String)
@@ -291,7 +291,16 @@ class CloudSyncClient : CloudSyncClientApi {
     ): HttpURLConnection {
         val normalized = PairingConfig.normalizeBaseUrl(baseUrl)
         val url = try {
-            URL("$normalized$path")
+            val parsed = URL("$normalized$path")
+            val scheme = parsed.protocol.lowercase()
+            val host = parsed.host.lowercase().removePrefix("[").removeSuffix("]")
+            val isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
+            if (scheme != "https" && !(scheme == "http" && isLoopback)) {
+                throw CloudApiException.NetworkError("A nuvem exige HTTPS fora de loopback.")
+            }
+            parsed
+        } catch (e: CloudApiException) {
+            throw e
         } catch (_: Exception) {
             throw CloudApiException.NetworkError("URL da nuvem inválida")
         }
@@ -412,11 +421,16 @@ class CloudSyncClient : CloudSyncClientApi {
             val json = JSONObject(raw)
             val androidObj = json.optJSONObject("android")
             val androidInfo = androidObj?.let { obj ->
+                val rawSha256 = if (obj.isNull("sha256")) {
+                    ""
+                } else {
+                    obj.optString("sha256", "").trim().lowercase()
+                }
                 OtaAndroidInfo(
                     version = obj.optString("version", json.optString("version", "")),
                     versionCode = obj.optInt("versionCode", json.optInt("build", 0)),
                     apkUrl = obj.optString("apkUrl", ""),
-                    sha256 = obj.optString("sha256", ""),
+                    sha256 = rawSha256,
                 )
             }
             val notes = if (json.isNull("notes")) {

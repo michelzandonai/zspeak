@@ -456,7 +456,9 @@ final class AppState {
             return (Transcriber.modelName, self?.isModelReady ?? false, version)
         }
         remoteBridgeServer.historyProvider = { [weak self] offset, limit in
-            let allRecords = (self?.store?.records ?? []).sorted { $0.timestamp > $1.timestamp }
+            let allRecords = (self?.store?.records ?? [])
+                .filter { !$0.localOnly }
+                .sorted { $0.timestamp > $1.timestamp }
             let total = allRecords.count
             let start = min(offset, total)
             let end = min(start + limit, total)
@@ -917,19 +919,12 @@ final class AppState {
         guard let audioURL = store?.audioURL(for: record) else {
             throw AudioFileTranscriber.TranscriberError.audioLoadFailed("Áudio WAV não encontrado em disco.")
         }
-        let data = try Data(contentsOf: audioURL)
-        let rawSamples = try BenchmarkStore.decodeWAV(data)
-        guard !rawSamples.isEmpty else {
-            throw AudioFileTranscriber.TranscriberError.emptyAudio
-        }
-
-        let filtered = SpeechSignalConditioner.highPassIfEnabled(rawSamples)
-        let trimmed = await speechVADTrimmer.trimForASR(filtered)
-            ?? SpeechSampleTrimmer.trimForASR(filtered)
-        let conditioned = SpeechSignalConditioner.normalizingLoudnessIfEnabled(trimmed)
-        let asrSamples = AudioFileTranscriber.prepareSamplesForASR(
-            conditioned.samples.isEmpty ? rawSamples : conditioned.samples,
-            addBoundaryPadding: true
+        let preparedAudio = try await Self.loadAndFilterAudioForRetranscription(from: audioURL)
+        let vadTrimmed = await speechVADTrimmer.trimForASR(preparedAudio.filtered)
+        let asrSamples = await Self.normalizeAndPrepareAudioForASR(
+            vadTrimmed: vadTrimmed,
+            filtered: preparedAudio.filtered,
+            rawSamples: preparedAudio.rawSamples
         )
 
         let categories = FocusedAppContext.categories(
@@ -970,6 +965,37 @@ final class AppState {
         lastTranscriptionRecordID = newID
         textInserter.copyOnly(finalText)
         return finalText
+    }
+
+    /// Lê o WAV, decodifica e aplica high-pass fora do `@MainActor`.
+    nonisolated static func loadAndFilterAudioForRetranscription(
+        from audioURL: URL
+    ) async throws -> (rawSamples: [Float], filtered: [Float]) {
+        try await Task.detached(priority: .userInitiated) {
+            let data = try Data(contentsOf: audioURL)
+            let rawSamples = try BenchmarkStore.decodeWAV(data)
+            guard !rawSamples.isEmpty else {
+                throw AudioFileTranscriber.TranscriberError.emptyAudio
+            }
+            let filtered = SpeechSignalConditioner.highPassIfEnabled(rawSamples)
+            return (rawSamples, filtered)
+        }.value
+    }
+
+    /// Aplica trim de fallback (RMS), normalização de loudness e padding fora do `@MainActor`.
+    nonisolated static func normalizeAndPrepareAudioForASR(
+        vadTrimmed: SpeechTrimResult?,
+        filtered: [Float],
+        rawSamples: [Float]
+    ) async -> [Float] {
+        await Task.detached(priority: .userInitiated) {
+            let trimmed = vadTrimmed ?? SpeechSampleTrimmer.trimForASR(filtered)
+            let conditioned = SpeechSignalConditioner.normalizingLoudnessIfEnabled(trimmed)
+            return AudioFileTranscriber.prepareSamplesForASR(
+                conditioned.samples.isEmpty ? rawSamples : conditioned.samples,
+                addBoundaryPadding: true
+            )
+        }.value
     }
 
     // MARK: - Audio level (UI)

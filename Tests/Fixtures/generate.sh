@@ -4,9 +4,10 @@
 # Requisitos: macOS (usa `say` e `afconvert` nativos).
 #
 # Saídas (todas WAV PCM 16-bit mono 16kHz):
-#   - pt-short.wav   (~2-3s)  Frase curta em PT-BR
-#   - pt-long.wav    (~15s)   Parágrafo com code-switching (termos técnicos em inglês)
-#   - silence.wav    (5s)     Silêncio puro — usado para checar que o modelo não alucina
+#   - pt-short.wav     (~2-3s)  Frase curta em PT-BR
+#   - pt-long.wav      (~15s)   Parágrafo com code-switching (termos técnicos em inglês)
+#   - silence.wav      (5s)     Silêncio puro — usado para checar que o modelo não alucina
+#   - trailing-som.wav (~1.6s)  Fala ativa no tail de 25ms — regressão de pós-roll
 #
 # Uso:
 #   bash Tests/Fixtures/generate.sh
@@ -61,9 +62,53 @@ PY
     }
 rm -f "$SILENCE_RAW"
 
+echo "[generate.sh] Gerando trailing-som.wav..."
+TRAILING_RAW="$(mktemp -t zspeak-trailing).wav"
+trap 'rm -f "$TRAILING_RAW"' EXIT
+say -v "$VOICE" \
+    -o "$TRAILING_RAW" \
+    --data-format="$FORMAT" \
+    "Agora vou conferir o final da fala."
+# Recorta no último trecho de 25 ms com fala ativa (RMS > 0.006), preservando
+# até 1,6 s para casar com AudioCaptureTests.trailingSomFixtureTerminaComFalaAtiva.
+python3 - "$TRAILING_RAW" "trailing-som.wav" <<'PY'
+import math, struct, sys, wave
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with wave.open(src_path, "rb") as w:
+    assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 16000
+    raw = w.readframes(w.getnframes())
+
+samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+tail_len = 400  # 25 ms @ 16 kHz
+max_len = 25600  # 1.6 s @ 16 kHz
+min_rms = 0.008  # folga acima do limiar 0.006 exigido pelo teste
+
+cut_end = None
+for end in range(len(samples), tail_len - 1, -100):
+    window = samples[end - tail_len:end]
+    rms = math.sqrt(sum((s / 32768.0) ** 2 for s in window) / tail_len)
+    if rms > min_rms:
+        cut_end = end
+        break
+
+if cut_end is None:
+    raise SystemExit("Não foi possível encontrar janela final com fala ativa > 0.008 RMS")
+
+start = max(0, cut_end - max_len)
+trimmed = samples[start:cut_end]
+with wave.open(dst_path, "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(16000)
+    w.writeframes(struct.pack(f"<{len(trimmed)}h", *trimmed))
+PY
+rm -f "$TRAILING_RAW"
+trap - EXIT
+
 echo ""
 echo "[generate.sh] Fixtures geradas:"
-for f in pt-short.wav pt-long.wav silence.wav; do
+for f in pt-short.wav pt-long.wav silence.wav trailing-som.wav; do
     if [[ -f "$f" ]]; then
         size=$(stat -f%z "$f")
         printf "  %-16s  %8d bytes\n" "$f" "$size"
@@ -75,10 +120,10 @@ done
 
 echo ""
 echo "[generate.sh] Verificação de formato:"
-for f in pt-short.wav pt-long.wav silence.wav; do
+for f in pt-short.wav pt-long.wav silence.wav trailing-som.wav; do
     info=$(afinfo "$f" 2>/dev/null | grep "Data format" || echo "afinfo falhou")
     printf "  %-16s  %s\n" "$f" "$info"
 done
 
 echo ""
-echo "[generate.sh] OK. Commite os 3 WAVs para usar nos testes."
+echo "[generate.sh] OK. Commite os 4 WAVs para usar nos testes."

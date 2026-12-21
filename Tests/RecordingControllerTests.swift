@@ -27,17 +27,20 @@ struct RecordingControllerTests {
 
     @Test("initialize só marca modelo pronto depois do warmUp")
     func initializeMarcaModeloProntoDepoisDoWarmUp() async throws {
+        let isolated = TestUserDefaults(prefix: "recording-warmup")
+        defer { isolated.cleanup() }
         let audioCapture = ControlledWarmUpAudioCapture()
         let transcriber = FakeRecordingTranscriber()
         let textInserter = FakeRecordingTextInserter()
-        let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true)
+        let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: isolated.defaults)
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(
             audioCapture: audioCapture,
             transcriber: transcriber,
             textInserter: textInserter,
-            microphoneManager: microphoneManager
+            microphoneManager: microphoneManager,
+            userDefaults: isolated.defaults
         )
 
         let initializeTask = Task { @MainActor in

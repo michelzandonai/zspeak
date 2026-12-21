@@ -220,16 +220,32 @@ public struct PendingRetryMetadata: Codable, Equatable, Sendable {
 
 /// A confirmação de uma transcrição só remove o áudio correspondente na conta ativa.
 public final class PendingAudioRetryStore: @unchecked Sendable {
+    public static let defaultMaxItems = 5
+    public static let defaultMaxTotalBytes = 32 * 1_024 * 1_024
+    public static let defaultMaxAgeSeconds: TimeInterval = 7 * 24 * 60 * 60
+
     private let root: URL?
     private let account: CloudAccountStore
+    private let maxItems: Int
+    private let maxTotalBytes: Int
+    private let maxAgeSeconds: TimeInterval
+    private let now: () -> Date
     private static let lock = NSLock()
 
     public init(
         directory: URL? = nil,
         configStore: PairingConfigStore = PairingConfigStore(),
-        cloudAccountStore: CloudAccountStore = CloudAccountStore()
+        cloudAccountStore: CloudAccountStore = CloudAccountStore(),
+        maxItems: Int = PendingAudioRetryStore.defaultMaxItems,
+        maxTotalBytes: Int = PendingAudioRetryStore.defaultMaxTotalBytes,
+        maxAgeSeconds: TimeInterval = PendingAudioRetryStore.defaultMaxAgeSeconds,
+        now: @escaping () -> Date = Date.init
     ) {
         account = cloudAccountStore
+        self.maxItems = max(1, maxItems)
+        self.maxTotalBytes = max(1, maxTotalBytes)
+        self.maxAgeSeconds = max(1, maxAgeSeconds)
+        self.now = now
         let container = directory ?? FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: PairingConfigStore.appGroupID
         )
@@ -270,18 +286,65 @@ public final class PendingAudioRetryStore: @unchecked Sendable {
         folder?.appendingPathComponent(digest(requestID) + ".pcm")
     }
 
-    private func latest() -> URL? {
+    private func audioEntriesLocked() -> [(url: URL, date: Date, size: Int)] {
         guard let folder, let files = try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
-        ) else { return nil }
-        var latest: (url: URL, date: Date)?
+        ) else { return [] }
+        var entries: [(url: URL, date: Date, size: Int)] = []
         for url in files where url.pathExtension == "pcm" {
-            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                  (values.fileSize ?? 0) > 0 else { continue }
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else { continue }
+            let size = values.fileSize ?? 0
+            guard size > 0 else {
+                removeEntryLocked(url)
+                continue
+            }
             let date = values.contentModificationDate ?? .distantPast
-            if latest == nil || date > (latest?.date ?? .distantPast) { latest = (url, date) }
+            entries.append((url: url, date: date, size: size))
         }
-        return latest?.url
+        return entries.sorted { $0.date > $1.date }
+    }
+
+    private func removeEntryLocked(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: url.appendingPathExtension("json"))
+    }
+
+    /// Aplica TTL, contagem máxima e teto total de bytes preservando (quando possível) o item recém-gravado.
+    private func pruneLocked(keeping protectedURL: URL? = nil) {
+        let cutoff = now().addingTimeInterval(-maxAgeSeconds)
+        let entries = audioEntriesLocked()
+        var kept: [(url: URL, date: Date, size: Int)] = []
+        var totalBytes = 0
+
+        for entry in entries {
+            let isProtected = protectedURL != nil && entry.url.standardizedFileURL == protectedURL?.standardizedFileURL
+            if !isProtected && entry.date < cutoff {
+                removeEntryLocked(entry.url)
+                continue
+            }
+            kept.append(entry)
+            totalBytes += entry.size
+        }
+
+        // Remove dos mais antigos para os mais novos até respeitar cota de contagem e bytes.
+        var idx = kept.count - 1
+        while idx >= 0 && (kept.count > maxItems || totalBytes > maxTotalBytes) {
+            let candidate = kept[idx]
+            let isProtected = protectedURL != nil && candidate.url.standardizedFileURL == protectedURL?.standardizedFileURL
+            if isProtected {
+                idx -= 1
+                continue
+            }
+            removeEntryLocked(candidate.url)
+            totalBytes -= candidate.size
+            kept.remove(at: idx)
+            idx -= 1
+        }
+    }
+
+    private func latest() -> URL? {
+        pruneLocked()
+        return audioEntriesLocked().first?.url
     }
 
     private func writeMetadata(_ data: PendingRetryMetadata, to audio: URL) throws {
@@ -305,7 +368,7 @@ public final class PendingAudioRetryStore: @unchecked Sendable {
     }
 
     public func save(pcmData: Data, requestId: String, durationSeconds: Double, errorMessage: String? = nil) {
-        guard !pcmData.isEmpty else { return }
+        guard !pcmData.isEmpty, pcmData.count <= maxTotalBytes else { return }
         Self.lock.lock()
         defer { Self.lock.unlock() }
         guard let url = location(requestId) else { return }
@@ -313,9 +376,22 @@ public final class PendingAudioRetryStore: @unchecked Sendable {
             let meta = PendingRetryMetadata(requestId: requestId, durationSeconds: durationSeconds, errorMessage: errorMessage)
             try writeMetadata(meta, to: url)
             try pcmData.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            let stamp = now()
+            try? FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: url.path)
+            pruneLocked(keeping: url)
         } catch {
             // A tentativa imediata continua mesmo se o aparelho estiver sem espaço.
         }
+    }
+
+    /// Retorna o tamanho do áudio pendente em bytes sem mapear o arquivo em memória.
+    public func fileSize(ifMatching requestID: String? = nil) -> Int? {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard let url = requestID.map({ location($0) }) ?? latest() else { return nil }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+        guard let size = values?.fileSize, size > 0 else { return nil }
+        return size
     }
 
     public func updateError(_ message: String?, ifMatching requestID: String? = nil) {
@@ -852,11 +928,7 @@ public final class TranscriptionHistoryStore: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             guard let data = try? encoder.encode(items) else { return }
             do {
-                try data.write(to: url, options: .atomic)
-                try? FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.none],
-                    ofItemAtPath: url.path
-                )
+                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             } catch {
                 // Falha pontual em disco não interrompe fluxo do teclado.
             }

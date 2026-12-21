@@ -48,6 +48,9 @@ Variáveis obrigatórias (via ambiente ou ${OTA_ENV_FILE}):
   ZSPEAK_ANDROID_KEYSTORE_PASSWORD Senha do keystore Android
   ZSPEAK_ANDROID_KEY_ALIAS         Alias da chave release Android
   ZSPEAK_ANDROID_KEY_PASSWORD      Senha da chave release Android
+
+Variável opcional:
+  JAVA_HOME                        Caminho do JDK 17 (se ausente, usa /usr/libexec/java_home -v 17)
 EOF
 }
 
@@ -81,7 +84,27 @@ VPS_HOST="${ZSPEAK_OTA_VPS_HOST:-}"
 VPS_DOMAIN="${ZSPEAK_OTA_DOMAIN:-}"
 TEAM_ID="${ZSPEAK_IOS_TEAM_ID:-}"
 EXPECTED_UDID="${ZSPEAK_IOS_DEVICE_UDID:-}"
-JAVA_HOME_PATH="${JAVA_HOME:-/Users/michelzandonai/opt/jdk17/jdk-17.0.19+10/Contents/Home}"
+JAVA_HOME_PATH=""
+
+resolve_java17_home() {
+  if [[ -n "${JAVA_HOME:-}" ]]; then
+    if [[ ! -x "${JAVA_HOME}/bin/java" ]]; then
+      echo "ERRO: JAVA_HOME definido, mas ${JAVA_HOME}/bin/java não existe ou não é executável." >&2
+      return 1
+    fi
+    printf '%s' "$JAVA_HOME"
+    return 0
+  fi
+  if [[ -x /usr/libexec/java_home ]]; then
+    local resolved=""
+    if resolved="$(/usr/libexec/java_home -v 17 2>/dev/null)" && [[ -n "$resolved" && -x "${resolved}/bin/java" ]]; then
+      printf '%s' "$resolved"
+      return 0
+    fi
+  fi
+  echo "ERRO: JDK 17 não encontrado. Instale um JDK 17 ou exporte JAVA_HOME apontando para ele." >&2
+  return 1
+}
 
 MISSING_VARS=()
 [[ -n "$VPS_HOST" ]] || MISSING_VARS+=("ZSPEAK_OTA_VPS_HOST")
@@ -113,6 +136,8 @@ if [[ "$FREE_GB" -lt 20 ]]; then
   echo "Espaço livre insuficiente em /: ${FREE_GB} GB (mínimo 20 GB)." >&2
   exit 1
 fi
+
+JAVA_HOME_PATH="$(resolve_java17_home)" || exit 1
 
 IOS_VERSION="$(plutil -extract CFBundleShortVersionString raw "$ROOT_DIR/ios/ZSpeakIOS/Info.plist")"
 IOS_BUILD="$(plutil -extract CFBundleVersion raw "$ROOT_DIR/ios/ZSpeakIOS/Info.plist")"
@@ -492,9 +517,8 @@ mv -f "$STAGE_REMOTE"/* /opt/zspeak/ota/
 rmdir "$STAGE_REMOTE"
 chmod 644 /opt/zspeak/ota/*
 
-if [[ ! -f /opt/zspeak/nginx.conf.bak-pre-ota ]]; then
-  cp /opt/zspeak/nginx.conf /opt/zspeak/nginx.conf.bak-pre-ota
-fi
+NGINX_BACKUP="/opt/zspeak/nginx.conf.bak.$(date -u +%Y%m%dT%H%M%SZ).$$"
+cp -p /opt/zspeak/nginx.conf "$NGINX_BACKUP"
 
 python3 - "$OTA_TOKEN" "$VPS_DOMAIN" << 'PY'
 import re, sys
@@ -615,8 +639,8 @@ if ! docker run --rm \
   -v /etc/letsencrypt:/etc/letsencrypt:ro \
   -v /opt/zspeak/ota:/opt/zspeak/ota:ro \
   nginx:alpine nginx -t; then
-  cp /opt/zspeak/nginx.conf.bak-pre-ota /opt/zspeak/nginx.conf
-  echo "NGINX_TEST_FAILED_RESTORED" >&2
+  cp -p "$NGINX_BACKUP" /opt/zspeak/nginx.conf
+  echo "NGINX_TEST_FAILED_RESTORED backup=$NGINX_BACKUP" >&2
   exit 1
 fi
 
@@ -639,6 +663,7 @@ else
     -v /opt/zspeak/ota:/opt/zspeak/ota:ro \
     nginx:alpine >/dev/null
 fi
+rm -f "$NGINX_BACKUP"
 REMOTE
 
 sleep 1

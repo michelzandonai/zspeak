@@ -75,7 +75,7 @@ final class MacCloudSyncClient: MacCloudSyncClientProtocol, @unchecked Sendable 
             self.session = URLSession(configuration: config)
         }
         self.deviceName = deviceName ?? (Host.current().localizedName ?? "Mac")
-        self.appVersion = appVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.103")
+        self.appVersion = appVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.110")
     }
 
     func authConfig(baseURL: String) async throws -> MacCloudAuthConfigResponse {
@@ -185,9 +185,11 @@ final class MacCloudSyncClient: MacCloudSyncClientProtocol, @unchecked Sendable 
     }
 
     func revokeSession(baseURL: String, token: String, sessionId: String) async throws {
+        let encodedSessionID = try Self.validatedSessionIDPathComponent(sessionId)
         let request = try makeRequest(
             baseURL: baseURL,
-            path: "/api/auth/sessions/\(sessionId)",
+            path: "/api/auth/sessions/\(encodedSessionID)",
+            percentEncodedPath: "/api/auth/sessions/\(encodedSessionID)",
             method: "DELETE",
             token: token
         )
@@ -241,17 +243,73 @@ final class MacCloudSyncClient: MacCloudSyncClientProtocol, @unchecked Sendable 
         return request
     }
 
+    static func isAllowedBaseURL(_ raw: String) -> Bool {
+        (try? validatedBaseURLComponents(raw)) != nil
+    }
+
+    static func validatedBaseURLComponents(_ raw: String) throws -> URLComponents {
+        let normalized = MacCloudAccountStore.normalizeBaseURL(raw)
+        guard !normalized.isEmpty,
+              let components = URLComponents(string: normalized),
+              let scheme = components.scheme?.lowercased(),
+              let rawHost = components.host?.lowercased(),
+              !rawHost.isEmpty
+        else {
+            throw MacCloudAPIError.invalidURL
+        }
+
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+
+        if scheme == "https" {
+            return components
+        }
+
+        if scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
+            return components
+        }
+
+        throw MacCloudAPIError.invalidURL
+    }
+
+    static func validatedSessionIDPathComponent(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("?"),
+              !trimmed.contains("#"),
+              !trimmed.contains("%")
+        else {
+            throw MacCloudAPIError.invalidURL
+        }
+
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }),
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed),
+              !encoded.isEmpty
+        else {
+            throw MacCloudAPIError.invalidURL
+        }
+        return encoded
+    }
+
     private func makeRequest(
         baseURL: String,
         path: String,
+        percentEncodedPath: String? = nil,
         queryItems: [URLQueryItem] = [],
         method: String,
         token: String? = nil
     ) throws -> URLRequest {
-        guard var components = URLComponents(string: MacCloudAccountStore.normalizeBaseURL(baseURL)) else {
-            throw MacCloudAPIError.invalidURL
+        var components = try Self.validatedBaseURLComponents(baseURL)
+        if let percentEncodedPath {
+            components.percentEncodedPath = percentEncodedPath
+        } else {
+            components.path = path
         }
-        components.path = path
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }

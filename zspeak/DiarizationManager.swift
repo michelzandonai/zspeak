@@ -54,6 +54,44 @@ actor DiarizationManager {
         }
     }
 
+    /// Backend injetável para testes unitários sem baixar/carregar modelos CoreML (~600 MB).
+    struct Runner: Sendable {
+        let process: @Sendable ([Float], (@Sendable (Int, Int) -> Void)?) async throws -> [SpeakerSegment]
+    }
+
+    struct Backend: Sendable {
+        let loadModels: @Sendable (URL) async throws -> any Sendable
+        let makeRunner: @Sendable (any Sendable, Int?) -> Runner
+
+        private final class LiveManagerBox: @unchecked Sendable {
+            let manager: OfflineDiarizerManager
+            init(_ manager: OfflineDiarizerManager) {
+                self.manager = manager
+            }
+        }
+
+        static let live = Backend(
+            loadModels: { directory in
+                try await DiarizationManager.loadModelsWithFallback(directory: directory)
+            },
+            makeRunner: { rawModels, numSpeakers in
+                guard let models = rawModels as? OfflineDiarizerModels else {
+                    return Runner { _, _ in throw DiarizerError.modelNotReady }
+                }
+                let manager = OfflineDiarizerManager(config: DiarizationManager.makeConfig(numSpeakers: numSpeakers))
+                manager.initialize(models: models)
+                let box = LiveManagerBox(manager)
+                return Runner { samples, progressCallback in
+                    let result = try await box.manager.process(
+                        audio: samples,
+                        progressCallback: progressCallback
+                    )
+                    return DiarizationManager.mapSegments(result.segments)
+                }
+            }
+        )
+    }
+
     /// Diretório exclusivo do zspeak para modelos de diarização
     static let modelsDirectory: URL = {
         let base = SafePath.firstURL(for: .applicationSupportDirectory)
@@ -66,18 +104,40 @@ actor DiarizationManager {
     /// Usado para calcular % de progresso baseado no tamanho em disco durante o download.
     static let expectedTotalBytes: Int64 = 600_000_000
 
-    /// Tempo ocioso antes de descarregar o manager (segundos)
-    private static let idleTimeout: TimeInterval = 120
+    /// Tempo ocioso padrão antes de descarregar o manager (segundos)
+    private static let defaultIdleTimeout: TimeInterval = 120
 
+    private let idleTimeout: TimeInterval
+    private let backend: Backend
     private(set) var modelState: ModelState = .notReady
-    /// OfflineDiarizerManager é `final class` com `nonisolated(unsafe)` internamente —
-    /// documentado como thread-safe após `prepareModels()`. Mantemos aqui como
-    /// nonisolated(unsafe) para poder passar para métodos async nonisolated sem
-    /// violar Sendable (o actor controla quem pode chamar, a lib garante thread safety).
-    nonisolated(unsafe) private var manager: OfflineDiarizerManager?
+    private var cachedModels: (any Sendable)?
+    private var runner: Runner?
+    private var prepareTask: Task<Void, Error>?
     private var idleTimer: Task<Void, Never>?
-    /// Última hint de numSpeakers usada para construir o manager (nil = auto)
+    private var idleTimerGeneration: UInt64 = 0
+    private var modelsGeneration: UInt64 = 0
+    /// Contador de diarizações ativas — impede descarregar os modelos durante reuniões longas.
+    private(set) var activeDiarizeCount: Int = 0
+    /// Última hint de numSpeakers usada para construir o runner (nil = auto)
     private var currentNumSpeakers: Int?
+
+    init(idleTimeout: TimeInterval = DiarizationManager.defaultIdleTimeout, backend: Backend = .live) {
+        self.idleTimeout = idleTimeout
+        self.backend = backend
+    }
+
+    /// Carrega os modelos com 1 tentativa de fallback (limpeza de cache corrompido),
+    /// reproduzindo o comportamento de `OfflineDiarizerManager.prepareModels(directory:)`.
+    private static func loadModelsWithFallback(directory: URL) async throws -> OfflineDiarizerModels {
+        do {
+            return try await OfflineDiarizerModels.load(from: directory)
+        } catch {
+            Self.logger.error("Falha inicial ao carregar diarizer: \(error.localizedDescription, privacy: .public). Tentando fallback.")
+            let repoDir = directory.appendingPathComponent(Repo.diarizer.folderName, isDirectory: true)
+            try? FileManager.default.removeItem(at: repoDir)
+            return try await OfflineDiarizerModels.load(from: directory)
+        }
+    }
 
     /// Config tunada do zspeak: threshold mais alto que o default 0.6 do pyannote/community
     /// para reduzir over-segmentation (uma pessoa fragmentada em vários speakers).
@@ -134,8 +194,13 @@ actor DiarizationManager {
     /// O `modelState` é atualizado para `.preparing(progress:)` em tempo real durante o download
     /// (polling do tamanho em disco vs `expectedTotalBytes`).
     func prepare() async throws {
-        if manager != nil, case .ready = modelState {
+        if runner != nil, cachedModels != nil, case .ready = modelState {
             refreshIdleTimer()
+            return
+        }
+
+        if let existingTask = prepareTask {
+            try await existingTask.value
             return
         }
 
@@ -145,26 +210,55 @@ actor DiarizationManager {
             withIntermediateDirectories: true
         )
 
+        cancelIdleTimer()
         modelState = .preparing(progress: 0)
         Self.logger.info("Preparando modelos de diarização em \(Self.modelsDirectory.path, privacy: .public)")
 
         // Inicia task de polling do tamanho em disco para atualizar progresso
         let progressTask = startProgressPolling()
+        let generation = modelsGeneration
+        let loader = backend.loadModels
+        let directory = Self.modelsDirectory
 
-        let localManager = OfflineDiarizerManager(config: Self.makeConfig(numSpeakers: currentNumSpeakers))
-        do {
-            try await localManager.prepareModels(directory: Self.modelsDirectory)
-            progressTask.cancel()
-            self.manager = localManager
-            self.modelState = .ready
-            refreshIdleTimer()
-            Self.logger.info("Modelos de diarização carregados")
-        } catch {
-            progressTask.cancel()
-            let description = error.localizedDescription
-            self.modelState = .error(description)
-            Self.logger.error("Falha ao preparar diarizer: \(description, privacy: .public)")
-            throw DiarizerError.preparationFailed(description)
+        let task = Task { [weak self] in
+            defer { progressTask.cancel() }
+            do {
+                let loadedModels = try await loader(directory)
+                guard let self else { throw CancellationError() }
+                try await self.finishPrepare(models: loadedModels, generation: generation)
+            } catch is CancellationError {
+                await self?.clearPrepareTaskIfMatching(generation: generation, error: nil)
+                throw CancellationError()
+            } catch {
+                let description = error.localizedDescription
+                await self?.clearPrepareTaskIfMatching(generation: generation, error: description)
+                Self.logger.error("Falha ao preparar diarizer: \(description, privacy: .public)")
+                throw DiarizerError.preparationFailed(description)
+            }
+        }
+        prepareTask = task
+        try await task.value
+    }
+
+    private func finishPrepare(models: any Sendable, generation: UInt64) throws {
+        guard generation == modelsGeneration else {
+            throw CancellationError()
+        }
+        self.cachedModels = models
+        self.runner = backend.makeRunner(models, currentNumSpeakers)
+        self.modelState = .ready
+        self.prepareTask = nil
+        refreshIdleTimer()
+        Self.logger.info("Modelos de diarização carregados")
+    }
+
+    private func clearPrepareTaskIfMatching(generation: UInt64, error: String?) {
+        guard generation == modelsGeneration else { return }
+        self.prepareTask = nil
+        if let error {
+            self.modelState = .error(error)
+        } else if runner == nil {
+            self.modelState = .notReady
         }
     }
 
@@ -220,53 +314,82 @@ actor DiarizationManager {
     }
 
     /// Diariza áudio PCM 16 kHz mono float32
-    /// - Parameter numSpeakers: se conhecido, força exatamente N speakers (elimina over-segmentation).
-    ///   Se nil, deixa o clustering decidir automaticamente.
+    /// - Parameters:
+    ///   - numSpeakers: se conhecido, força exatamente N speakers (elimina over-segmentation).
+    ///     Se nil, deixa o clustering decidir automaticamente.
+    ///   - progressCallback: callback opcional com `(chunksProcessed, totalChunks)` da segmentação.
     /// Retorna lista de segmentos ordenados por tempo de início.
-    func diarize(samples: [Float], numSpeakers: Int? = nil) async throws -> [SpeakerSegment] {
-        // Se a hint mudou, recria o manager com nova config (modelos em disco são reusados)
-        if numSpeakers != currentNumSpeakers || manager == nil {
-            currentNumSpeakers = numSpeakers
-            let newManager = OfflineDiarizerManager(config: Self.makeConfig(numSpeakers: numSpeakers))
-            do {
-                try await newManager.prepareModels(directory: Self.modelsDirectory)
-            } catch {
-                self.modelState = .error(error.localizedDescription)
-                throw DiarizerError.preparationFailed(error.localizedDescription)
+    func diarize(
+        samples: [Float],
+        numSpeakers: Int? = nil,
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> [SpeakerSegment] {
+        activeDiarizeCount += 1
+        cancelIdleTimer()
+        defer {
+            activeDiarizeCount = max(0, activeDiarizeCount - 1)
+            if activeDiarizeCount == 0 && runner != nil && prepareTask == nil {
+                refreshIdleTimer()
             }
-            self.manager = newManager
-            self.modelState = .ready
-            Self.logger.info("Diarizer recriado com numSpeakers=\(numSpeakers.map(String.init) ?? "auto", privacy: .public)")
         }
 
-        refreshIdleTimer()
-        return try await performDiarization(samples: samples)
-    }
+        if cachedModels == nil {
+            try await prepare()
+            // `prepare()` suspende o timer somente enquanto carrega; durante a
+            // diarização em curso o contador ativo mantém o idleTimer desligado.
+            cancelIdleTimer()
+        }
 
-    /// Executa a diarização fora do isolamento do actor — o OfflineDiarizerManager
-    /// é thread-safe após `prepareModels()`, então é seguro chamar de contexto nonisolated.
-    nonisolated private func performDiarization(samples: [Float]) async throws -> [SpeakerSegment] {
-        guard let manager else {
+        guard let models = cachedModels else {
             throw DiarizerError.modelNotReady
         }
 
-        let result: DiarizationResult
+        // Se a hint mudou, recria apenas o runner/config reutilizando os modelos em cache
+        // (evita recarregar ~600 MB e recompilar CoreML).
+        if numSpeakers != currentNumSpeakers || runner == nil {
+            currentNumSpeakers = numSpeakers
+            self.runner = backend.makeRunner(models, numSpeakers)
+            self.modelState = .ready
+            Self.logger.info("Diarizer reconfigurado com numSpeakers=\(numSpeakers.map(String.init) ?? "auto", privacy: .public) sem recarregar modelos")
+        }
+
+        guard let activeRunner = runner else {
+            throw DiarizerError.modelNotReady
+        }
+
+        return try await performDiarization(
+            runner: activeRunner,
+            samples: samples,
+            progressCallback: progressCallback
+        )
+    }
+
+    /// Executa a diarização fora do isolamento do actor — o snapshot local de `runner`
+    /// impede que uma reconfiguração concorrente de `numSpeakers` troque a instância em uso.
+    nonisolated private func performDiarization(
+        runner: Runner,
+        samples: [Float],
+        progressCallback: (@Sendable (Int, Int) -> Void)?
+    ) async throws -> [SpeakerSegment] {
         do {
-            result = try await manager.process(audio: samples)
+            return try await runner.process(samples, progressCallback)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw DiarizerError.processingFailed(error.localizedDescription)
         }
-
-        return Self.mapSegments(result.segments)
     }
 
     /// Remove modelos de diarização do disco
     func deleteModels() async throws {
-        // Descarrega manager antes de apagar
-        self.manager = nil
+        modelsGeneration &+= 1
+        prepareTask?.cancel()
+        prepareTask = nil
+        // Descarrega modelos em cache antes de apagar
+        self.cachedModels = nil
+        self.runner = nil
         self.modelState = .notReady
-        idleTimer?.cancel()
-        idleTimer = nil
+        cancelIdleTimer()
 
         let fm = FileManager.default
         if fm.fileExists(atPath: Self.modelsDirectory.path) {
@@ -308,19 +431,37 @@ actor DiarizationManager {
 
     // MARK: - Idle timer
 
-    private func refreshIdleTimer() {
+    private func cancelIdleTimer() {
+        idleTimerGeneration &+= 1
         idleTimer?.cancel()
+        idleTimer = nil
+    }
+
+    private func refreshIdleTimer() {
+        cancelIdleTimer()
+        guard activeDiarizeCount == 0, prepareTask == nil, runner != nil else { return }
+        let generation = idleTimerGeneration
+        let timeout = idleTimeout
         idleTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.idleTimeout * 1_000_000_000))
+            do {
+                try await Task.sleep(for: .seconds(timeout))
+            } catch {
+                return
+            }
             guard !Task.isCancelled else { return }
-            await self?.unload()
+            await self?.unload(generation: generation)
         }
     }
 
-    private func unload() {
-        guard manager != nil else { return }
+    private func unload(generation: UInt64) {
+        guard generation == idleTimerGeneration,
+              activeDiarizeCount == 0,
+              prepareTask == nil,
+              runner != nil else { return }
         Self.logger.info("Descarregando diarizer após idle timeout")
-        manager = nil
+        idleTimer = nil
+        runner = nil
+        cachedModels = nil
         modelState = .notReady
     }
 }

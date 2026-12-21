@@ -29,6 +29,9 @@ actor Transcriber {
     private var previewAsrManager: AsrManager?
     /// Instância dedicada para arquivos longos (`> 30s`) com `dualDecodeArbitration: true`.
     private var longFormAsrManager: AsrManager?
+    /// Serializa o uso dos `MLModel`s compartilhados entre preview, batch e long-form,
+    /// priorizando requisições finais sobre prévias enfileiradas.
+    private let modelGate = ModelExecutionGate()
     private var asrModels: AsrModels?
     private var ctcModels: CtcModels?
     private var ctcLoadTask: Task<CtcModels, Error>?
@@ -130,10 +133,35 @@ actor Transcriber {
         try await transcribe(samples, vocabularyScope: .global)
     }
 
+    /// Chave em UserDefaults para ativar o filtro de script `.portuguese` (`TokenLanguageFilter`)
+    /// no decoder TDT v3 do Parakeet Ultra:
+    /// `defaults write com.zspeak.app asrScriptFilterPortugueseEnabled -bool YES`.
+    ///
+    /// Avaliação (FluidAudio 0.18.3, `TokenLanguageFilter.swift` + `TdtDecoderV3.swift`):
+    /// - Compatível com PT-BR acentuado (Latin-1 `0x00A0...0x00FF`) e termos em inglês (ASCII `0x0020...0x007F`),
+    ///   além de ignorar `blankId` e suportar `.ultra`.
+    /// - Risco sem benchmark A/B de áudio real: `matches(_:script: .latin)` rejeita pontuação
+    ///   tipográfica fora de Latin-1 (ex.: `’` U+2019, `–`/`—` U+2013/U+2014, `…` U+2026), podendo
+    ///   substituir esses tokens por outro candidato do top-K. Default seguro: `nil` (desligado).
+    static let scriptFilterDefaultsKey = "asrScriptFilterPortugueseEnabled"
+
+    nonisolated static func preferredLanguageHint(defaults: UserDefaults = .standard) -> Language? {
+        defaults.bool(forKey: scriptFilterDefaultsKey) ? .portuguese : nil
+    }
+
+    private let languageHintProvider: @Sendable () -> Language?
+
+    init(languageHintProvider: @escaping @Sendable () -> Language? = { Transcriber.preferredLanguageHint() }) {
+        self.languageHintProvider = languageHintProvider
+    }
+
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String {
         guard let manager = asrManager else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
 
-        let result = try await Self.decode(samples, using: manager)
+        let result = try await modelGate.withLock(priority: .high) {
+            try await Self.decode(samples, using: manager, language: language)
+        }
         return await applyCTCRescoringIfEligible(
             result: result,
             samples: samples,
@@ -149,11 +177,14 @@ actor Transcriber {
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
         guard let manager = resolvedLongFormManager() else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
 
         let progressTask = await startProgressForwarding(for: manager, onProgress: onProgress)
         defer { progressTask?.cancel() }
 
-        let result = try await Self.decode(samples, using: manager)
+        let result = try await modelGate.withLock(priority: .high) {
+            try await Self.decode(samples, using: manager, language: language)
+        }
         progressTask?.cancel()
         onProgress?(1.0)
         return await applyCTCRescoringIfEligible(
@@ -178,12 +209,15 @@ actor Transcriber {
     ) async throws -> String {
         _ = vocabularyScope
         guard let manager = resolvedLongFormManager() else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
 
         let progressTask = await startProgressForwarding(for: manager, onProgress: onProgress)
         defer { progressTask?.cancel() }
 
-        var decoder = try TdtDecoderState(decoderLayers: await manager.decoderLayerCount)
-        let result = try await manager.transcribeDiskBacked(url, decoderState: &decoder)
+        let result = try await modelGate.withLock(priority: .high) {
+            var decoder = try TdtDecoderState(decoderLayers: await manager.decoderLayerCount)
+            return try await manager.transcribeDiskBacked(url, decoderState: &decoder, language: language)
+        }
         progressTask?.cancel()
         onProgress?(1.0)
         return result.text
@@ -192,19 +226,27 @@ actor Transcriber {
     /// Prévia ao vivo sem rescoring CTC para manter latência mínima durante a fala.
     func transcribePreview(_ samples: [Float]) async throws -> String {
         guard let manager = resolvedPreviewManager() else { throw TranscriberError.notInitialized }
-        return try await Self.decode(samples, using: manager).text
+        let language = languageHintProvider()
+        return try await modelGate.withLock(priority: .preview, checkCancellation: true) {
+            try await Self.decode(samples, using: manager, language: language).text
+        }
     }
 
     func startLiveTranscription(
         onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void
     ) async throws -> any LiveTranscriptionSession {
         guard let manager = resolvedPreviewManager() else { throw TranscriberError.notInitialized }
+        let gate = modelGate
+        let language = languageHintProvider()
 
         // Reutiliza o mesmo `AsrManager` entre gravações (evita re-prewarm a cada ditado).
         // Cada prévia reprocessa a janela ativa; o CTC roda uma vez no resultado final.
+        // O gate impede predições simultâneas sobre os mesmos `MLModel`s no ANE/GPU.
         return CumulativeLiveTranscriptionSession(
             transcribePreview: { samples in
-                try await Self.decode(samples, using: manager).text
+                try await gate.withLock(priority: .preview, checkCancellation: true) {
+                    try await Self.decode(samples, using: manager, language: language).text
+                }
             },
             onUpdate: onUpdate
         )
@@ -248,7 +290,8 @@ actor Transcriber {
         let resolution = Self.resolveCTCRescoring(
             originalText: result.text,
             rescoredText: rescored.text,
-            replacements: rescored.replacements
+            replacements: rescored.replacements,
+            tokenTimings: timings
         )
         if !resolution.accepted.isEmpty || !resolution.blocked.isEmpty {
             Self.logger.info(
@@ -264,11 +307,73 @@ actor Transcriber {
         let blocked: [VocabularyRescorer.RescoringResult]
     }
 
-    /// Filtra `TokenTiming` agrupados por palavra (marcador SentencePiece `▁` ou espaço)
-    /// descartando palavras com acentos PT-BR ou stopwords/palavras comuns protegidas em PT-BR.
-    nonisolated static func filterTokenTimingsForEnglishCTC(_ tokenTimings: [TokenTiming]) -> [TokenTiming] {
-        guard !tokenTimings.isEmpty else { return [] }
+    /// Serializador cooperativo de acesso aos `MLModel`s compartilhados do Parakeet.
+    actor ModelExecutionGate {
+        enum Priority {
+            case high
+            case preview
+        }
 
+        private var isBusy = false
+        private var highWaiters: [CheckedContinuation<Void, Never>] = []
+        private var previewWaiters: [CheckedContinuation<Void, Never>] = []
+
+        func withLock<T: Sendable>(
+            priority: Priority,
+            checkCancellation: Bool = false,
+            operation: @Sendable () async throws -> T
+        ) async throws -> T {
+            await acquire(priority: priority)
+            defer { release() }
+            if checkCancellation {
+                try Task.checkCancellation()
+            }
+            return try await operation()
+        }
+
+        private func acquire(priority: Priority) async {
+            guard isBusy else {
+                isBusy = true
+                return
+            }
+            await withCheckedContinuation { continuation in
+                switch priority {
+                case .high:
+                    highWaiters.append(continuation)
+                case .preview:
+                    previewWaiters.append(continuation)
+                }
+            }
+        }
+
+        private func release() {
+            if !highWaiters.isEmpty {
+                highWaiters.removeFirst().resume()
+            } else if !previewWaiters.isEmpty {
+                previewWaiters.removeFirst().resume()
+            } else {
+                isBusy = false
+            }
+        }
+    }
+
+    private struct WordSpan {
+        let stripped: String
+        let innerRange: Range<String.Index>
+    }
+
+    private struct DiffHunk {
+        let origRange: Range<Int>
+        let resRange: Range<Int>
+    }
+
+    private struct IndexedEdit {
+        let range: Range<String.Index>
+        let replacement: String
+    }
+
+    /// Agrupa `TokenTiming` por palavra usando marcador SentencePiece `▁` ou espaço.
+    private nonisolated static func wordGroups(from tokenTimings: [TokenTiming]) -> [[TokenTiming]] {
         var groups: [[TokenTiming]] = []
         var current: [TokenTiming] = []
         for timing in tokenTimings {
@@ -284,7 +389,15 @@ actor Transcriber {
         if !current.isEmpty {
             groups.append(current)
         }
+        return groups
+    }
 
+    /// Filtra `TokenTiming` agrupados por palavra (marcador SentencePiece `▁` ou espaço)
+    /// descartando palavras com acentos PT-BR ou stopwords/palavras comuns protegidas em PT-BR.
+    nonisolated static func filterTokenTimingsForEnglishCTC(_ tokenTimings: [TokenTiming]) -> [TokenTiming] {
+        guard !tokenTimings.isEmpty else { return [] }
+
+        let groups = wordGroups(from: tokenTimings)
         var filtered: [TokenTiming] = []
         filtered.reserveCapacity(tokenTimings.count)
         for group in groups {
@@ -301,11 +414,12 @@ actor Transcriber {
 
     /// Reconcilia o resultado do CTC bloqueando substituições sobre palavras
     /// protegidas em PT-BR (acentos ou stopwords/palavras comuns) e preservando
-    /// as substituições legítimas.
+    /// as substituições legítimas aplicadas por range/offset em ordem reversa.
     nonisolated static func resolveCTCRescoring(
         originalText: String,
         rescoredText: String,
-        replacements: [VocabularyRescorer.RescoringResult]
+        replacements: [VocabularyRescorer.RescoringResult],
+        tokenTimings: [TokenTiming] = []
     ) -> CTCRescoringResolution {
         let applied = replacements.filter { $0.shouldReplace && $0.replacementWord != nil }
         guard !applied.isEmpty else {
@@ -314,12 +428,16 @@ actor Transcriber {
 
         var accepted: [VocabularyRescorer.RescoringResult] = []
         var blocked: [VocabularyRescorer.RescoringResult] = []
+        var tagged: [(item: VocabularyRescorer.RescoringResult, isBlocked: Bool)] = []
+        tagged.reserveCapacity(applied.count)
         for item in applied {
-            if PTBRVocabularyGuard.shouldExcludeSpanFromEnglishCTC(item.originalWord) {
+            let isBlocked = PTBRVocabularyGuard.shouldExcludeSpanFromEnglishCTC(item.originalWord)
+            if isBlocked {
                 blocked.append(item)
             } else {
                 accepted.append(item)
             }
+            tagged.append((item: item, isBlocked: isBlocked))
         }
 
         if blocked.isEmpty {
@@ -329,19 +447,367 @@ actor Transcriber {
             return CTCRescoringResolution(text: originalText, accepted: [], blocked: blocked)
         }
 
-        // Caso misto: aplica apenas as substituições aceitas sobre o texto original.
-        var reconstructed = originalText
-        for item in accepted {
-            guard let replacement = item.replacementWord, !item.originalWord.isEmpty else { continue }
-            let escaped = NSRegularExpression.escapedPattern(for: item.originalWord)
-            let pattern = "(?<![\\p{L}\\p{N}\\p{M}])\(escaped)(?![\\p{L}\\p{N}\\p{M}])"
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-               let match = regex.firstMatch(in: reconstructed, range: NSRange(reconstructed.startIndex..., in: reconstructed)),
-               let range = Range(match.range, in: reconstructed) {
-                reconstructed.replaceSubrange(range, with: replacement)
+        // Caso misto: resolve offsets exatos a partir dos `tokenTimings` + diff de palavras
+        // contra `rescoredText` e aplica apenas edições aceitas em ordem reversa.
+        let origSpans = alignedWordSpans(in: originalText, tokenTimings: tokenTimings)
+        let resSpans = tokenizeWordSpans(in: rescoredText)
+        let hunks = computeDiffHunks(
+            original: origSpans.map { normalizedComparisonWord($0.stripped) },
+            rescored: resSpans.map { normalizedComparisonWord($0.stripped) }
+        )
+
+        var matchedHunks = Set<Int>()
+        var matchedItems = Set<Int>()
+        var claimedOrigIndices = IndexSet()
+        var pendingEdits: [IndexedEdit] = []
+
+        // 1ª passagem: pareia hunks exatos com itens aceitos ou bloqueados em ordem.
+        for (hunkIdx, hunk) in hunks.enumerated() {
+            let origTokens = origSpans[hunk.origRange].map { normalizedComparisonWord($0.stripped) }
+            let resTokens = resSpans[hunk.resRange].map { normalizedComparisonWord($0.stripped) }
+            guard !origTokens.isEmpty else { continue }
+
+            if let itemIdx = tagged.indices.first(where: { idx in
+                guard !matchedItems.contains(idx) else { return false }
+                let entry = tagged[idx].item
+                guard let replacement = entry.replacementWord else { return false }
+                return normalizedComparisonTokens(entry.originalWord) == origTokens
+                    && normalizedComparisonTokens(replacement) == resTokens
+            }) {
+                matchedHunks.insert(hunkIdx)
+                matchedItems.insert(itemIdx)
+                claimedOrigIndices.insert(integersIn: hunk.origRange)
+                if !tagged[itemIdx].isBlocked,
+                   let replacement = tagged[itemIdx].item.replacementWord,
+                   let range = spanRange(for: hunk.origRange, in: origSpans) {
+                    pendingEdits.append(IndexedEdit(range: range, replacement: replacement))
+                }
             }
         }
+
+        // 2ª passagem: itens aceitos restantes cuja diferença foi parcialmente absorvida
+        // pelo diff (ex.: `"foo"` -> `"foo bar"`). Ancora na ocorrência livre mais próxima
+        // de um hunk não pareado que contenha os tokens adicionados/trocados.
+        let unmatchedHunks = hunks.indices.filter { !matchedHunks.contains($0) }
+        for itemIdx in tagged.indices where !matchedItems.contains(itemIdx) && !tagged[itemIdx].isBlocked {
+            let entry = tagged[itemIdx].item
+            guard let replacement = entry.replacementWord else { continue }
+            let origTokens = normalizedComparisonTokens(entry.originalWord)
+            let resTokens = normalizedComparisonTokens(replacement)
+            guard !origTokens.isEmpty else { continue }
+
+            if let match = bestWordRangeNearUnmatchedHunk(
+                origTokens: origTokens,
+                resTokens: resTokens,
+                origSpans: origSpans,
+                resSpans: resSpans,
+                hunks: hunks,
+                unmatchedHunks: unmatchedHunks,
+                matchedHunks: matchedHunks,
+                claimedOrigIndices: claimedOrigIndices
+            ) {
+                matchedItems.insert(itemIdx)
+                matchedHunks.insert(match.hunkIndex)
+                claimedOrigIndices.insert(integersIn: match.wordRange)
+                if let range = spanRange(for: match.wordRange, in: origSpans) {
+                    pendingEdits.append(IndexedEdit(range: range, replacement: replacement))
+                }
+            }
+        }
+
+        // 3ª passagem (fallback conservador): se o `rescoredText` não permitiu alinhar
+        // algum item aceito, avança o cursor sem reiniciar do início da frase e pula
+        // posições já reivindicadas por itens bloqueados.
+        var blockedClaimed = claimedOrigIndices
+        for itemIdx in tagged.indices where !matchedItems.contains(itemIdx) && tagged[itemIdx].isBlocked {
+            let origTokens = normalizedComparisonTokens(tagged[itemIdx].item.originalWord)
+            if let wordRange = findWordRange(
+                matching: origTokens,
+                in: origSpans,
+                from: 0,
+                excluding: blockedClaimed
+            ) {
+                blockedClaimed.insert(integersIn: wordRange)
+                matchedItems.insert(itemIdx)
+            }
+        }
+
+        var fallbackCursor = 0
+        for itemIdx in tagged.indices where !matchedItems.contains(itemIdx) && !tagged[itemIdx].isBlocked {
+            let entry = tagged[itemIdx].item
+            guard let replacement = entry.replacementWord else { continue }
+            let origTokens = normalizedComparisonTokens(entry.originalWord)
+            guard !origTokens.isEmpty else { continue }
+            if let wordRange = findWordRange(
+                matching: origTokens,
+                in: origSpans,
+                from: fallbackCursor,
+                excluding: blockedClaimed
+            ) {
+                blockedClaimed.insert(integersIn: wordRange)
+                fallbackCursor = wordRange.upperBound
+                if let range = spanRange(for: wordRange, in: origSpans) {
+                    pendingEdits.append(IndexedEdit(range: range, replacement: replacement))
+                }
+            }
+        }
+
+        // Aplica em ordem reversa de offset para não deslocar índices anteriores.
+        var reconstructed = originalText
+        let sortedEdits = pendingEdits.sorted { $0.range.lowerBound > $1.range.lowerBound }
+        var lastLowerBound: String.Index?
+        for edit in sortedEdits {
+            if let lastLowerBound, edit.range.upperBound > lastLowerBound {
+                continue
+            }
+            reconstructed.replaceSubrange(edit.range, with: edit.replacement)
+            lastLowerBound = edit.range.lowerBound
+        }
         return CTCRescoringResolution(text: reconstructed, accepted: accepted, blocked: blocked)
+    }
+
+    private nonisolated static func alignedWordSpans(
+        in text: String,
+        tokenTimings: [TokenTiming]
+    ) -> [WordSpan] {
+        guard !tokenTimings.isEmpty else {
+            return tokenizeWordSpans(in: text)
+        }
+        let groups = wordGroups(from: tokenTimings)
+        guard !groups.isEmpty else {
+            return tokenizeWordSpans(in: text)
+        }
+
+        var spans: [WordSpan] = []
+        spans.reserveCapacity(groups.count)
+        var cursor = text.startIndex
+
+        for group in groups {
+            let rawWord = group
+                .map { $0.token.replacingOccurrences(of: "▁", with: "") }
+                .joined()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawWord.isEmpty else { continue }
+            let stripped = stripEdgePunctuation(rawWord)
+            let target = stripped.isEmpty ? rawWord : stripped
+            guard let found = text.range(
+                of: target,
+                options: [.caseInsensitive, .diacriticInsensitive],
+                range: cursor..<text.endIndex
+            ) else {
+                // Se algum token divergir do texto final, tokeniza o próprio texto.
+                return tokenizeWordSpans(in: text)
+            }
+            spans.append(WordSpan(
+                stripped: String(text[found]),
+                innerRange: found
+            ))
+            cursor = found.upperBound
+        }
+
+        return spans.isEmpty ? tokenizeWordSpans(in: text) : spans
+    }
+
+    private nonisolated static func tokenizeWordSpans(in text: String) -> [WordSpan] {
+        var spans: [WordSpan] = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            while index < text.endIndex, text[index].isWhitespace {
+                index = text.index(after: index)
+            }
+            let start = index
+            while index < text.endIndex, !text[index].isWhitespace {
+                index = text.index(after: index)
+            }
+            guard start < index else { break }
+            let innerRange = trimEdgePunctuation(in: text, range: start..<index)
+            let slice = String(text[innerRange])
+            spans.append(WordSpan(
+                stripped: slice,
+                innerRange: innerRange
+            ))
+        }
+        return spans
+    }
+
+    private nonisolated static func trimEdgePunctuation(
+        in text: String,
+        range: Range<String.Index>
+    ) -> Range<String.Index> {
+        let trimSet = CharacterSet.punctuationCharacters.union(.symbols)
+        var lower = range.lowerBound
+        var upper = range.upperBound
+        while lower < upper, text[lower].unicodeScalars.allSatisfy({ trimSet.contains($0) }) {
+            lower = text.index(after: lower)
+        }
+        while upper > lower {
+            let prev = text.index(before: upper)
+            if text[prev].unicodeScalars.allSatisfy({ trimSet.contains($0) }) {
+                upper = prev
+            } else {
+                break
+            }
+        }
+        return lower < upper ? lower..<upper : range
+    }
+
+    private nonisolated static func stripEdgePunctuation(_ word: String) -> String {
+        word.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.symbols))
+    }
+
+    private nonisolated static func normalizedComparisonWord(_ word: String) -> String {
+        stripEdgePunctuation(word)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    private nonisolated static func normalizedComparisonTokens(_ phrase: String) -> [String] {
+        phrase
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { normalizedComparisonWord(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
+    private nonisolated static func computeDiffHunks(
+        original: [String],
+        rescored: [String]
+    ) -> [DiffHunk] {
+        let diff = rescored.difference(from: original)
+        var removedIndices = Set<Int>()
+        var insertedIndices = Set<Int>()
+        for change in diff {
+            switch change {
+            case .remove(let offset, _, _):
+                removedIndices.insert(offset)
+            case .insert(let offset, _, _):
+                insertedIndices.insert(offset)
+            }
+        }
+
+        var hunks: [DiffHunk] = []
+        var i = 0
+        var j = 0
+        while i < original.count || j < rescored.count {
+            if removedIndices.contains(i) || insertedIndices.contains(j) {
+                let startI = i
+                let startJ = j
+                while i < original.count && removedIndices.contains(i) {
+                    i += 1
+                }
+                while j < rescored.count && insertedIndices.contains(j) {
+                    j += 1
+                }
+                hunks.append(DiffHunk(origRange: startI..<i, resRange: startJ..<j))
+            } else {
+                i += 1
+                j += 1
+            }
+        }
+        return hunks
+    }
+
+    private nonisolated static func bestWordRangeNearUnmatchedHunk(
+        origTokens: [String],
+        resTokens: [String],
+        origSpans: [WordSpan],
+        resSpans: [WordSpan],
+        hunks: [DiffHunk],
+        unmatchedHunks: [Int],
+        matchedHunks: Set<Int>,
+        claimedOrigIndices: IndexSet
+    ) -> (wordRange: Range<Int>, hunkIndex: Int)? {
+        for hunkIdx in unmatchedHunks where !matchedHunks.contains(hunkIdx) {
+            let hunk = hunks[hunkIdx]
+            let resHunkTokens = resSpans[hunk.resRange].map { normalizedComparisonWord($0.stripped) }
+            guard !resHunkTokens.isEmpty,
+                  resHunkTokens.allSatisfy({ resTokens.contains($0) })
+            else { continue }
+
+            let candidates = allWordRanges(
+                matching: origTokens,
+                in: origSpans,
+                excluding: claimedOrigIndices
+            )
+            guard !candidates.isEmpty else { continue }
+
+            let anchor = hunk.origRange.lowerBound
+            let best = candidates.min { lhs, rhs in
+                distance(from: lhs, to: anchor) < distance(from: rhs, to: anchor)
+            }
+            if let best, distance(from: best, to: anchor) <= 1 {
+                return (wordRange: best, hunkIndex: hunkIdx)
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func distance(from range: Range<Int>, to index: Int) -> Int {
+        if index < range.lowerBound {
+            return range.lowerBound - index
+        }
+        if index > range.upperBound {
+            return index - range.upperBound
+        }
+        return 0
+    }
+
+    private nonisolated static func allWordRanges(
+        matching target: [String],
+        in spans: [WordSpan],
+        excluding claimed: IndexSet
+    ) -> [Range<Int>] {
+        guard !target.isEmpty, spans.count >= target.count else { return [] }
+        var matches: [Range<Int>] = []
+        for start in 0...(spans.count - target.count) {
+            let candidate = start..<(start + target.count)
+            if claimed.intersects(integersIn: candidate) { continue }
+            var equal = true
+            for offset in 0..<target.count {
+                if normalizedComparisonWord(spans[start + offset].stripped) != target[offset] {
+                    equal = false
+                    break
+                }
+            }
+            if equal {
+                matches.append(candidate)
+            }
+        }
+        return matches
+    }
+
+    private nonisolated static func findWordRange(
+        matching target: [String],
+        in spans: [WordSpan],
+        from startIndex: Int,
+        excluding claimed: IndexSet
+    ) -> Range<Int>? {
+        guard !target.isEmpty, spans.count >= target.count, startIndex <= spans.count - target.count else {
+            return nil
+        }
+        for start in max(0, startIndex)...(spans.count - target.count) {
+            let candidate = start..<(start + target.count)
+            if claimed.intersects(integersIn: candidate) { continue }
+            var equal = true
+            for offset in 0..<target.count {
+                if normalizedComparisonWord(spans[start + offset].stripped) != target[offset] {
+                    equal = false
+                    break
+                }
+            }
+            if equal {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func spanRange(
+        for wordRange: Range<Int>,
+        in spans: [WordSpan]
+    ) -> Range<String.Index>? {
+        guard !wordRange.isEmpty,
+              wordRange.lowerBound >= 0,
+              wordRange.upperBound <= spans.count else { return nil }
+        return spans[wordRange.lowerBound].innerRange.lowerBound..<spans[wordRange.upperBound - 1].innerRange.upperBound
     }
 
     // MARK: - Helpers internos
@@ -384,9 +850,13 @@ actor Transcriber {
         }
     }
 
-    private static func decode(_ samples: [Float], using manager: AsrManager) async throws -> ASRResult {
+    private static func decode(
+        _ samples: [Float],
+        using manager: AsrManager,
+        language: Language? = nil
+    ) async throws -> ASRResult {
         var decoder = try TdtDecoderState(decoderLayers: await manager.decoderLayerCount)
-        return try await manager.transcribe(samples, decoderState: &decoder)
+        return try await manager.transcribe(samples, decoderState: &decoder, language: language)
     }
 
     private func loadCtcModelsIfNeeded() async throws -> CtcModels {

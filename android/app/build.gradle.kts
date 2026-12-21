@@ -22,9 +22,10 @@ android {
     defaultConfig {
         applicationId = "com.zspeak.android"
         minSdk = 26
+        // Mantido em 34 ate validacao em device fisico devido ao edge-to-edge obrigatorio em API 35+.
         targetSdk = 34
-        versionCode = 208
-        versionName = "1.0.108"
+        versionCode = 210
+        versionName = "1.0.110"
     }
 
     signingConfigs {
@@ -40,7 +41,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (hasCompleteReleaseSigningConfig) {
                 signingConfig = signingConfigs.getByName("release")
             }

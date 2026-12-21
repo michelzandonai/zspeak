@@ -93,7 +93,31 @@ final class InMemoryMacCloudTokenStorage: MacCloudTokenStorageProtocol, @uncheck
 }
 
 final class MacCloudAccountStore: @unchecked Sendable {
-    static let defaultBaseURL = "https://zspeak.barberon.zandonais.com:8444"
+    static let baseURLEnvironmentKey = "ZSPEAK_CLOUD_BASE_URL"
+    static let baseURLInfoPlistKey = "ZSpeakCloudBaseURL"
+    private static let fallbackDefaultBaseURL = "https://zspeak.barberon.zandonais.com:8444"
+
+    static var defaultBaseURL: String {
+        resolveDefaultBaseURL()
+    }
+
+    static func resolveDefaultBaseURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String {
+        let candidates = [
+            environment[baseURLEnvironmentKey],
+            infoDictionary?[baseURLInfoPlistKey] as? String,
+        ]
+        for candidate in candidates {
+            guard let candidate else { continue }
+            let normalized = normalizeBaseURL(candidate)
+            if !normalized.isEmpty, MacCloudSyncClient.isAllowedBaseURL(normalized) {
+                return normalized
+            }
+        }
+        return fallbackDefaultBaseURL
+    }
 
     private enum Keys {
         static let baseURL = "zspeak.cloud.baseURL"

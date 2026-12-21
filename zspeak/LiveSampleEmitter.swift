@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Agrupa samples do tap em blocos maiores para consumidores em tempo real.
 ///
@@ -8,10 +9,17 @@ import Foundation
 final class LiveSampleEmitter: @unchecked Sendable {
     typealias Handler = @Sendable ([Float]) -> Void
 
+    /// Bloco(s) prontos para emissão fora de qualquer lock (ex.: fora do lock do resampler).
+    struct PendingEmission: Sendable {
+        fileprivate let handler: Handler
+        fileprivate let first: [Float]
+        fileprivate let rest: [[Float]]
+    }
+
     private let chunkSampleCount: Int
     private var buffer: [Float] = []
     private var handler: Handler?
-    private let lock = NSLock()
+    private var lock = os_unfair_lock()
 
     init(chunkSampleCount: Int) {
         self.chunkSampleCount = max(1, chunkSampleCount)
@@ -19,66 +27,88 @@ final class LiveSampleEmitter: @unchecked Sendable {
     }
 
     func reset(onSamples: Handler?) {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         buffer.removeAll(keepingCapacity: true)
         handler = onSamples
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func append(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
+        samples.withUnsafeBufferPointer { span in
+            append(span)
+        }
+    }
 
-        let chunks: [[Float]]
-        let currentHandler: Handler?
-        lock.lock()
-        currentHandler = handler
-        guard currentHandler != nil else {
-            lock.unlock()
-            return
+    func append(_ samples: UnsafeBufferPointer<Float>) {
+        guard let emission = ingest(samples) else { return }
+        emit(emission)
+    }
+
+    /// Acumula `samples` sem invocar o handler sob lock. Retorna uma emissão
+    /// pendente quando um ou mais blocos completos foram formados; evita alocar
+    /// `[[Float]]` no caso comum de apenas um bloco por callback.
+    func ingest(_ samples: UnsafeBufferPointer<Float>) -> PendingEmission? {
+        guard !samples.isEmpty else { return nil }
+
+        os_unfair_lock_lock(&lock)
+        guard let currentHandler = handler else {
+            os_unfair_lock_unlock(&lock)
+            return nil
         }
         buffer.append(contentsOf: samples)
         if buffer.count < chunkSampleCount {
-            lock.unlock()
-            return
+            os_unfair_lock_unlock(&lock)
+            return nil
         }
 
-        var emitted: [[Float]] = []
         let chunkCount = buffer.count / chunkSampleCount
-        emitted.reserveCapacity(chunkCount)
-        // Percorre uma vez e desloca apenas a cauda. removeFirst por bloco
-        // copiava o restante repetidamente quando chegava um buffer grande.
         let emittedSampleCount = chunkCount * chunkSampleCount
-        for offset in stride(from: 0, to: emittedSampleCount, by: chunkSampleCount) {
-            emitted.append(Array(buffer[offset..<(offset + chunkSampleCount)]))
+        let first = Array(buffer[0..<chunkSampleCount])
+        var rest: [[Float]] = []
+        if chunkCount > 1 {
+            rest.reserveCapacity(chunkCount - 1)
+            for offset in stride(from: chunkSampleCount, to: emittedSampleCount, by: chunkSampleCount) {
+                rest.append(Array(buffer[offset..<(offset + chunkSampleCount)]))
+            }
         }
-        buffer.removeFirst(emittedSampleCount)
-        chunks = emitted
-        lock.unlock()
+        // Percorre uma vez e desloca apenas a cauda; em múltiplo exato zera sem shift.
+        if emittedSampleCount == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+        } else {
+            buffer.removeFirst(emittedSampleCount)
+        }
+        os_unfair_lock_unlock(&lock)
 
-        guard let currentHandler else { return }
-        for chunk in chunks {
-            currentHandler(chunk)
+        return PendingEmission(handler: currentHandler, first: first, rest: rest)
+    }
+
+    /// Dispara uma emissão fora dos locks do tap/resampler.
+    func emit(_ emission: PendingEmission) {
+        emission.handler(emission.first)
+        for chunk in emission.rest {
+            emission.handler(chunk)
         }
     }
 
     func flush() {
         let chunk: [Float]
         let currentHandler: Handler?
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         chunk = buffer
         buffer.removeAll(keepingCapacity: true)
         currentHandler = handler
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
 
         guard let currentHandler, !chunk.isEmpty else { return }
         currentHandler(chunk)
     }
 
     func deactivate() {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         buffer.removeAll(keepingCapacity: true)
         handler = nil
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 }
 

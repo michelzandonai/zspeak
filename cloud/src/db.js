@@ -7,16 +7,34 @@ const { Pool } = pg;
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MIGRATIONS_DIR = path.resolve(SRC_DIR, '../migrations');
 
-export function createPool(connectionString = process.env.DATABASE_URL) {
-  if (!connectionString) {
-    throw new Error('DATABASE_URL não configurada');
-  }
-  return new Pool({
-    connectionString,
+export function resolvePoolConfig(connectionString = process.env.DATABASE_URL, env = process.env) {
+  const base = {
     max: 12,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
-  });
+  };
+  if (connectionString) {
+    return { ...base, connectionString };
+  }
+  if (env.PGHOST && env.PGUSER && env.PGDATABASE) {
+    const parsedPort = env.PGPORT ? Number.parseInt(env.PGPORT, 10) : 5432;
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      throw new Error('PGPORT inválida');
+    }
+    return {
+      ...base,
+      host: env.PGHOST,
+      port: parsedPort,
+      user: env.PGUSER,
+      password: env.PGPASSWORD,
+      database: env.PGDATABASE,
+    };
+  }
+  throw new Error('DATABASE_URL ou variáveis PGHOST/PGUSER/PGDATABASE não configuradas');
+}
+
+export function createPool(connectionString = process.env.DATABASE_URL) {
+  return new Pool(resolvePoolConfig(connectionString));
 }
 
 export async function runMigrations(pool, migrationsDir = DEFAULT_MIGRATIONS_DIR) {

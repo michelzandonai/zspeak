@@ -46,7 +46,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     public AppController()
     {
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.108";
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.110";
         _cloudAccountStore = new CloudAccountStore(tokenStorage: new DpapiCloudTokenStorage());
         _cloudClient = new CloudSyncClient(appVersion: version);
         _cloudSync = new CloudSyncManager(
@@ -142,7 +142,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         ? $"{item.CreatedAt.LocalDateTime:dd/MM/yyyy · HH:mm} · {item.AudioSeconds:F1}s de áudio · RTF {item.RealTimeFactor:F2}"
         : string.Empty;
     public string MicrophoneSummary => SelectedMicrophone?.Name ?? "Não encontrado";
-    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.108"}";
+    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.110"}";
     public string HistoryRetentionSummary => $"{_settings.HistoryRetentionLimit:N0} textos · {_settings.AudioRetentionLimit:N0} áudios";
     public string AudioRetentionDescription => _settings.SaveHistoryAudio
         ? $"Mantém até {_settings.AudioRetentionLimit:N0} áudios recentes neste computador para transcrever novamente."
@@ -381,9 +381,20 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
         _warningTimer.Stop();
         _targetWindow = TextInserter.CaptureForegroundWindow();
-        _capture = new WasapiMicrophoneCapture();
-        _capture.LevelChanged += OnCaptureLevelChanged;
-        _capture.Start(SelectedMicrophone.Id);
+        var capture = new WasapiMicrophoneCapture();
+        capture.LevelChanged += OnCaptureLevelChanged;
+        try
+        {
+            capture.Start(SelectedMicrophone.Id);
+            _capture = capture;
+        }
+        catch
+        {
+            capture.LevelChanged -= OnCaptureLevelChanged;
+            capture.Dispose();
+            _capture = null;
+            throw;
+        }
         if (_settings.EscapeCancelsRecording)
         {
             try
@@ -410,10 +421,17 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         StatusMessage = "Transcrevendo localmente…";
         if (_settings.ShowOverlay) _overlay.ShowTranscribing();
         var capture = _capture ?? throw new InvalidOperationException("A captura não está ativa.");
-        var samples = await capture.StopAsync();
-        capture.LevelChanged -= OnCaptureLevelChanged;
-        capture.Dispose();
         _capture = null;
+        float[] samples;
+        try
+        {
+            samples = await capture.StopAsync();
+        }
+        finally
+        {
+            capture.LevelChanged -= OnCaptureLevelChanged;
+            capture.Dispose();
+        }
         if (_settings.SoundFeedback) SystemSounds.Asterisk.Play();
         if (samples.Length < 1_600)
         {

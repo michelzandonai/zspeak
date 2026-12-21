@@ -10,8 +10,9 @@ protocol LiveTranscriptionSession: Sendable {
     func append(_ samples: [Float]) async
     func finish() async throws -> String
     func cancel() async
-    /// Encerra a sessão imediatamente sem aguardar a inferência CoreML em voo
-    /// que será descartada no stop, eliminando bloqueio antes do VAD/batch final.
+    /// Encerra a sessão cancelando o backlog pendente imediatamente e aguardando
+    /// apenas a inferência CoreML em voo antes de retornar, evitando concorrência
+    /// nos mesmos `MLModel`s quando o batch final iniciar.
     func cancelImmediately() async
 }
 
@@ -82,10 +83,10 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         await closeProcessing(waitForInFlight: true)
     }
 
-    /// Cancelamento não-bloqueante: fecha a sessão, cancela a task em voo e retorna
-    /// de imediato sem aguardar a predição CoreML descartada.
+    /// Encerra a sessão cancelando o backlog pendente imediatamente e aguarda a
+    /// predição CoreML em voo terminar para não concorrer com o ASR final no ANE/GPU.
     func cancelImmediately() async {
-        await closeProcessing(waitForInFlight: false)
+        await closeProcessing(waitForInFlight: true)
     }
 
     private func closeProcessing(waitForInFlight: Bool) async {
