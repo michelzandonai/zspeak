@@ -1,0 +1,56 @@
+name: CI Cloud
+
+on:
+  push:
+    branches: [main]
+    paths: ["cloud/**", ".github/workflows/ci-cloud.yml"]
+  pull_request:
+    paths: ["cloud/**", ".github/workflows/ci-cloud.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cloud-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cloud:
+    name: Testes unitários e de API (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: zspeak_test
+          POSTGRES_USER: zspeak
+          POSTGRES_PASSWORD: zspeak_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U zspeak -d zspeak_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+      - name: Instalar dependências
+        run: npm ci
+      - name: Testes unitários
+        run: node --test tests/unit.test.mjs
+      - name: Testes de integração da API (PostgreSQL 16)
+        # run-pg-tests.mjs ignora TEST_DATABASE_URL e tenta subir cluster via initdb/pg_ctl locais
+        # (Homebrew/PATH). No CI executamos o mesmo tests/api.test.mjs direto contra o service Postgres 16.
+        env:
+          TEST_DATABASE_URL: postgres://zspeak:zspeak_ci_password@127.0.0.1:5432/zspeak_test
+        run: node --test tests/api.test.mjs

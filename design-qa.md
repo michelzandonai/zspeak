@@ -1,12 +1,12 @@
 # Design QA — design system global do zspeak
 
-- Source visual truth: `/Users/michelzandonai/.codex/generated_images/019f4943-ad2f-7113-be06-e27a55e04c24/exec-7e0a161d-9ef0-45c4-87ce-a59828193626.png`
-- Full-view implementation: `/Users/michelzandonai/desenv/zspeak/Tests/__Snapshots__/VisualSnapshotTests/settings-overview.png`
-- Installed-app implementation: `/tmp/zspeak-installed-1.0.46.png`
-- Sidebar implementation: `/Users/michelzandonai/desenv/zspeak/Tests/__Snapshots__/VisualSnapshotTests/settings-sidebar-overview.png`
-- Auxiliary-window implementation: `/Users/michelzandonai/desenv/zspeak/Tests/__Snapshots__/VisualSnapshotTests/audio-file-processing.png`
-- Tray regression implementation: `/Users/michelzandonai/desenv/zspeak/Tests/__Snapshots__/TrayInfoOverlaySnapshotTests/tray-info-overlay-recording.png`
-- Combined comparison evidence: `/tmp/zspeak-app-design-system-comparison.png`
+- Source visual truth: approved tray reference image (archived outside repository)
+- Full-view implementation: `Tests/__Snapshots__/VisualSnapshotTests/settings-overview.png`
+- Installed-app implementation: installed-app capture (v1.0.46, local temporary evidence)
+- Sidebar implementation: `Tests/__Snapshots__/VisualSnapshotTests/settings-sidebar-overview.png`
+- Auxiliary-window implementation: `Tests/__Snapshots__/VisualSnapshotTests/audio-file-processing.png`
+- Tray regression implementation: `Tests/__Snapshots__/TrayInfoOverlaySnapshotTests/tray-info-overlay-recording.png`
+- Combined comparison evidence: combined comparison board (local temporary evidence)
 - Viewports: Settings `980 × 720 pt`; sidebar `240 × 720 pt`; audio file `720 × 520 pt`; tray `520 × 96 pt`.
 - State: dark appearance, Overview with one pending item, audio processing at 40%, tray recording at 0:12.
 - Comparison scope: transfer of the approved tray design system to different app layouts; component hierarchy is preserved rather than pixel-cloned from the tray HUD.
@@ -24,7 +24,7 @@
 **Comparison History**
 
 1. First pass: P1 — the native `NavigationSplitView` sidebar rendered as a blank light material in isolated visual capture, breaking the global dark system. Fix: replaced the native sidebar list chrome with a zspeak-owned sidebar surface, explicit navigation buttons, selected-state border/fill, and accessibility traits. Post-fix evidence: `settings-sidebar-overview.png`.
-2. Second pass: P2 — shared text and outline tokens had drifted slightly from the approved tray values. Fix: restored the exact tray secondary/tertiary opacity and cold-outline opacity, then reused those values globally. Post-fix evidence: `/tmp/zspeak-app-design-system-comparison.png` and the updated tray regression snapshot.
+2. Second pass: P2 — shared text and outline tokens had drifted slightly from the approved tray values. Fix: restored the exact tray secondary/tertiary opacity and cold-outline opacity, then reused those values globally. Post-fix evidence: combined comparison board (local temporary evidence) and the updated tray regression snapshot.
 3. Final pass: no actionable P0/P1/P2 mismatch. Settings pages, dense Correção LLM content, Transcrever Arquivo, overlay states, sidebar, and tray all share the same visual grammar without changing their interaction model.
 
 **Focused Region Comparison**
