@@ -347,14 +347,18 @@ actor AudioCapture {
     private static let liveChunkSampleCount = targetSampleRate / 4
 
     /// Chave em UserDefaults para cool-down automático do hot-window por inatividade
-    /// (em segundos). `0` mantém o hot-window sempre ativo no microfone padrão;
-    /// valores > 0 encerram o HAL após o tempo ocioso para preservar perfil A2DP em fones Bluetooth.
+    /// (em segundos). Quando ausente, usa `recommendedBluetoothIdleCooldownSeconds` (60 s);
+    /// `0` salvo explicitamente mantém o hot-window sempre pronto em microfones com fio/embutidos.
     static let hotWindowIdleCooldownSecondsKey = "hotWindowIdleCooldownSeconds"
-    /// Valor recomendado para presets de UI quando o usuário utiliza headset Bluetooth.
+    /// Valor padrão e recomendado para liberar o microfone após inatividade.
     static let recommendedBluetoothIdleCooldownSeconds: TimeInterval = 60
     /// Teto automático de cool-down quando um `warmUp` direto sobrescreveu o
     /// microfone padrão global do macOS e o usuário deixou o cool-down em `0`.
     static let defaultOverriddenInputCooldownSeconds: TimeInterval = 30
+    /// Janela do circuit breaker para invalidações consecutivas do hot-window pelo HAL.
+    static let hotWindowCircuitBreakerWindowSeconds: TimeInterval = 10
+    /// Limite de invalidações dentro da janela para suspender o rewarm automático.
+    static let hotWindowCircuitBreakerThreshold = 2
 
     /// Costura injetável para leitura/escrita do default input no Core Audio.
     struct SystemDefaultInputAccessor: Sendable {
@@ -370,7 +374,9 @@ actor AudioCapture {
     }
 
     static func idleCooldownSeconds(defaults: UserDefaults = .standard) -> TimeInterval {
-        guard defaults.object(forKey: hotWindowIdleCooldownSecondsKey) != nil else { return 0 }
+        guard defaults.object(forKey: hotWindowIdleCooldownSecondsKey) != nil else {
+            return recommendedBluetoothIdleCooldownSeconds
+        }
         let raw = defaults.double(forKey: hotWindowIdleCooldownSecondsKey)
         guard raw.isFinite, raw > 0 else { return 0 }
         return min(raw, 3600)
@@ -379,6 +385,7 @@ actor AudioCapture {
     private var engine: any AudioCaptureEngine
     private let engineFactory: @Sendable () -> any AudioCaptureEngine
     private let systemDefaultUIDProvider: @Sendable () -> String?
+    private let isBluetoothTransportProvider: @Sendable (String) -> Bool
     private let now: @Sendable () -> CFAbsoluteTime
     private let idleCooldownProvider: @Sendable () -> TimeInterval
     private let rewarmDebounce: Duration
@@ -391,6 +398,10 @@ actor AudioCapture {
     private var rewarmGeneration: UInt64 = 0
     private var hotWindowInvalidationGeneration: UInt64 = 0
     private var defaultInputOverrideGeneration: UInt64 = 0
+    /// Timestamps recentes de invalidação do hot-window pelo HAL (circuit breaker contra loop).
+    private var hotWindowInvalidationTimestamps: [CFAbsoluteTime] = []
+    /// Enquanto `now() < autoRewarmBlockedUntil`, rewarms automáticos ficam bloqueados.
+    private var autoRewarmBlockedUntil: CFAbsoluteTime?
     private var engineGeneration = UUID()
     private let samplesBuffer = SynchronizedBuffer()
     /// Ring buffer alimentado pelo tap enquanto o engine está aberto em hot window.
@@ -465,6 +476,7 @@ actor AudioCapture {
     init(
         engineFactory: @escaping @Sendable () -> any AudioCaptureEngine = { AVAudioEngine() },
         systemDefaultUIDProvider: @escaping @Sendable () -> String? = { MicrophoneManager.halDefaultInputUID() },
+        isBluetoothTransportProvider: @escaping @Sendable (String) -> Bool = { MicrophoneManager.isBluetoothTransport(deviceUID: $0) },
         now: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() },
         idleCooldownProvider: @escaping @Sendable () -> TimeInterval = { AudioCapture.idleCooldownSeconds() },
         rewarmDebounce: Duration = .milliseconds(500),
@@ -473,6 +485,7 @@ actor AudioCapture {
     ) {
         self.engineFactory = engineFactory
         self.systemDefaultUIDProvider = systemDefaultUIDProvider
+        self.isBluetoothTransportProvider = isBluetoothTransportProvider
         self.now = now
         self.idleCooldownProvider = idleCooldownProvider
         self.rewarmDebounce = rewarmDebounce
@@ -485,11 +498,50 @@ actor AudioCapture {
         onHotWindowInvalidated = handler
     }
 
+    private func isBluetoothDevice(uid: String?) -> Bool {
+        guard let resolvedUID = uid ?? systemDefaultUIDProvider(), !resolvedUID.isEmpty else {
+            return false
+        }
+        return isBluetoothTransportProvider(resolvedUID)
+    }
+
+    private func isAutoRewarmCircuitBreakerOpen(at currentTime: CFAbsoluteTime) -> Bool {
+        guard let blockedUntil = autoRewarmBlockedUntil else { return false }
+        if currentTime < blockedUntil {
+            return true
+        }
+        // Janela expirou — limpa o bloqueio para voltar a aceitar rewarm automático.
+        autoRewarmBlockedUntil = nil
+        hotWindowInvalidationTimestamps.removeAll {
+            currentTime - $0 >= Self.hotWindowCircuitBreakerWindowSeconds || currentTime < $0
+        }
+        return false
+    }
+
+    private func resetAutoRewarmCircuitBreaker() {
+        autoRewarmBlockedUntil = nil
+        hotWindowInvalidationTimestamps.removeAll()
+    }
+
     /// Agenda re-aquecimento do hot-window com debounce (coalesce eventos de rota/wake).
     /// Cancelado automaticamente se `start()`, `warmUp()` ou `coolDown()` rodarem antes.
-    func scheduleDebouncedWarmUp(deviceUID: String?, delay: Duration? = nil) {
+    func scheduleDebouncedWarmUp(deviceUID: String?, delay: Duration? = nil) async {
         rewarmTask?.cancel()
         rewarmGeneration &+= 1
+        // Nunca agenda hot-window em dispositivo Bluetooth — desmonta qualquer hot anterior.
+        if isBluetoothDevice(uid: deviceUID) {
+            rewarmTask = nil
+            if isHotWindowActive && !isRecordingToMain.current {
+                tearDownHotWindow()
+            }
+            logger.info("scheduleDebouncedWarmUp: ignorado para microfone Bluetooth — mantendo A2DP")
+            return
+        }
+        if isAutoRewarmCircuitBreakerOpen(at: now()) {
+            rewarmTask = nil
+            logger.info("scheduleDebouncedWarmUp: bloqueado pelo circuit breaker de invalidações")
+            return
+        }
         let generation = rewarmGeneration
         let waitDuration = delay ?? rewarmDebounce
         rewarmTask = Task { [weak self] in
@@ -509,6 +561,7 @@ actor AudioCapture {
         guard generation == rewarmGeneration, !Task.isCancelled else { return }
         rewarmTask = nil
         guard !isRunning || isHotWindowActive else { return }
+        guard !isAutoRewarmCircuitBreakerOpen(at: now()) else { return }
         do {
             try await warmUp(deviceUID: deviceUID)
         } catch {
@@ -584,6 +637,7 @@ actor AudioCapture {
         guard generation == hotWindowInvalidationGeneration, !Task.isCancelled else { return }
         hotWindowInvalidationTask = nil
         guard !isRunning, !isHotWindowActive else { return }
+        guard !isBluetoothDevice(uid: nil), !isAutoRewarmCircuitBreakerOpen(at: now()) else { return }
         onHotWindowInvalidated?()
     }
 
@@ -606,6 +660,8 @@ actor AudioCapture {
     var isCapturing: Bool { isRunning }
     /// Exposto para testes/diagnóstico — indica se há engine em hot window.
     var isHot: Bool { isHotWindowActive }
+    /// Exposto para testes/diagnóstico — indica se o circuit breaker de rewarm automático está ativo.
+    var isAutoRewarmCircuitOpen: Bool { isAutoRewarmCircuitBreakerOpen(at: now()) }
     /// Exposto para testes/diagnóstico — contagem de resets do resampler.
     var resamplerResetCount: Int { streamResampler.resetCount }
 
@@ -661,6 +717,7 @@ actor AudioCapture {
         timedHandler: (@Sendable (TimestampedAudioChunk) -> Void)?
     ) async throws {
         cancelBackgroundHotWindowTasks()
+        resetAutoRewarmCircuitBreaker()
         let callTime = now()
 
         if isRunning && !isHotWindowActive {
@@ -806,6 +863,19 @@ actor AudioCapture {
         hotWindowInvalidationGeneration &+= 1
         hotWindowInvalidationTask?.cancel()
         hotWindowInvalidationTask = nil
+
+        // Nunca abrir hot window em microfone Bluetooth: manter o input BT ativo
+        // em idle derruba A2DP para HFP/eSCO e provoca oscilações de saída.
+        // Ditado em Bluetooth usa o cold path ao acionar o atalho (timeout de 2 s).
+        if let targetUID = deviceUID ?? systemDefaultUIDProvider(),
+           isBluetoothTransportProvider(targetUID) {
+            cancelBackgroundHotWindowTasks()
+            if isHotWindowActive {
+                tearDownHotWindow()
+            }
+            logger.info("warmUp: ignorado para microfone Bluetooth (\(targetUID, privacy: .private)) — preservando A2DP")
+            return
+        }
 
         if timedSamplesHandler == nil && matchesHotWindow(deviceUID: deviceUID) {
             armIdleCooldownIfNeeded()
@@ -1174,10 +1244,15 @@ actor AudioCapture {
         liveSampleEmitter.flush()
         liveSampleEmitter.deactivate()
         preRollBuffer.clear()
-        if timedSamplesHandler != nil || overriddenDefaultInputDeviceID != nil {
-            // O tap combinado aponta para a mistura da sessão encerrada; já quando
-            // sobrescrevemos o default input global do macOS, desmontamos o hot window
-            // para restaurar imediatamente o microfone padrão do sistema.
+        let resolvedIsBluetooth = currentResolvedDeviceUID.map { isBluetoothTransportProvider($0) } ?? false
+        // Quando não houve override, o AVAudioEngine acompanha o default input do
+        // sistema — se o default virou Bluetooth durante a gravação (mesmo com
+        // deviceUID explícito igual ao default anterior), desmontamos o hot window.
+        let currentDefaultIsBluetooth = isBluetoothDevice(uid: nil)
+        if timedSamplesHandler != nil || overriddenDefaultInputDeviceID != nil || resolvedIsBluetooth || currentDefaultIsBluetooth {
+            // Desmonta o hot window imediatamente em modo combinado, quando
+            // sobrescrevemos o default input global, ou em entrada Bluetooth
+            // (devolve AirPods/headset para A2DP assim que a fala termina).
             tearDownHotWindow()
         } else {
             isHotWindowActive = true
@@ -1265,7 +1340,29 @@ actor AudioCapture {
         // gravação ativa), desmonta o hot — a próxima gravação cai no cold
         // path. É mais seguro que tentar reinstalar tap com formato antigo.
         if isHotWindowActive && !isRecordingToMain.current {
+            let previousResolvedUID = hotWindowResolvedDeviceUID ?? hotWindowDeviceUID
             tearDownHotWindow()
+
+            let currentDefaultUID = systemDefaultUIDProvider()
+            let isBluetoothRoute = (previousResolvedUID.map { isBluetoothTransportProvider($0) } ?? false)
+                || (currentDefaultUID.map { isBluetoothTransportProvider($0) } ?? false)
+            if isBluetoothRoute {
+                logger.info("handleConfigurationChange: hot window desmontado em rota Bluetooth — rewarm automático suprimido")
+                return
+            }
+
+            let currentTime = now()
+            hotWindowInvalidationTimestamps.removeAll {
+                currentTime - $0 >= Self.hotWindowCircuitBreakerWindowSeconds || currentTime < $0
+            }
+            hotWindowInvalidationTimestamps.append(currentTime)
+
+            if hotWindowInvalidationTimestamps.count >= Self.hotWindowCircuitBreakerThreshold {
+                autoRewarmBlockedUntil = currentTime + Self.hotWindowCircuitBreakerWindowSeconds
+                logger.warning("handleConfigurationChange: circuit breaker acionado (\(self.hotWindowInvalidationTimestamps.count) invalidações em <\(Int(Self.hotWindowCircuitBreakerWindowSeconds))s) — rewarm automático suspenso")
+                return
+            }
+
             scheduleHotWindowInvalidatedCallback()
             logger.debug("handleConfigurationChange: hot window derrubado pelo HAL, desmontando e agendando notificação")
             return
@@ -1471,7 +1568,8 @@ actor AudioCapture {
             let status = withUnsafeMutablePointer(to: &uidRef) { ptr in
                 AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, ptr)
             }
-            guard status == noErr, let uid = uidRef?.takeUnretainedValue() else { continue }
+            // kAudioDevicePropertyDeviceUID entrega CFString retido (+1); takeRetainedValue evita vazamento.
+            guard status == noErr, let uid = uidRef?.takeRetainedValue() else { continue }
             let uidString = uid as String
             allFoundUIDs.append(uidString)
             if uidString == uniqueID {

@@ -642,7 +642,9 @@ struct AudioCaptureHardwareTests {
                 let samples = await capture.stop()
                 // Samples podem estar vazios; o importante e que start nao lancou e stop nao crashou
                 _ = samples
-                #expect(await capture.isHot == true)
+                let defaultIsBluetooth = MicrophoneManager.halDefaultInputUID()
+                    .map { MicrophoneManager.isBluetoothTransport(deviceUID: $0) } ?? false
+                #expect(await capture.isHot == !defaultIsBluetooth)
                 await capture.coolDown()
                 #expect(await capture.isCapturing == false)
             } catch {
