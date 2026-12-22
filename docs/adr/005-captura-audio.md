@@ -38,7 +38,7 @@ Adotamos **AVAudioEngine** com `installTap` e **AVAudioConverter** para resample
 
 ### Queda do engine antes do primeiro sample
 - Com AirPods, abrir o microfone alterna o perfil Bluetooth (musica 48 kHz <-> chamada 24 kHz). O macOS muda o formato no meio da abertura e para o engine sozinho.
-- O `AudioCapture` recria o engine no formato novo, na mesma gravacao, ate 3 vezes por sessao. Esgotado o limite, o watchdog de 2 s passa para o proximo microfone.
+- O `AudioCapture` recria o engine no formato novo, na mesma gravacao, ate 3 vezes por sessao. Esgotado o limite, o watchdog de 2 s passa para o proximo microfone. So religa se o microfone padrao continuar o mesmo; se mudou, a escolha volta ao controller, que respeita os bloqueados.
 - O observer de `AVAudioEngineConfigurationChange` e instalado antes do `engine.start()`, para nao perder uma queda que ocorra durante a abertura.
 - Depois do primeiro sample a regra nao muda: a captura e encerrada e a fala ja gravada e preservada.
 

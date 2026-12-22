@@ -1397,6 +1397,10 @@ actor AudioCapture {
         // usuário espera o watchdog inteiro e recebe erro.
         if firstSampleTimestamp == nil, recoverStartup() { return }
 
+        endInterruptedCapture()
+    }
+
+    private func endInterruptedCapture() {
         engine.stop()
         engine.removeInputTap()
         isRunning = false
@@ -1414,12 +1418,17 @@ actor AudioCapture {
     /// Reabre a captura com engine novo, no formato atual do HAL. Limitado por
     /// sessão para não entrar em loop com um device instável; esgotado o limite,
     /// o watchdog do controller segue para o próximo microfone.
+    /// Só religa no mesmo microfone: se o padrão mudou (AirPods desconectados),
+    /// quem escolhe o próximo é o controller, que respeita os bloqueados.
     private func recoverStartup() -> Bool {
-        guard startupRecoveryAttempts < Self.maxStartupRecoveryAttempts else { return false }
+        guard startupRecoveryAttempts < Self.maxStartupRecoveryAttempts,
+              systemDefaultUIDProvider() == currentResolvedDeviceUID else { return false }
         startupRecoveryAttempts += 1
         engine.stop()
         engine.removeInputTap()
         streamResampler.reset()
+        firstSampleScheduled.reset()
+        firstResampleLogged.reset()
         replaceEngine()
         observeConfigurationChanges()
         do {
@@ -1428,8 +1437,21 @@ actor AudioCapture {
             return true
         } catch {
             logger.error("recoverStartup: falhou (\(String(describing: error), privacy: .private))")
-            return false
+            guard startupRecoveryAttempts < Self.maxStartupRecoveryAttempts else { return false }
+            // O HAL ainda está renegociando o formato: mesma espera do `start()`.
+            let generation = engineGeneration
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                await self?.retryStartupRecovery(generation: generation)
+            }
+            return true
         }
+    }
+
+    private func retryStartupRecovery(generation: UUID) {
+        guard generation == engineGeneration, isRunning, isRecordingToMain.current,
+              !isHotWindowActive, firstSampleTimestamp == nil, !engine.isRunning else { return }
+        if !recoverStartup() { endInterruptedCapture() }
     }
 
     /// Exposto para testes — simula uma mudança de configuração do engine

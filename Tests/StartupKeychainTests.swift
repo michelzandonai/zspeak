@@ -64,10 +64,38 @@ struct StartupKeychainTests {
             tokenStorage: storage,
             defersCredentialLoading: true
         )
+        // Aparelho já pareado: o QR reaproveita o token, sem derrubar o celular.
+        #expect(RemotePage.ensureDeviceToken(for: "iphone", on: server) == "token-iphone")
         server.issueDeviceToken(for: "pixel")
         #expect(storage.readDeviceTokens()["iphone"] == "token-iphone")
         #expect(storage.readDeviceTokens()["pixel"] != nil)
         #expect(server.authToken == "token-salvo")
+    }
+
+    @Test("Negar a senha preserva os pareamentos e permite tentar de novo")
+    func deniedPromptKeepsTokens() async {
+        let isolated = TestUserDefaults(prefix: "startup-keychain-denied")
+        defer { isolated.cleanup() }
+        let storage = PromptingTokenStorage(token: "token-salvo", deviceTokens: ["iphone": "token-iphone"])
+        storage.answerPrompt()
+        storage.denied = true
+        let server = RemoteBridgeServer(
+            userDefaults: isolated.defaults,
+            tokenStorage: storage,
+            defersCredentialLoading: true
+        )
+        await server.loadCredentials()
+        #expect(!server.credentialsLoaded)
+        #expect(server.tokenPersistenceError != nil)
+        #expect(server.issueDeviceToken(for: "pixel").isEmpty)
+        #expect(storage.readDeviceTokens() == ["iphone": "token-iphone"])
+        await #expect(throws: (any Error).self) { try await server.startAndWaitUntilReady(port: 0) }
+
+        storage.denied = false
+        await server.loadCredentials()
+        #expect(server.authToken == "token-salvo")
+        #expect(server.deviceToken(for: "iphone") == "token-iphone")
+        #expect(server.tokenPersistenceError == nil)
     }
 
     @Test("Conta em nuvem abre sem ler o Keychain na main thread e mantém a sessão")
@@ -121,10 +149,21 @@ private final class PromptingTokenStorage: RemoteBridgeTokenStorageProtocol, Mac
     private var readOnMain = false
     private var token: String?
     private var devices: [String: String]
+    private var isDenied = false
 
     init(token: String?, deviceTokens: [String: String] = [:]) {
         self.token = token
         self.devices = deviceTokens
+    }
+
+    var denied: Bool {
+        get { condition.withLock { isDenied } }
+        set { condition.withLock { isDenied = newValue } }
+    }
+
+    func loadStoredTokens() throws -> RemoteBridgeStoredTokens {
+        if denied { throw RemoteBridgeKeychainError(status: errSecAuthFailed) }
+        return RemoteBridgeStoredTokens(token: readToken(), deviceTokens: readDeviceTokens())
     }
 
     var readCount: Int { condition.withLock { reads } }

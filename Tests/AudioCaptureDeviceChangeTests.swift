@@ -199,6 +199,39 @@ struct AudioCaptureDeviceChangeTests {
         #expect(!factory.latest.isRunning)
     }
 
+    @Test("Se o padrão mudou de microfone, não religa em outro aparelho por conta própria")
+    func startupRecoveryKeepsSelectedMicrophone() async throws {
+        let factory = SimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        route.uid = "airpods-pro-3"
+        let capture = makeCapture(factory, route)
+        try await capture.start()
+        let enginesBefore = factory.count
+        route.uid = "macbook-microphone"
+        factory.latest.stop()
+        factory.latest.notifyConfigurationChange()
+        try await waitUntil { await capture.isCapturing == false }
+        #expect(factory.count == enginesBefore)
+        _ = await capture.stop()
+    }
+
+    @Test("Falha ao reabrir tenta de novo depois que o macOS estabiliza")
+    func startupRecoveryRetriesAfterFailure() async throws {
+        let factory = SimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        let capture = makeCapture(factory, route)
+        try await capture.start()
+        let enginesBefore = factory.count
+        factory.failNextStart()
+        factory.latest.stop()
+        factory.latest.notifyConfigurationChange()
+        try await waitUntil { factory.count == enginesBefore + 2 && factory.latest.isRunning }
+        factory.latest.emit(samples: [0.4])
+        try await waitUntil { await capture.firstSampleTimestamp != nil }
+        #expect(await capture.stop() == [0.4])
+        await capture.coolDown()
+    }
+
     @Test("Microfone instável não religa para sempre e a próxima gravação funciona")
     func startupRecoveryIsBounded() async throws {
         let factory = SimulatedCaptureEngineFactory()
@@ -302,13 +335,20 @@ private final class SimulatedInputRoute: @unchecked Sendable {
 private final class SimulatedCaptureEngineFactory: @unchecked Sendable {
     private let lock = NSLock()
     private var engines: [SimulatedCaptureEngine] = []
+    private var failsNextStart = false
+
+    func failNextStart() { lock.withLock { failsNextStart = true } }
 
     var count: Int { lock.withLock { engines.count } }
     var latest: SimulatedCaptureEngine { lock.withLock { engines.last! } }
 
     func makeEngine() -> any AudioCaptureEngine {
         let engine = SimulatedCaptureEngine()
-        lock.withLock { engines.append(engine) }
+        lock.withLock {
+            engine.failsStart = failsNextStart
+            failsNextStart = false
+            engines.append(engine)
+        }
         return engine
     }
 }
@@ -317,6 +357,7 @@ private final class SimulatedCaptureEngine: NSObject, AudioCaptureEngine, @unche
     private let lock = NSLock()
     private var running = false
     private var tap: AVAudioNodeTapBlock?
+    var failsStart = false
 
     var isRunning: Bool { lock.withLock { running } }
     var inputFormat: AVAudioFormat { AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)! }
@@ -325,7 +366,10 @@ private final class SimulatedCaptureEngine: NSObject, AudioCaptureEngine, @unche
     func installInputTap(_ block: @escaping AVAudioNodeTapBlock) { lock.withLock { tap = block } }
     func removeInputTap() { lock.withLock { tap = nil } }
     func prepare() {}
-    func start() throws { lock.withLock { running = true } }
+    func start() throws {
+        if failsStart { throw AudioCaptureError.invalidFormat }
+        lock.withLock { running = true }
+    }
     func stop() { lock.withLock { running = false } }
 
     func emit(samples: [Float]) {
