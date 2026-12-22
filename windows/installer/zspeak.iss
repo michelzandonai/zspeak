@@ -1,6 +1,6 @@
 #define MyAppName "zspeak"
 #ifndef MyAppVersion
-#define MyAppVersion "1.0.111"
+#define MyAppVersion "1.0.112"
 #endif
 #define MyAppPublisher "Michel Zandonai"
 #define MyAppExeName "ZSpeak.App.exe"

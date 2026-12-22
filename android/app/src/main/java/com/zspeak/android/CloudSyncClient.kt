@@ -17,7 +17,7 @@ interface CloudSyncClientApi {
         password: String,
         inviteCode: String? = null,
         deviceName: String = "Android",
-        appVersion: String = "1.0.111",
+        appVersion: String = "1.0.112",
     ): CloudAuthResponse
 
     fun login(
@@ -25,7 +25,7 @@ interface CloudSyncClientApi {
         email: String,
         password: String,
         deviceName: String = "Android",
-        appVersion: String = "1.0.111",
+        appVersion: String = "1.0.112",
     ): CloudAuthResponse
 
     fun logout(baseUrl: String, token: String)
