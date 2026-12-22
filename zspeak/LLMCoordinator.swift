@@ -429,14 +429,14 @@ final class LLMCoordinator {
             logger.error("applyPromptToLast: watchdog disparou após \(timeoutSeconds)s")
         }
 
-        llmCorrectionTask = Task {
+        llmCorrectionTask = Task { [weak self, llmManager] in
             defer {
-                if llmCorrectionRunID == runID {
-                    isApplyingPrompt = false
-                    llmCorrectionRunID = nil
-                    llmCorrectionTask = nil
-                    llmWatchdogTask?.cancel()
-                    llmWatchdogTask = nil
+                if let self, self.llmCorrectionRunID == runID {
+                    self.isApplyingPrompt = false
+                    self.llmCorrectionRunID = nil
+                    self.llmCorrectionTask = nil
+                    self.llmWatchdogTask?.cancel()
+                    self.llmWatchdogTask = nil
                 }
             }
             do {
@@ -455,53 +455,53 @@ final class LLMCoordinator {
                 )
 
                 if Task.isCancelled { return }
-                guard llmCorrectionRunID == runID else { return }
+                guard let self, self.llmCorrectionRunID == runID else { return }
 
-                let selectedModel = await llmManager.selectedModel
-                guard !Task.isCancelled, llmCorrectionRunID == runID else { return }
+                let selectedModel = await self.llmManager.selectedModel
+                guard !Task.isCancelled, self.llmCorrectionRunID == runID else { return }
 
-                let trimmed = applyPostProcessing(to: corrected, modelID: selectedModel.id)
+                let trimmed = self.applyPostProcessing(to: corrected, modelID: selectedModel.id)
                 if !trimmed.isEmpty {
 
                     switch deliveryMode {
                     case .replaceLastPaste:
-                        if accessibilityGranted {
-                            let replaced = await textInserter.replaceLastPaste(trimmed)
-                            guard !Task.isCancelled, llmCorrectionRunID == runID else { return }
-                            if !replaced && textInserter.clipboardChangedDuringPaste {
-                                errorMessage = "A área de transferência mudou. A correção está disponível no zspeak."
+                        if self.accessibilityGranted {
+                            let replaced = await self.textInserter.replaceLastPaste(trimmed)
+                            guard !Task.isCancelled, self.llmCorrectionRunID == runID else { return }
+                            if !replaced && self.textInserter.clipboardChangedDuringPaste {
+                                self.errorMessage = "A área de transferência mudou. A correção está disponível no zspeak."
                             } else if !replaced {
-                                textInserter.copyToClipboard(trimmed)
-                                errorMessage = "Não foi possível substituir automaticamente no app ativo. Texto corrigido copiado para o clipboard."
+                                self.textInserter.copyToClipboard(trimmed)
+                                self.errorMessage = "Não foi possível substituir automaticamente no app ativo. Texto corrigido copiado para o clipboard."
                                 logger.warning("applyPromptToLast: replaceLastPaste retornou false — fallback para clipboard")
                             }
                         } else {
-                            textInserter.copyToClipboard(trimmed)
-                            errorMessage = "Texto corrigido copiado para o clipboard. Ative Acessibilidade para substituir automaticamente."
+                            self.textInserter.copyToClipboard(trimmed)
+                            self.errorMessage = "Texto corrigido copiado para o clipboard. Ative Acessibilidade para substituir automaticamente."
                         }
                     case .copyToClipboardOnly:
-                        textInserter.copyToClipboard(trimmed)
+                        self.textInserter.copyToClipboard(trimmed)
                     }
 
-                    persistLLMResult?(
+                    self.persistLLMResult?(
                         trimmed,
                         "LLM \(selectedModel.shortName): \(prompt.name)",
                         deliveryMode == .replaceLastPaste ? TextInserter.previousApp?.localizedName : nil,
                         originalID
                     )
 
-                    lastLLMResult = trimmed
-                    lastLLMPromptName = prompt.name
+                    self.lastLLMResult = trimmed
+                    self.lastLLMPromptName = prompt.name
                     logger.info("Prompt '\(prompt.name)' aplicado (\(String(describing: deliveryMode))): \(trimmed.count) chars")
                 } else {
-                    errorMessage = "LLM retornou vazio."
+                    self.errorMessage = "LLM retornou vazio."
                 }
             } catch is CancellationError {
                 logger.debug("applyPromptToLast cancelado")
             } catch {
-                if !Task.isCancelled && llmCorrectionRunID == runID {
+                if !Task.isCancelled, let self, self.llmCorrectionRunID == runID {
                     let friendly = ErrorMapper.friendlyMessage(for: error)
-                    errorMessage = "Erro ao aplicar prompt: \(friendly)"
+                    self.errorMessage = "Erro ao aplicar prompt: \(friendly)"
                     logger.error("applyPromptToLast falhou: \(error.localizedDescription)")
                 }
             }

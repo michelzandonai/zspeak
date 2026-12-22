@@ -24,8 +24,8 @@ android {
         minSdk = 26
         // Mantido em 34 ate validacao em device fisico devido ao edge-to-edge obrigatorio em API 35+.
         targetSdk = 34
-        versionCode = 212
-        versionName = "1.0.112"
+        versionCode = 213
+        versionName = "1.0.113"
     }
 
     signingConfigs {
