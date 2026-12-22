@@ -251,7 +251,7 @@ struct RemoteChunkedBodyDecoder: Sendable {
                 index = chunk.index(after: index)
                 state = .sizeLine
 
-            case .trailers(var bytesRead, var lineLength, var sawCR):
+            case .trailers(var bytesRead, let lineLength, let sawCR):
                 let byte = chunk[index]
                 bytesRead += 1
                 if bytesRead > maxTrailerBytes {

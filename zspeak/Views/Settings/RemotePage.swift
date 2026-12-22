@@ -5,11 +5,58 @@ import SwiftUI
 /// Página "Dispositivos" — configura o servidor local/Tailscale/VPS, lista os aparelhos
 /// conectados (Android e iPhone) e gera o QR Code de pareamento instantâneo.
 struct RemotePage: View {
+    enum PairingMode: String, CaseIterable, Identifiable, Equatable {
+        case perDevice
+        case legacyShared
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .perDevice:
+                return "Por dispositivo (revogável)"
+            case .legacyShared:
+                return "Token compartilhado (legado)"
+            }
+        }
+    }
+
+    enum DeviceTokenKind: Equatable {
+        case dedicated
+        case legacyShared
+        case revoked
+
+        var chipText: String {
+            switch self {
+            case .dedicated:
+                return "Token individual"
+            case .legacyShared:
+                return "Token legado"
+            case .revoked:
+                return "Revogado"
+            }
+        }
+
+        var tone: ZSTone {
+            switch self {
+            case .dedicated:
+                return .info
+            case .legacyShared:
+                return .neutral
+            case .revoked:
+                return .danger
+            }
+        }
+    }
+
     @Environment(RemoteBridgeServer.self) private var server
 
     @State private var selectedEndpointID: String = ""
     @State private var portInput: String = ""
     @State private var externalURLInput: String = ""
+    @State private var pairingMode: PairingMode = .perDevice
+    @State private var newDeviceLabel: String = ""
+    @State private var activePairingDeviceID: String?
     @State private var revealToken = false
     @State private var copiedFeedback: String?
     @State private var cachedQRURL: String = ""
@@ -23,15 +70,40 @@ struct RemotePage: View {
         endpoints.first(where: { $0.id == selectedEndpointID }) ?? endpoints.first
     }
 
-    private var pairingURL: String {
-        let base = selectedEndpoint?.baseURL ?? "http://127.0.0.1:\(server.activePort)"
-        return server.pairingURL(baseURL: base, masked: false)
+    private var pairingBaseURL: String {
+        selectedEndpoint?.baseURL ?? "http://127.0.0.1:\(server.activePort)"
+    }
+
+    /// Identificador do dispositivo atualmente exibido no QR individual (válido apenas enquanto o token existir).
+    private var activeValidPairingDeviceID: String? {
+        guard let activePairingDeviceID,
+              !activePairingDeviceID.isEmpty,
+              server.deviceToken(for: activePairingDeviceID) != nil
+        else {
+            return nil
+        }
+        return activePairingDeviceID
+    }
+
+    private var pairingURL: String? {
+        Self.resolvedPairingURL(
+            mode: pairingMode,
+            baseURL: pairingBaseURL,
+            activeDeviceID: activePairingDeviceID,
+            masked: false,
+            server: server
+        )
     }
 
     /// URL de pareamento exibida na UI, mascarando o token quando `revealToken == false`.
-    private var displayedPairingURL: String {
-        let base = selectedEndpoint?.baseURL ?? "http://127.0.0.1:\(server.activePort)"
-        return server.pairingURL(baseURL: base, masked: !revealToken)
+    private var displayedPairingURL: String? {
+        Self.resolvedPairingURL(
+            mode: pairingMode,
+            baseURL: pairingBaseURL,
+            activeDeviceID: activePairingDeviceID,
+            masked: !revealToken,
+            server: server
+        )
     }
 
     private var hasOnlineDevice: Bool {
@@ -134,6 +206,113 @@ struct RemotePage: View {
         return cachedURL != targetURL || !hasImage
     }
 
+    static func deviceTokenKind(for deviceID: String, on server: RemoteBridgeServer) -> DeviceTokenKind {
+        if server.revokedDeviceIDs.contains(deviceID) {
+            return .revoked
+        }
+        return server.deviceToken(for: deviceID) != nil ? .dedicated : .legacyShared
+    }
+
+    /// Gera um identificador sanitizado e único (`<= 64` caracteres) para pareamento com token individual revogável.
+    static func makePairingDeviceID(
+        label: String,
+        existingIDs: Set<String> = [],
+        suffix: String = UUID().uuidString
+    ) -> String {
+        let cleanedSuffix = suffix
+            .lowercased()
+            .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let shortSuffix = String((cleanedSuffix.isEmpty ? "00000000" : cleanedSuffix).prefix(8))
+
+        let folded = label
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .lowercased()
+
+        var slug = ""
+        var lastWasHyphen = false
+        for scalar in folded.unicodeScalars {
+            let isASCIILetter = scalar.value >= 97 && scalar.value <= 122
+            let isASCIIDigit = scalar.value >= 48 && scalar.value <= 57
+            if isASCIILetter || isASCIIDigit {
+                slug.unicodeScalars.append(scalar)
+                lastWasHyphen = false
+            } else if !slug.isEmpty && !lastWasHyphen {
+                slug.append("-")
+                lastWasHyphen = true
+            }
+        }
+        while slug.hasSuffix("-") {
+            slug.removeLast()
+        }
+
+        let prefix = slug.isEmpty ? "dev" : String(slug.prefix(40))
+        var candidate = "\(prefix)-\(shortSuffix)"
+        var counter = 2
+        while existingIDs.contains(candidate) {
+            let counterPart = "-\(counter)"
+            let maxPrefixLen = max(1, 64 - shortSuffix.count - 1 - counterPart.count)
+            let trimmedPrefix = String(prefix.prefix(maxPrefixLen))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            candidate = "\(trimmedPrefix.isEmpty ? "dev" : trimmedPrefix)-\(shortSuffix)\(counterPart)"
+            counter += 1
+        }
+        return String(candidate.prefix(64))
+    }
+
+    /// Resolve a URL de pareamento sem efeitos colaterais de emissão de token durante a renderização.
+    /// No modo `.perDevice`, retorna `nil` se nenhum dispositivo ativo possuir token emitido.
+    static func resolvedPairingURL(
+        mode: PairingMode,
+        baseURL: String,
+        activeDeviceID: String?,
+        masked: Bool,
+        server: RemoteBridgeServer
+    ) -> String? {
+        switch mode {
+        case .perDevice:
+            guard let activeDeviceID,
+                  !activeDeviceID.isEmpty,
+                  server.deviceToken(for: activeDeviceID) != nil
+            else {
+                return nil
+            }
+            return server.pairingURL(baseURL: baseURL, deviceId: activeDeviceID, masked: masked)
+        case .legacyShared:
+            return server.pairingURL(baseURL: baseURL, masked: masked)
+        }
+    }
+
+    /// Emite um novo identificador único e seu token individual revogável no servidor.
+    @discardableResult
+    static func issueNewDevicePairing(
+        label: String,
+        excluding extraIDs: Set<String> = [],
+        on server: RemoteBridgeServer
+    ) -> String {
+        var existing = Set(server.connectedDevices.map(\.id))
+        existing.formUnion(server.revokedDeviceIDs)
+        existing.formUnion(extraIDs)
+        let deviceID = makePairingDeviceID(label: label, existingIDs: existing)
+        server.issueDeviceToken(for: deviceID)
+        return deviceID
+    }
+
+    /// Garante que um dispositivo já conhecido possua token individual revogável (reaproveitando o atual
+    /// ou emitindo um novo quando ainda estiver no token compartilhado legado).
+    @discardableResult
+    static func ensureDeviceToken(for deviceID: String, on server: RemoteBridgeServer) -> String {
+        if let existing = server.deviceToken(for: deviceID) {
+            return existing
+        }
+        return server.issueDeviceToken(for: deviceID)
+    }
+
+    static func pairedDevice(for activeDeviceID: String?, in devices: [RemoteDeviceInfo]) -> RemoteDeviceInfo? {
+        guard let activeDeviceID, !activeDeviceID.isEmpty else { return nil }
+        return devices.first { $0.id == activeDeviceID }
+    }
+
     var body: some View {
         @Bindable var bindableServer = server
 
@@ -186,6 +365,7 @@ struct RemotePage: View {
                         .foregroundStyle(ZSDesign.textSecondary)
                 } else {
                     ForEach(server.connectedDevices) { device in
+                        let tokenKind = Self.deviceTokenKind(for: device.id, on: server)
                         HStack(spacing: 12) {
                             ZSSettingsIcon(
                                 systemImage: device.platform.localizedCaseInsensitiveContains("android") ? "smartphone" : "iphone",
@@ -202,6 +382,10 @@ struct RemotePage: View {
                                         text: device.isOnline ? "Online" : "Offline",
                                         tone: device.isOnline ? .success : .neutral
                                     )
+                                    ZSStatusChip(
+                                        text: tokenKind.chipText,
+                                        tone: tokenKind.tone
+                                    )
                                 }
                                 Text("\(device.platform) • \(device.transcriptionCount) transcrições • \(deviceSubtitle(for: device))")
                                     .font(.caption)
@@ -210,14 +394,31 @@ struct RemotePage: View {
 
                             Spacer()
 
+                            Button {
+                                showPairingQR(for: device.id)
+                            } label: {
+                                Image(systemName: "qrcode")
+                            }
+                            .buttonStyle(.borderless)
+                            .help(
+                                tokenKind == .dedicated
+                                    ? "Exibir QR individual deste dispositivo"
+                                    : "Gerar token individual revogável para este dispositivo"
+                            )
+                            .accessibilityLabel(
+                                tokenKind == .dedicated
+                                    ? "Exibir QR individual de \(device.name)"
+                                    : "Gerar token individual para \(device.name)"
+                            )
+
                             Button(role: .destructive) {
-                                server.removeDevice(id: device.id)
+                                removeAndRevokeDevice(id: device.id)
                             } label: {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
-                            .help("Remover dispositivo")
-                            .accessibilityLabel("Remover dispositivo \(device.name)")
+                            .help("Remover dispositivo e revogar acesso")
+                            .accessibilityLabel("Remover e revogar dispositivo \(device.name)")
                         }
                         .padding(.vertical, 2)
                     }
@@ -328,52 +529,184 @@ struct RemotePage: View {
                     }
                 }
 
-                HStack(alignment: .center, spacing: 18) {
-                    if let qrImage = cachedQRImage {
-                        Image(nsImage: qrImage)
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 148, height: 148)
-                            .padding(10)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .accessibilityLabel("QR Code de pareamento do dispositivo móvel")
+                Picker(selection: $pairingMode) {
+                    ForEach(PairingMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                } label: {
+                    ZSRowLabel(
+                        "Tipo de pareamento",
+                        systemImage: pairingMode == .perDevice ? "person.badge.key.fill" : "key.horizontal.fill",
+                        color: pairingMode == .perDevice ? ZSDesign.successAccent : ZSDesign.warningAccent,
+                        subtitle: pairingMode == .perDevice
+                            ? "Cada celular recebe token próprio e pode ser revogado sem desconectar os demais"
+                            : "Compatibilidade com o token compartilhado usado em pareamentos anteriores"
+                    )
+                }
+
+                if pairingMode == .perDevice {
+                    HStack(spacing: 8) {
+                        ZSRowLabel(
+                            "Novo dispositivo",
+                            systemImage: "plus.circle.fill",
+                            color: ZSDesign.accent,
+                            subtitle: "Gera QR e link com token individual revogável salvo no Keychain"
+                        )
+                        Spacer()
+                        TextField("Nome opcional (ex.: iPhone pessoal)", text: $newDeviceLabel)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 205)
+                            .onSubmit {
+                                startNewDevicePairing()
+                            }
+                        Button("Gerar QR") {
+                            startNewDevicePairing()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .accessibilityLabel("Gerar QR com token individual para novo dispositivo")
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Pareamento instantâneo")
-                            .font(.headline)
-                            .foregroundStyle(ZSDesign.textPrimary)
-
-                        Text("No app zspeak do Android ou iPhone, escaneie o QR Code ou cole o código abaixo.")
-                            .font(.callout)
-                            .foregroundStyle(ZSDesign.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Text(displayedPairingURL)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(ZSDesign.textTertiary)
-                            .lineLimit(2)
-                            .textSelection(.enabled)
-
-                        HStack(spacing: 8) {
-                            Button {
-                                copyToClipboard(pairingURL, label: "Código de pareamento copiado")
-                            } label: {
-                                Label("Copiar código de pareamento", systemImage: "doc.on.doc")
+                    if let activeID = activeValidPairingDeviceID,
+                       let currentURL = pairingURL,
+                       let displayedURL = displayedPairingURL {
+                        let linkedDevice = Self.pairedDevice(for: activeID, in: server.connectedDevices)
+                        HStack(alignment: .center, spacing: 18) {
+                            if let qrImage = cachedQRImage {
+                                Image(nsImage: qrImage)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 148, height: 148)
+                                    .padding(10)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .accessibilityLabel("QR Code individual de pareamento para \(linkedDevice?.name ?? activeID)")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
 
-                            if let copiedFeedback {
-                                Text(copiedFeedback)
-                                    .font(.caption)
-                                    .foregroundStyle(ZSDesign.successAccent)
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Text(linkedDevice.map { "Token individual — \($0.name)" } ?? "Pareamento individual pronto")
+                                        .font(.headline)
+                                        .foregroundStyle(ZSDesign.textPrimary)
+                                    ZSStatusChip(
+                                        text: linkedDevice != nil ? "Pareado" : "Revogável",
+                                        tone: linkedDevice != nil ? .success : .info
+                                    )
+                                }
+
+                                Text("ID do dispositivo: \(activeID)")
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(ZSDesign.textSecondary)
+
+                                Text("No app zspeak do Android ou iPhone, escaneie o QR Code ou cole o código abaixo. Remover este aparelho revoga apenas o token dele.")
+                                    .font(.callout)
+                                    .foregroundStyle(ZSDesign.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Text(displayedURL)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(ZSDesign.textTertiary)
+                                    .lineLimit(2)
+                                    .textSelection(.enabled)
+
+                                HStack(spacing: 8) {
+                                    Button {
+                                        copyToClipboard(currentURL, label: "Código de pareamento copiado")
+                                    } label: {
+                                        Label("Copiar código", systemImage: "doc.on.doc")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    Button(revealToken ? "Ocultar" : "Mostrar") {
+                                        revealToken.toggle()
+                                    }
+                                    .controlSize(.small)
+                                    .accessibilityLabel(revealToken ? "Ocultar token do código de pareamento" : "Mostrar token do código de pareamento")
+
+                                    Button("Revogar", role: .destructive) {
+                                        revokeActivePairingDevice()
+                                    }
+                                    .controlSize(.small)
+                                    .help("Revoga imediatamente este token individual sem afetar outros dispositivos")
+                                    .accessibilityLabel("Revogar token individual \(activeID)")
+
+                                    if let copiedFeedback {
+                                        Text(copiedFeedback)
+                                            .font(.caption)
+                                            .foregroundStyle(ZSDesign.successAccent)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    } else {
+                        HStack(spacing: 12) {
+                            ZSSettingsIcon(systemImage: "qrcode", color: ZSDesign.accent, size: 30)
+                            Text("Clique em \"Gerar QR\" para criar um código individual revogável para o próximo celular, ou clique no ícone de QR de um dispositivo conectado.")
+                                .font(.callout)
+                                .foregroundStyle(ZSDesign.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } else if let currentURL = pairingURL, let displayedURL = displayedPairingURL {
+                    HStack(alignment: .center, spacing: 18) {
+                        if let qrImage = cachedQRImage {
+                            Image(nsImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 148, height: 148)
+                                .padding(10)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .accessibilityLabel("QR Code de pareamento com token compartilhado legado")
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text("Pareamento legado (compartilhado)")
+                                    .font(.headline)
+                                    .foregroundStyle(ZSDesign.textPrimary)
+                                ZSStatusChip(text: "Compatibilidade", tone: .warning)
+                            }
+
+                            Text("Usa o token único do servidor. Para revogar um aparelho sem afetar os outros, prefira \"Por dispositivo (revogável)\".")
+                                .font(.callout)
+                                .foregroundStyle(ZSDesign.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text(displayedURL)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(ZSDesign.textTertiary)
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    copyToClipboard(currentURL, label: "Código de pareamento copiado")
+                                } label: {
+                                    Label("Copiar código de pareamento", systemImage: "doc.on.doc")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+
+                                Button(revealToken ? "Ocultar" : "Mostrar") {
+                                    revealToken.toggle()
+                                }
+                                .controlSize(.small)
+                                .accessibilityLabel(revealToken ? "Ocultar token do código de pareamento" : "Mostrar token do código de pareamento")
+
+                                if let copiedFeedback {
+                                    Text(copiedFeedback)
+                                        .font(.caption)
+                                        .foregroundStyle(ZSDesign.successAccent)
+                                }
                             }
                         }
                     }
+                    .padding(.vertical, 6)
                 }
-                .padding(.vertical, 6)
             } header: {
                 Text("Parear celular (Android / iPhone)")
             } footer: {
@@ -383,10 +716,10 @@ struct RemotePage: View {
             Section {
                 HStack {
                     ZSRowLabel(
-                        "Token de acesso",
+                        "Token de acesso (legado)",
                         systemImage: "key.fill",
                         color: ZSDesign.warningAccent,
-                        subtitle: "Obrigatório em todas as requisições (Bearer)"
+                        subtitle: "Mantido para aparelhos já pareados. Novos pareamentos usam token individual revogável."
                     )
                     Spacer()
                     Text(revealToken ? server.authToken : String(repeating: "•", count: 16))
@@ -407,11 +740,12 @@ struct RemotePage: View {
                         server.regenerateToken()
                     }
                     .controlSize(.small)
-                    .accessibilityLabel("Gerar novo token de acesso")
+                    .help("Gera um novo token legado preservando os tokens individuais por dispositivo")
+                    .accessibilityLabel("Gerar novo token de acesso legado")
                 }
 
                 LabeledContent("Blindagem ativa") {
-                    Text("Somente áudio → texto • Bearer 192 bits • Anti-força-bruta (429) • Timeout 15s • Máx. 25 MB")
+                    Text("Tokens individuais revogáveis • Somente áudio → texto • Bearer 192 bits • Anti-força-bruta (429) • Timeout 15s • Máx. 25 MB")
                         .font(.caption)
                         .foregroundStyle(ZSDesign.textSecondary)
                         .multilineTextAlignment(.trailing)
@@ -447,13 +781,56 @@ struct RemotePage: View {
             }
             refreshQRCodeIfNeeded()
         }
-        .onChange(of: pairingURL) { _, newURL in
+        .onChange(of: pairingURL ?? "") { _, newURL in
             refreshQRCodeIfNeeded(for: newURL)
         }
     }
 
+    private func startNewDevicePairing() {
+        var extraIDs: Set<String> = []
+        if let activePairingDeviceID, !activePairingDeviceID.isEmpty {
+            extraIDs.insert(activePairingDeviceID)
+        }
+        let deviceID = Self.issueNewDevicePairing(
+            label: newDeviceLabel,
+            excluding: extraIDs,
+            on: server
+        )
+        newDeviceLabel = ""
+        pairingMode = .perDevice
+        activePairingDeviceID = deviceID
+        refreshQRCodeIfNeeded()
+    }
+
+    private func showPairingQR(for deviceID: String) {
+        _ = Self.ensureDeviceToken(for: deviceID, on: server)
+        pairingMode = .perDevice
+        activePairingDeviceID = deviceID
+        refreshQRCodeIfNeeded()
+    }
+
+    private func revokeActivePairingDevice() {
+        guard let activeID = activeValidPairingDeviceID else { return }
+        server.revokeDeviceToken(for: activeID)
+        activePairingDeviceID = nil
+        refreshQRCodeIfNeeded(for: "")
+    }
+
+    private func removeAndRevokeDevice(id: String) {
+        server.removeDevice(id: id)
+        if activePairingDeviceID == id {
+            activePairingDeviceID = nil
+            refreshQRCodeIfNeeded(for: "")
+        }
+    }
+
     private func refreshQRCodeIfNeeded(for targetURL: String? = nil) {
-        let target = targetURL ?? pairingURL
+        let target = targetURL ?? pairingURL ?? ""
+        if target.isEmpty {
+            cachedQRURL = ""
+            cachedQRImage = nil
+            return
+        }
         guard Self.shouldRegenerateQR(
             cachedURL: cachedQRURL,
             targetURL: target,
