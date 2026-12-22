@@ -782,7 +782,7 @@ struct RemotePage: View {
         .navigationSubtitle("Gerencie celulares pareados e dite direto de qualquer teclado")
         .task {
             await server.loadCredentials()
-            server.startIfEnabled()
+            if server.credentialsLoaded { server.startIfEnabled() }
         }
         .onAppear {
             server.pruneStaleGhostDevices()
