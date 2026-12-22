@@ -32,8 +32,14 @@ struct RecordingControllerTests {
         let audioCapture = ControlledWarmUpAudioCapture()
         let transcriber = FakeRecordingTranscriber()
         let textInserter = FakeRecordingTextInserter()
-        let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: isolated.defaults)
+        let microphoneManager = MicrophoneManager(
+            skipBundlePermissionCheck: true,
+            defaults: isolated.defaults,
+            observeSystemEvents: false
+        )
         microphoneManager.permissionState = .authorized
+        microphoneManager.systemDefaultUIDProvider = { "builtin-mic" }
+        microphoneManager.isBluetoothTransportProvider = { _ in false }
 
         let controller = RecordingController(
             audioCapture: audioCapture,

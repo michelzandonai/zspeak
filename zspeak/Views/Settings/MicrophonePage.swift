@@ -12,7 +12,9 @@ struct MicrophonePage: View {
     @AppStorage(RecordingAudioCapture.microphoneWithSystemAudioKey) private var includeMicrophone = false
     @Environment(MicrophoneManager.self) private var microphoneManager
     @AppStorage(RecordingAudioCapture.systemAudioEnabledKey) private var captureSystemAudio = false
-    @AppStorage(AudioCapture.hotWindowIdleCooldownSecondsKey) private var hotWindowIdleCooldownSeconds: Double = 0
+    nonisolated static let defaultIdleCooldownSeconds: Double = AudioCapture.recommendedBluetoothIdleCooldownSeconds
+
+    @AppStorage(AudioCapture.hotWindowIdleCooldownSecondsKey) private var hotWindowIdleCooldownSeconds: Double = MicrophonePage.defaultIdleCooldownSeconds
 
     private static let idleCooldownOptions: [(seconds: Double, label: String)] = [
         (0, "Sempre pronto (sem cool-down)"),
@@ -25,7 +27,7 @@ struct MicrophonePage: View {
     init(defaults: UserDefaults? = nil) {
         _includeMicrophone = AppStorage(wrappedValue: false, RecordingAudioCapture.microphoneWithSystemAudioKey, store: defaults)
         _captureSystemAudio = AppStorage(wrappedValue: false, RecordingAudioCapture.systemAudioEnabledKey, store: defaults)
-        _hotWindowIdleCooldownSeconds = AppStorage(wrappedValue: 0, AudioCapture.hotWindowIdleCooldownSecondsKey, store: defaults)
+        _hotWindowIdleCooldownSeconds = AppStorage(wrappedValue: Self.defaultIdleCooldownSeconds, AudioCapture.hotWindowIdleCooldownSecondsKey, store: defaults)
     }
 
     var body: some View {
@@ -81,6 +83,7 @@ struct MicrophonePage: View {
                         }
                         .onMove { offsets, destination in
                             microphoneManager.reorder(fromOffsets: offsets, toOffset: destination)
+                            Task { await appState.warmUpAudioCapture() }
                         }
                     }
                     .frame(minHeight: listHeight)
@@ -104,6 +107,12 @@ struct MicrophonePage: View {
             Task { await appState.warmUpAudioCapture() }
         }
         .onChange(of: includeMicrophone) { _, _ in
+            Task { await appState.warmUpAudioCapture() }
+        }
+        .onChange(of: microphoneManager.useSystemDefault) { _, _ in
+            Task { await appState.warmUpAudioCapture() }
+        }
+        .onChange(of: microphoneManager.blockedMicrophoneIDs) { _, _ in
             Task { await appState.warmUpAudioCapture() }
         }
         .onChange(of: hotWindowIdleCooldownSeconds) { _, newValue in

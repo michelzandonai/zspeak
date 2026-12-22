@@ -246,9 +246,14 @@ final class AppState {
 
     // MARK: - Init
 
-    init(skipBundlePermissionCheck: Bool = false) {
-        let micManager = MicrophoneManager(skipBundlePermissionCheck: skipBundlePermissionCheck)
-        let audio = RecordingAudioCapture()
+    init(
+        skipBundlePermissionCheck: Bool = false,
+        microphoneManager: MicrophoneManager? = nil,
+        audioCapture: RecordingAudioCapture? = nil,
+        userDefaults: UserDefaults = .standard
+    ) {
+        let micManager = microphoneManager ?? MicrophoneManager(skipBundlePermissionCheck: skipBundlePermissionCheck)
+        let audio = audioCapture ?? RecordingAudioCapture()
         let asr = Transcriber()
         let inserter = TextInserter()
         let llm = LLMCorrectionManager()
@@ -266,12 +271,13 @@ final class AppState {
             transcriber: asr,
             textInserter: inserter,
             microphoneManager: micManager,
-            includesSystemAudio: { UserDefaults.standard.bool(forKey: RecordingAudioCapture.systemAudioEnabledKey) },
-            includesMicrophone: { UserDefaults.standard.bool(forKey: RecordingAudioCapture.microphoneWithSystemAudioKey) },
+            userDefaults: userDefaults,
+            includesSystemAudio: { userDefaults.bool(forKey: RecordingAudioCapture.systemAudioEnabledKey) },
+            includesMicrophone: { userDefaults.bool(forKey: RecordingAudioCapture.microphoneWithSystemAudioKey) },
             setRecordingSource: { system in
                 // Preserva `microphoneWithSystemAudioKey` configurada em Ajustes:
                 // alternar a fonte via `⌃⌥A` só muda `captureSystemAudio`.
-                UserDefaults.standard.set(system, forKey: RecordingAudioCapture.systemAudioEnabledKey)
+                userDefaults.set(system, forKey: RecordingAudioCapture.systemAudioEnabledKey)
             }
         )
         self.llmCoordinator = LLMCoordinator(
@@ -344,6 +350,11 @@ final class AppState {
             return (appName: appName, isDevContext: isDev)
         }
 
+        // Desmontagem imediata antes do debounce quando o microfone padrão muda
+        // ou passa a ser Bluetooth (evita migração do engine ocioso para AirPods).
+        micManager.onImmediateRouteChange = { [weak self] in
+            self?.recordingController.handleImmediateRouteChange()
+        }
         // Re-aquecimento automático com debounce após mudança de rota HAL,
         // conexão/desconexão de microfone ou wake do sistema.
         micManager.onRouteOrWakeChange = { [weak self] in
@@ -849,21 +860,10 @@ final class AppState {
         await recordingController.coolDownAudioCapture()
     }
 
-    /// Agenda re-aquecimento do hot-window com debounce após eventos de rota/wake.
+    /// Agenda re-aquecimento do hot-window com debounce após eventos de rota/wake,
+    /// compartilhando a mesma guarda de elegibilidade de `RecordingController.warmUpAudioCapture()`.
     func scheduleDebouncedWarmUpAudioCapture(delay: Duration? = nil) {
-        guard state == .idle, isModelReady else { return }
-        let captureSystem = UserDefaults.standard.bool(forKey: RecordingAudioCapture.systemAudioEnabledKey)
-        let includeMic = UserDefaults.standard.bool(forKey: RecordingAudioCapture.microphoneWithSystemAudioKey)
-        guard !captureSystem || includeMic else {
-            Task { await audioCapture.coolDown() }
-            return
-        }
-        guard microphoneManager.isPermissionGranted else { return }
-        microphoneManager.refreshDevices()
-        guard let firstCandidate = microphoneManager.recordingCandidateUIDs().first else { return }
-        Task {
-            await audioCapture.scheduleDebouncedWarmUp(deviceUID: firstCandidate, delay: delay)
-        }
+        recordingController.scheduleDebouncedWarmUpAudioCapture(delay: delay)
     }
 
     /// Re-cola ou copia a última transcrição via atalho global (`.repasteLastTranscription`).

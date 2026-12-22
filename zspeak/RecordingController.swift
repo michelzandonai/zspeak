@@ -204,33 +204,87 @@ final class RecordingController {
         }
     }
 
-    /// Reprepara o engine após inicialização/stop mantendo o hot window ativo.
+    /// Resultado da avaliação única de elegibilidade para manter o hot-window em idle.
+    enum HotWindowEligibility: Equatable {
+        /// Microfone elegível para pré-aquecimento (`nil` = padrão do sistema).
+        case warmUp(deviceUID: String?)
+        /// Inelegível (sem mic, bloqueado, fora do padrão ou Bluetooth) — desmontar hot-window.
+        case coolDown
+        /// Ignora sem alterar estado (gravação/processamento ativo ou modelo ainda não pronto).
+        case ignore
+    }
+
+    /// Fonte única de verdade para elegibilidade do hot-window, compartilhada por
+    /// `warmUpAudioCapture()` e `scheduleDebouncedWarmUpAudioCapture()`.
+    func resolveHotWindowEligibility(requireModelReady: Bool = false) -> HotWindowEligibility {
+        guard state == .idle else { return .ignore }
+        if requireModelReady {
+            guard isModelReady else { return .ignore }
+        }
+        guard !includesSystemAudio() || includesMicrophone() else {
+            return .coolDown
+        }
+        guard microphoneManager.isPermissionGranted else {
+            return .coolDown
+        }
+        microphoneManager.refreshDevices()
+        // Mesmo candidato da próxima gravação (respeita bloqueados); lista vazia =
+        // nenhum microfone permitido — desmonta qualquer hot-window ativo.
+        guard let firstCandidate = microphoneManager.recordingCandidateUIDs().first else {
+            return .coolDown
+        }
+        let systemDefault = microphoneManager.systemDefaultUIDProvider()
+        // Evita sequestrar o microfone padrão global do macOS em idle (inclusive
+        // quando o padrão atual está bloqueado — elimina ping-pong de override):
+        // só mantém hot-window quando o candidato já é o padrão atual do sistema.
+        if let firstCandidate {
+            guard let systemDefault, firstCandidate == systemDefault else {
+                return .coolDown
+            }
+        }
+        // Nunca manter hot-window em entrada Bluetooth (preserva A2DP em idle).
+        let resolvedUID = firstCandidate ?? systemDefault
+        if let resolvedUID, microphoneManager.isBluetoothTransportProvider(resolvedUID) {
+            return .coolDown
+        }
+        return .warmUp(deviceUID: firstCandidate)
+    }
+
+    /// Reprepara o engine após inicialização/stop mantendo o hot window ativo quando elegível.
     func warmUpAudioCapture() async {
         sourceSelectionRevision += 1
-        guard state == .idle else { return }
-        guard !includesSystemAudio() || includesMicrophone() else {
-            await audioCapture.coolDown()
+        switch resolveHotWindowEligibility(requireModelReady: false) {
+        case .ignore:
             return
-        }
-        guard microphoneManager.isPermissionGranted else { return }
-        microphoneManager.refreshDevices()
-        // Mesmo candidato da próxima gravação (respeita bloqueados); lista
-        // vazia = nenhum mic permitido — nada a aquecer.
-        guard let firstCandidate = microphoneManager.recordingCandidateUIDs().first else { return }
-        // Evita sequestrar o microfone padrão global do macOS enquanto ocioso:
-        // apenas o microfone já padrão permanece em hot window permanente.
-        // `firstCandidate == nil` representa explicitamente o microfone padrão do sistema.
-        if let firstCandidate,
-           let systemDefault = MicrophoneManager.halDefaultInputUID(),
-           firstCandidate != systemDefault {
+        case .coolDown:
             await audioCapture.coolDown()
+        case .warmUp(let deviceUID):
+            do {
+                try await audioCapture.warmUp(deviceUID: deviceUID)
+            } catch {
+                logger.info("warmUpAudioCapture: falhou (\(error.localizedDescription)) — start() usará cold path")
+            }
+        }
+    }
+
+    /// Agenda re-aquecimento com debounce após eventos de rota/wake usando a mesma
+    /// regra de elegibilidade do `warmUpAudioCapture()`.
+    func scheduleDebouncedWarmUpAudioCapture(delay: Duration? = nil) {
+        switch resolveHotWindowEligibility(requireModelReady: true) {
+        case .ignore:
             return
+        case .coolDown:
+            Task { await audioCapture.coolDown() }
+        case .warmUp(let deviceUID):
+            Task { await audioCapture.scheduleDebouncedWarmUp(deviceUID: deviceUID, delay: delay) }
         }
-        do {
-            try await audioCapture.warmUp(deviceUID: firstCandidate)
-        } catch {
-            logger.info("warmUpAudioCapture: falhou (\(error.localizedDescription)) — start() usará cold path")
-        }
+    }
+
+    /// Desmonta o hot-window imediatamente (antes do debounce de rota) quando o
+    /// microfone padrão muda ou vira Bluetooth, evitando migração do engine ocioso.
+    func handleImmediateRouteChange() {
+        guard !isRecordingOrPreparing else { return }
+        Task { await audioCapture.coolDown() }
     }
 
     func coolDownAudioCapture() async {

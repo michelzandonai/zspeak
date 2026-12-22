@@ -83,6 +83,12 @@ final class MicrophoneManager {
         MicrophoneManager.halDefaultInputUID() ?? AVCaptureDevice.default(for: .audio)?.uniqueID
     }
 
+    /// Seam testável para identificar transporte Bluetooth sem depender do HAL real.
+    @ObservationIgnored
+    var isBluetoothTransportProvider: @Sendable (String) -> Bool = {
+        MicrophoneManager.isBluetoothTransport(deviceUID: $0)
+    }
+
     @ObservationIgnored
     var connectedDevicesProvider: () -> [MicrophoneInfo] = {
         let session = AVCaptureDevice.DiscoverySession(
@@ -131,6 +137,12 @@ final class MicrophoneManager {
     // Swift 6 o deinit de classe @MainActor é não-isolado; o acesso é seguro porque
     // escritas só ocorrem no init/observe* (main actor) e a leitura no deinit só
     // roda quando nenhuma outra referência existe.
+    /// Callback disparado imediatamente (antes do debounce de 400 ms) quando o
+    /// microfone padrão de entrada muda ou passa a ser Bluetooth. Permite
+    /// desmontar o hot-window imediatamente sem migrar o engine ocioso para BT.
+    @ObservationIgnored
+    var onImmediateRouteChange: (@MainActor () -> Void)?
+
     /// Callback disparado com debounce após mudanças de rota HAL, conexão/desconexão
     /// de microfone ou wake do sistema. Permite re-aquecer o hot-window respeitando
     /// bloqueios e preferências atuais.
@@ -140,6 +152,9 @@ final class MicrophoneManager {
     /// Janela de debounce para coalescer rajadas de eventos HAL/AVCapture/wake.
     @ObservationIgnored
     var routeChangeDebounceNanoseconds: UInt64 = 400_000_000
+
+    @ObservationIgnored
+    private var lastObservedDefaultInputUID: String?
 
     @ObservationIgnored
     private nonisolated(unsafe) var routeChangeDebounceTask: Task<Void, Never>?
@@ -174,7 +189,8 @@ final class MicrophoneManager {
             let uidStatus = withUnsafeMutablePointer(to: &uidRef) { ptr in
                 AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, ptr)
             }
-            guard uidStatus == noErr, let cfUID = uidRef?.takeUnretainedValue(),
+            // kAudioDevicePropertyDeviceUID entrega CFString retido (+1); takeRetainedValue evita vazamento.
+            guard uidStatus == noErr, let cfUID = uidRef?.takeRetainedValue(),
                   (cfUID as String) == deviceUID else { continue }
 
             var transport: UInt32 = 0
@@ -303,6 +319,7 @@ final class MicrophoneManager {
         refreshPermissionState()
         refreshDevices()
         if observeSystemEvents {
+            lastObservedDefaultInputUID = systemDefaultUIDProvider()
             observeDeviceChanges()
             observeSystemWake()
             observeAppActivation()
@@ -456,7 +473,18 @@ final class MicrophoneManager {
 
     /// Atualiza a lista de dispositivos e agenda notificação com debounce para
     /// re-aquecer o hot-window após mudanças de rota/configuração/wake.
-    func notifyRouteOrWakeChange() {
+    /// Quando o microfone padrão muda ou vira Bluetooth, dispara `onImmediateRouteChange`
+    /// antes do debounce para desmontar o hot-window imediatamente.
+    func notifyRouteOrWakeChange(defaultInputChanged: Bool = false) {
+        let currentDefaultUID = systemDefaultUIDProvider()
+        let defaultChanged = defaultInputChanged || currentDefaultUID != lastObservedDefaultInputUID
+        lastObservedDefaultInputUID = currentDefaultUID
+        let isBluetoothDefault = currentDefaultUID.map { isBluetoothTransportProvider($0) } ?? false
+
+        if defaultChanged || isBluetoothDefault {
+            onImmediateRouteChange?()
+        }
+
         refreshDevices()
         guard onRouteOrWakeChange != nil else { return }
         routeChangeDebounceTask?.cancel()
@@ -483,8 +511,17 @@ final class MicrophoneManager {
                 mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
+            let isDefaultInputSelector = selector == kAudioHardwarePropertyDefaultInputDevice
             let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                Task { @MainActor in self?.notifyRouteOrWakeChange() }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.notifyRouteOrWakeChange(defaultInputChanged: isDefaultInputSelector)
+                    }
+                } else {
+                    Task { @MainActor in
+                        self?.notifyRouteOrWakeChange(defaultInputChanged: isDefaultInputSelector)
+                    }
+                }
             }
             let status = AudioObjectAddPropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject), &address, .main, listener

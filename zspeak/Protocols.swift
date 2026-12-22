@@ -54,6 +54,9 @@ protocol AudioCapturing: Actor {
     /// fica aberto, mas o buffer principal só recebe áudio após `start`.
     func warmUp(deviceUID: String?) async throws
 
+    /// Agenda pré-aquecimento com debounce para coalescer rajadas de rota/wake.
+    func scheduleDebouncedWarmUp(deviceUID: String?, delay: Duration?) async
+
     /// Fecha o hot window: desliga o engine, apaga o indicador do mic e
     /// limpa o pre-roll. No-op se não estava hot ou se há gravação ativa.
     func coolDown() async
@@ -84,6 +87,10 @@ enum RecordingSourceSwitchError: LocalizedError {
 extension AudioCapturing {
     func switchSource(deviceUID: String?, includesSystemAudio: Bool) async throws {
         throw RecordingSourceSwitchError.unsupported
+    }
+
+    func scheduleDebouncedWarmUp(deviceUID: String?, delay: Duration?) async {
+        try? await warmUp(deviceUID: deviceUID)
     }
 
     func start(

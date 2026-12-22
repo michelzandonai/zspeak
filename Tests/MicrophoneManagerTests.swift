@@ -443,6 +443,8 @@ struct MicrophoneManagerTests {
         defer { isolated.cleanup() }
         let defaults = isolated.defaults
 
+        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == AudioCapture.recommendedBluetoothIdleCooldownSeconds)
+        defaults.set(0.0, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)
         #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 0)
         defaults.set(AudioCapture.recommendedBluetoothIdleCooldownSeconds, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)
         #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 60)
@@ -455,7 +457,8 @@ struct MicrophoneManagerTests {
         let engineSpy = LightweightAudioEngineFactory()
         let capture = AudioCapture(
             engineFactory: { engineSpy.makeEngine() },
-            systemDefaultUIDProvider: { "bluetooth-headset" },
+            systemDefaultUIDProvider: { "usb-headset" },
+            isBluetoothTransportProvider: { _ in false },
             idleCooldownProvider: {
                 cooldownLock.withLock { currentIdleCooldown }
             },
@@ -499,16 +502,25 @@ struct MicrophoneManagerTests {
 
         // 5. Regressão P0: config change durante hot-window cancela rewarmTask pendente
         // para não engolir onHotWindowInvalidated nem reaquecer device obsoleto.
-        try await capture.warmUp()
-        #expect(await capture.isHot == true)
-        let beforeInvalidated = invalidatedCount.current
-        await capture.scheduleDebouncedWarmUp(deviceUID: nil, delay: .milliseconds(5))
-        await capture.simulateConfigurationChange()
+        // Usa instância limpa para não acumular a invalidação da fase 3 no circuit breaker.
+        let phase5Invalidated = AtomicInt()
+        let phase5Capture = AudioCapture(
+            engineFactory: { engineSpy.makeEngine() },
+            systemDefaultUIDProvider: { "usb-headset" },
+            isBluetoothTransportProvider: { _ in false },
+            idleCooldownProvider: { 0 },
+            rewarmDebounce: .milliseconds(30),
+            onHotWindowInvalidated: { phase5Invalidated.increment() }
+        )
+        try await phase5Capture.warmUp()
+        #expect(await phase5Capture.isHot == true)
+        await phase5Capture.scheduleDebouncedWarmUp(deviceUID: nil, delay: .milliseconds(5))
+        await phase5Capture.simulateConfigurationChange()
         try await waitUntil(timeout: .seconds(5), interval: .milliseconds(10)) {
-            invalidatedCount.current == beforeInvalidated + 1
+            phase5Invalidated.current == 1
         }
         try await Task.sleep(for: .milliseconds(60))
-        #expect(await capture.isHot == false)
+        #expect(await phase5Capture.isHot == false)
     }
 }
 
