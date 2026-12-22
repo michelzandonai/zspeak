@@ -797,7 +797,9 @@ final class RemoteBridgeServer {
     private(set) var connectedDevices: [RemoteDeviceInfo] = []
     private(set) var revokedDeviceIDs: Set<String> = []
     private(set) var blockedAttemptsCount: Int = 0
+    /// Vazio até `credentialsLoaded`; o servidor só escuta depois disso.
     private(set) var authToken: String
+    private(set) var credentialsLoaded = false
 
     /// Indica exposição HTTP sem TLS em rede local (Wi-Fi/LAN).
     var isPlaintextLANExposureActive: Bool {
@@ -851,6 +853,7 @@ final class RemoteBridgeServer {
     private let uploadCounter = RemoteConnectionCounter()
     private let securityState: RemoteBridgeSecurityState
     private var deviceTokens: [String: String] = [:]
+    private var credentialsLoadTask: Task<Credentials, Never>?
     var transcribeSamples: @MainActor ([Float], String) async throws -> RemoteTranscriptionOutcome
     var transcribeDeviceSamples: (@MainActor ([Float], String, RemoteRequestDevice) async throws -> RemoteTranscriptionOutcome)?
     var transcribePreviewSamples: (@MainActor ([Float]) async throws -> RemoteTranscriptionOutcome)?
@@ -869,6 +872,7 @@ final class RemoteBridgeServer {
     init(
         userDefaults: UserDefaults = .standard,
         tokenStorage: (any RemoteBridgeTokenStorageProtocol)? = nil,
+        defersCredentialLoading: Bool? = nil,
         deviceSaveMinInterval: TimeInterval = RemoteBridgeServer.defaultDeviceSaveMinIntervalSeconds,
         maxConcurrentConnections: Int = 32,
         maxConcurrentUploads: Int = RemoteBridgeServer.defaultMaxConcurrentUploads,
@@ -919,10 +923,6 @@ final class RemoteBridgeServer {
         let loadedRevoked = Set(userDefaults.stringArray(forKey: DefaultsKey.revokedDeviceIDs) ?? [])
         self.revokedDeviceIDs = loadedRevoked
 
-        let loadedDeviceTokens = resolvedTokenStorage.readDeviceTokens()
-            .filter { !loadedRevoked.contains($0.key) && !$0.value.isEmpty }
-        self.deviceTokens = loadedDeviceTokens
-
         if userDefaults.object(forKey: DefaultsKey.enabled) != nil {
             self.isEnabled = userDefaults.bool(forKey: DefaultsKey.enabled)
         } else {
@@ -947,53 +947,126 @@ final class RemoteBridgeServer {
             self.activePort = Self.defaultPort
         }
 
-        // Migração transparente do token de UserDefaults (texto puro) para o Keychain.
-        let keychainToken = resolvedTokenStorage.readToken()?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let legacyDefaultsToken = userDefaults.string(forKey: DefaultsKey.token)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedToken: String
-        var initialSaveError: String?
-
-        if let existing = keychainToken, !existing.isEmpty {
-            resolvedToken = existing
-            if userDefaults.object(forKey: DefaultsKey.token) != nil {
-                userDefaults.removeObject(forKey: DefaultsKey.token)
-            }
-        } else if let legacy = legacyDefaultsToken, !legacy.isEmpty {
-            resolvedToken = legacy
-            if resolvedTokenStorage.saveToken(legacy) {
-                userDefaults.removeObject(forKey: DefaultsKey.token)
-            } else {
-                initialSaveError = "Não foi possível salvar o token remoto no Keychain durante a migração. A cópia legada foi mantida temporariamente."
-            }
-        } else {
-            let generated = Self.generateToken()
-            if !resolvedTokenStorage.saveToken(generated) {
-                initialSaveError = "Não foi possível salvar o token de acesso no Keychain. O pareamento pode mudar após reiniciar o app."
-            }
-            userDefaults.removeObject(forKey: DefaultsKey.token)
-            resolvedToken = generated
-        }
-        self.authToken = resolvedToken
+        self.authToken = ""
         self.securityState = RemoteBridgeSecurityState(
-            legacyToken: resolvedToken,
-            deviceTokens: loadedDeviceTokens,
+            legacyToken: "",
+            deviceTokens: [:],
             revokedDeviceIDs: loadedRevoked,
             bindScope: resolvedBindScope,
             authRateLimiter: authRateLimiter
         )
 
-        if let initialSaveError {
-            handleTokenSaveFailure(initialSaveError)
+        // O Keychain pode abrir um diálogo de senha e bloquear a thread que o lê.
+        // No app real a leitura fica para o primeiro uso, fora da main thread.
+        if !(defersCredentialLoading ?? (resolvedTokenStorage is KeychainRemoteBridgeTokenStorage)) {
+            ensureCredentialsLoaded()
         }
 
         // Limpa automaticamente entradas fantasma (count == 0) inativas há mais de 24h.
         _ = pruneStaleGhostDevices()
     }
 
+    // MARK: - Credenciais
+
+    private struct Credentials: Sendable {
+        let token: String
+        let deviceTokens: [String: String]
+        let discardsLegacyToken: Bool
+        let saveError: String?
+    }
+
+    /// Carrega os tokens fora da main thread. Chamadas simultâneas compartilham
+    /// a mesma leitura, para o macOS não repetir o pedido de senha.
+    func loadCredentials() async {
+        guard !credentialsLoaded else { return }
+        let task: Task<Credentials, Never>
+        if let credentialsLoadTask {
+            task = credentialsLoadTask
+        } else {
+            let storage = tokenStorage
+            let legacyToken = userDefaults.string(forKey: DefaultsKey.token)
+            task = Task {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        continuation.resume(returning: Self.readCredentials(from: storage, legacyToken: legacyToken))
+                    }
+                }
+            }
+            credentialsLoadTask = task
+        }
+        applyCredentials(await task.value)
+    }
+
+    /// Leitura síncrona para ações explícitas que alteram tokens: gravar sem ter
+    /// lido antes apagaria os dispositivos já pareados.
+    private func ensureCredentialsLoaded() {
+        guard !credentialsLoaded else { return }
+        applyCredentials(Self.readCredentials(
+            from: tokenStorage,
+            legacyToken: userDefaults.string(forKey: DefaultsKey.token)
+        ))
+    }
+
+    /// Lê os tokens e migra o token legado (texto puro no UserDefaults) para o Keychain.
+    nonisolated private static func readCredentials(
+        from storage: any RemoteBridgeTokenStorageProtocol,
+        legacyToken: String?
+    ) -> Credentials {
+        let deviceTokens = storage.readDeviceTokens()
+        let stored = storage.readToken()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !stored.isEmpty {
+            return Credentials(token: stored, deviceTokens: deviceTokens, discardsLegacyToken: true, saveError: nil)
+        }
+        let legacy = legacyToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !legacy.isEmpty {
+            let saved = storage.saveToken(legacy)
+            return Credentials(
+                token: legacy,
+                deviceTokens: deviceTokens,
+                discardsLegacyToken: saved,
+                saveError: saved ? nil : "Não foi possível salvar o token remoto no Keychain durante a migração. A cópia legada foi mantida temporariamente."
+            )
+        }
+        let generated = generateToken()
+        let saved = storage.saveToken(generated)
+        return Credentials(
+            token: generated,
+            deviceTokens: deviceTokens,
+            discardsLegacyToken: true,
+            saveError: saved ? nil : "Não foi possível salvar o token de acesso no Keychain. O pareamento pode mudar após reiniciar o app."
+        )
+    }
+
+    private func applyCredentials(_ credentials: Credentials) {
+        guard !credentialsLoaded else { return }
+        authToken = credentials.token
+        deviceTokens = credentials.deviceTokens.filter { !revokedDeviceIDs.contains($0.key) && !$0.value.isEmpty }
+        if credentials.discardsLegacyToken, userDefaults.object(forKey: DefaultsKey.token) != nil {
+            userDefaults.removeObject(forKey: DefaultsKey.token)
+        }
+        securityState.update(
+            legacyToken: authToken,
+            deviceTokens: deviceTokens,
+            revokedDeviceIDs: revokedDeviceIDs
+        )
+        credentialsLoaded = true
+        credentialsLoadTask = nil
+        if let saveError = credentials.saveError {
+            handleTokenSaveFailure(saveError)
+        }
+    }
+
     // MARK: - Ciclo de vida
 
     func startIfEnabled() {
         guard isEnabled, listener == nil else { return }
+        guard credentialsLoaded else {
+            Task {
+                await loadCredentials()
+                startIfEnabled()
+            }
+            return
+        }
         let configuredPort = userDefaults.integer(forKey: DefaultsKey.port)
         let targetPort = (configuredPort > 0 && configuredPort <= Int(UInt16.max))
             ? UInt16(configuredPort)
@@ -1005,6 +1078,7 @@ final class RemoteBridgeServer {
     /// e aguarda até o socket estar pronto para aceitar conexões.
     @discardableResult
     func startAndWaitUntilReady(port: UInt16? = nil) async throws -> UInt16 {
+        await loadCredentials()
         let targetPort = port ?? activePort
         if listener != nil {
             stop()
@@ -1118,6 +1192,7 @@ final class RemoteBridgeServer {
     }
 
     func regenerateToken(revokeDeviceTokens: Bool = false) {
+        ensureCredentialsLoaded()
         let fresh = Self.generateToken()
         let legacySaved = tokenStorage.saveToken(fresh)
         userDefaults.removeObject(forKey: DefaultsKey.token)
@@ -1145,6 +1220,7 @@ final class RemoteBridgeServer {
     /// Emite um token revogável exclusivo para um dispositivo, preservando compatibilidade com o token legado.
     @discardableResult
     func issueDeviceToken(for deviceId: String) -> String {
+        ensureCredentialsLoaded()
         let sanitizedID = RemoteHeaderSanitizer.sanitize(deviceId, maxLength: 64) ?? deviceId
         let token = Self.generateToken()
         deviceTokens[sanitizedID] = token
@@ -1168,6 +1244,7 @@ final class RemoteBridgeServer {
 
     /// Revoga o token individual de um dispositivo e bloqueia seu `X-Device-Id` mesmo no token legado.
     func revokeDeviceToken(for deviceId: String) {
+        ensureCredentialsLoaded()
         let sanitizedID = RemoteHeaderSanitizer.sanitize(deviceId, maxLength: 64) ?? deviceId
         let hadToken = deviceTokens.removeValue(forKey: sanitizedID) != nil
         revokedDeviceIDs.insert(sanitizedID)
@@ -2040,7 +2117,7 @@ final class RemoteBridgeServer {
 
     // MARK: - Helpers
 
-    private static func generateToken() -> String {
+    nonisolated private static func generateToken() -> String {
         var bytes = [UInt8](repeating: 0, count: 24)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         return Data(bytes)

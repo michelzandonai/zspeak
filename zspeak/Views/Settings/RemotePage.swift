@@ -269,6 +269,8 @@ struct RemotePage: View {
         masked: Bool,
         server: RemoteBridgeServer
     ) -> String? {
+        // Antes de ler o Keychain o token é vazio: não gera QR inválido.
+        guard server.credentialsLoaded else { return nil }
         switch mode {
         case .perDevice:
             guard let activeDeviceID,
@@ -743,6 +745,7 @@ struct RemotePage: View {
                     .help("Gera um novo token legado preservando os tokens individuais por dispositivo")
                     .accessibilityLabel("Gerar novo token de acesso legado")
                 }
+                .disabled(!server.credentialsLoaded)
 
                 LabeledContent("Blindagem ativa") {
                     Text("Tokens individuais revogáveis • Somente áudio → texto • Bearer 192 bits • Anti-força-bruta (429) • Timeout 15s • Máx. 25 MB")
@@ -772,6 +775,7 @@ struct RemotePage: View {
         .zsAppSurface()
         .navigationTitle("Dispositivos")
         .navigationSubtitle("Gerencie celulares pareados e dite direto de qualquer teclado")
+        .task { await server.loadCredentials() }
         .onAppear {
             server.pruneStaleGhostDevices()
             portInput = String(server.activePort)

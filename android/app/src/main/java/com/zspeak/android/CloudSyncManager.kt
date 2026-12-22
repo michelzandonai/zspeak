@@ -33,7 +33,7 @@ class CloudSyncManager(
     private val vocabularyStore: AndroidVocabularyStore,
     private val cloudClient: CloudSyncClientApi = CloudSyncClient(),
     private val remoteApiClient: ZSpeakApiClient = ZSpeakApiClient(),
-    private val appVersionProvider: () -> String = { "1.0.113" },
+    private val appVersionProvider: () -> String = { "1.0.114" },
     private val deviceNameProvider: () -> String = { pairingStore.deviceName },
 ) {
     private val syncLock = Any()

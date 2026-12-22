@@ -177,15 +177,45 @@ struct AudioCaptureDeviceChangeTests {
         await capture.coolDown()
     }
 
-    @Test("HAL parado durante preparo é invalidado e a próxima gravação funciona")
+    @Test("AirPods derrubam o engine antes do primeiro sample: a mesma gravação religa sozinha")
     func configurationChangeBeforeFirstSampleRecovers() async throws {
         let factory = SimulatedCaptureEngineFactory()
         let route = SimulatedInputRoute()
         let capture = makeCapture(factory, route)
+        let firstSample = AtomicInt()
+        try await capture.start(onFirstSample: { firstSample.increment() })
+        let dropped = factory.latest
+        let enginesBefore = factory.count
+        dropped.stop()
+        dropped.notifyConfigurationChange()
+
+        try await waitUntil { factory.count == enginesBefore + 1 && factory.latest.isRunning }
+        #expect(await capture.isCapturing)
+        factory.latest.emit(samples: [0.4])
+        try await waitUntil { firstSample.current == 1 }
+        #expect(await capture.isReceivingAudio())
+        #expect(await capture.stop() == [0.4])
+        await capture.coolDown()
+        #expect(!factory.latest.isRunning)
+    }
+
+    @Test("Microfone instável não religa para sempre e a próxima gravação funciona")
+    func startupRecoveryIsBounded() async throws {
+        let factory = SimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        let capture = makeCapture(factory, route)
         try await capture.start()
+        let enginesBefore = factory.count
+        for attempt in 1...3 {
+            let dropped = factory.latest
+            dropped.stop()
+            dropped.notifyConfigurationChange()
+            try await waitUntil { factory.count == enginesBefore + attempt && factory.latest.isRunning }
+        }
         factory.latest.stop()
         factory.latest.notifyConfigurationChange()
         try await waitUntil { await capture.isCapturing == false }
+        #expect(factory.count == enginesBefore + 3)
         _ = await capture.stop()
 
         try await capture.start()

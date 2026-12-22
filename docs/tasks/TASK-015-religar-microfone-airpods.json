@@ -1,0 +1,33 @@
+{
+  "schema": "energimap-doc/v1",
+  "kind": "task",
+  "id": "TASK-015",
+  "title": "Religar o microfone quando os AirPods derrubam a captura no início",
+  "status": "in_review",
+  "dateCreated": "2026-12-22",
+  "dateModified": "2026-12-22",
+  "owner": "Michel Zandonai",
+  "context": "Usuário relata que, após a atualização 1.0.113, o zspeak trava muito ao iniciar. Com AirPods conectados, a gravação fica em 'preparando' por mais de 2 s e termina em erro.",
+  "rootCause": "Ao abrir o microfone, os AirPods alternam de perfil (48 kHz para 24 kHz). O macOS muda o formato e para o AVAudioEngine antes do primeiro sample. handleConfigurationChange apenas encerrava a captura, e o watchdog esperava 2 s até o erro. Sem hot window em Bluetooth (03dfe0f), toda gravação com AirPods passa pela abertura completa e fica exposta a essa queda.",
+  "evidence": [
+    "Log de 2026-12-22 08:16:21-08:16:22: formato 48000 -> 24000 Hz e 'iounit configuration changed > stopping the engine' cerca de 600 ms após o start",
+    "'iniciou mas não entregou samples em 2000ms' às 08:02:18, 08:02:22, 08:16:24, 08:16:30 e 08:16:34"
+  ],
+  "goal": "A mesma gravação se recupera sozinha quando o macOS derruba o engine antes do primeiro sample.",
+  "acceptance": [
+    "Queda antes do primeiro sample recria o engine e a gravação segue",
+    "No máximo 3 religamentos por gravação",
+    "stop() durante a recuperação não deixa o microfone aberto",
+    "Teste de regressão falha sem a correção"
+  ],
+  "followUps": [
+    "Validar com AirPods reais após instalar a versão",
+    "Carga do modelo no launch: atalho acionado antes do fim responde 'modelo não pronto'"
+  ],
+  "changelog": [
+    {
+      "date": "2026-12-22",
+      "change": "Causa identificada nos logs do macOS e correção implementada em AudioCapture. ADR-005 atualizado. Regressão validada: 112 testes de áudio passam; sem a correção, os 2 novos falham. Falta validar com AirPods reais."
+    }
+  ]
+}
