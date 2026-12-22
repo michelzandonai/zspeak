@@ -2732,7 +2732,7 @@ final class CompanionSessionManager {
     // MARK: - Autenticação & Sincronização Multi-Tenant
 
     func cloudRegister(name: String, email: String, password: String, inviteCode: String? = nil) async throws {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.112"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.113"
         let res = try await cloudSyncClient.register(
             baseURL: cloudAccountStore.baseURL,
             name: name,
@@ -2747,7 +2747,7 @@ final class CompanionSessionManager {
     }
 
     func cloudLogin(email: String, password: String) async throws {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.112"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.113"
         let res = try await cloudSyncClient.login(
             baseURL: cloudAccountStore.baseURL,
             email: email,
