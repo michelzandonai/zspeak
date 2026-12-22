@@ -131,33 +131,38 @@ final class SelectionTranslationCoordinator {
         errorMessage = nil
         resetLookupState(clearCache: true)
 
-        translationTask = Task {
+        translationTask = Task { [weak self, llmManager, selectionReader] in
             await llmManager.setKeepAlive(true)
 
             do {
                 let selection = try await selectionReader.readSelectedText()
-                guard !Task.isCancelled, translationRunID == runID else { return }
+                let tokenLimit: Int
+                do {
+                    guard let self, !Task.isCancelled, self.translationRunID == runID else { return }
 
-                sourceText = selection.text
-                anchorRect = selection.bounds ?? anchorRect
+                    self.sourceText = selection.text
+                    self.anchorRect = selection.bounds ?? self.anchorRect
 
-                if let term = Self.compactLookupTerm(from: selection.text) {
-                    startCompactLookup(
-                        term: term,
-                        selectedText: selection.text,
-                        anchor: selection.bounds,
-                        targetLanguage: targetLanguage,
-                        immediate: true
-                    )
-                    isTranslating = false
-                    translationTask = nil
-                    return
+                    if let term = Self.compactLookupTerm(from: selection.text) {
+                        self.startCompactLookup(
+                            term: term,
+                            selectedText: selection.text,
+                            anchor: selection.bounds,
+                            targetLanguage: targetLanguage,
+                            immediate: true
+                        )
+                        self.isTranslating = false
+                        self.translationTask = nil
+                        return
+                    }
+
+                    tokenLimit = self.maxTokens(for: selection.text)
                 }
 
                 let translated = try await llmManager.translate(
                     text: selection.text,
                     targetLanguage: targetLanguage,
-                    maxTokens: maxTokens(for: selection.text),
+                    maxTokens: tokenLimit,
                     onPartial: { [weak self] partial in
                         Task { @MainActor in
                             // Confere o runID, não Task.isCancelled: este hop é uma
@@ -169,22 +174,22 @@ final class SelectionTranslationCoordinator {
                     }
                 )
 
-                guard !Task.isCancelled, translationRunID == runID else { return }
+                guard let self, !Task.isCancelled, self.translationRunID == runID else { return }
 
                 let trimmed = translated.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
-                    translatedText = nil
-                    errorMessage = "Tradução vazia."
+                    self.translatedText = nil
+                    self.errorMessage = "Tradução vazia."
                 } else {
-                    translatedText = trimmed
+                    self.translatedText = trimmed
                     selectionTranslationLogger.info("Seleção traduzida: \(selection.text.count) -> \(trimmed.count) chars")
                 }
             } catch is CancellationError {
                 selectionTranslationLogger.debug("Tradução de seleção cancelada")
             } catch {
-                guard !Task.isCancelled, translationRunID == runID else { return }
-                translatedText = nil
-                errorMessage = error.localizedDescription
+                guard let self, !Task.isCancelled, self.translationRunID == runID else { return }
+                self.translatedText = nil
+                self.errorMessage = error.localizedDescription
                 selectionTranslationLogger.error("Tradução de seleção falhou: \(error.localizedDescription)")
             }
 
@@ -192,10 +197,10 @@ final class SelectionTranslationCoordinator {
             // parcial ainda na fila do MainActor falha no guard de runID e não
             // sobrescreve a tradução completa. Só mexe no estado se este run
             // ainda é o corrente (um translateSelection novo pode ter assumido).
-            if translationRunID == runID {
-                isTranslating = false
-                translationTask = nil
-                translationRunID = nil
+            if let self, self.translationRunID == runID {
+                self.isTranslating = false
+                self.translationTask = nil
+                self.translationRunID = nil
             }
         }
     }

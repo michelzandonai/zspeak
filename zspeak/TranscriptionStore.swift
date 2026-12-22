@@ -697,7 +697,7 @@ final class TranscriptionStore {
             tracker.beginRemovals(removalNames)
         }
 
-        persistQueue.async {
+        persistQueue.async { [weak self] in
             defer {
                 if !removalNames.isEmpty {
                     tracker.endRemovals(removalNames)

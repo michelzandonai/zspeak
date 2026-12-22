@@ -55,7 +55,7 @@ struct SelectedTextReader: SelectedTextReading {
 
     static func axElement(from value: CFTypeRef?) -> AXUIElement? {
         guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return unsafeBitCast(value, to: AXUIElement.self)
+        return unsafeDowncast(value, to: AXUIElement.self)
     }
 
     func readSelectedText(
@@ -157,7 +157,7 @@ struct SelectedTextReader: SelectedTextReading {
             return nil
         }
 
-        let rangeAXValue = unsafeBitCast(rangeValue, to: AXValue.self)
+        let rangeAXValue = unsafeDowncast(rangeValue, to: AXValue.self)
         guard
               AXValueGetType(rangeAXValue) == .cfRange
         else {
@@ -186,7 +186,7 @@ struct SelectedTextReader: SelectedTextReading {
             return nil
         }
 
-        let boundsAXValue = unsafeBitCast(boundsValue, to: AXValue.self)
+        let boundsAXValue = unsafeDowncast(boundsValue, to: AXValue.self)
         guard
               AXValueGetType(boundsAXValue) == .cgRect
         else {
