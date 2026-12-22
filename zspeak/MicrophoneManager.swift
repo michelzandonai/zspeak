@@ -65,6 +65,9 @@ final class MicrophoneManager {
     }
     var activeMicrophoneID: String?
     var permissionState: MicrophonePermissionState
+    /// Injetável: a permissão real depende do processo que roda os testes.
+    @ObservationIgnored
+    var authorizationStatusProvider: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .audio) }
     private let skipBundlePermissionCheck: Bool
     /// Injetável para testes isolarem persistência (evita corrida entre testes
     /// paralelos escrevendo no `.standard` e vazamento para o app real).
@@ -389,7 +392,7 @@ final class MicrophoneManager {
 
     func refreshPermissionState() {
         permissionState = MicrophonePermissionState(
-            status: AVCaptureDevice.authorizationStatus(for: .audio),
+            status: authorizationStatusProvider(),
             hasUsageDescription: hasMicrophoneUsageDescription
         )
     }

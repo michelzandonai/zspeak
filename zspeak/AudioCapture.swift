@@ -403,6 +403,9 @@ actor AudioCapture {
     /// Enquanto `now() < autoRewarmBlockedUntil`, rewarms automáticos ficam bloqueados.
     private var autoRewarmBlockedUntil: CFAbsoluteTime?
     private var engineGeneration = UUID()
+    /// Religamentos feitos na sessão atual antes do primeiro sample.
+    private var startupRecoveryAttempts = 0
+    private static let maxStartupRecoveryAttempts = 3
     private let samplesBuffer = SynchronizedBuffer()
     /// Ring buffer alimentado pelo tap enquanto o engine está aberto em hot window.
     /// Seu conteúdo é prefixado ao início de cada gravação para eliminar perda do
@@ -802,7 +805,11 @@ actor AudioCapture {
                 logger.info("start: fast path hot window \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - callTime) * 1000), privacy: .public)ms preRollSamples=\(hotPreRoll.count, privacy: .public)")
             } else {
                 isRecordingToMain.set(true)
+                startupRecoveryAttempts = 0
                 replaceEngine()
+                // Antes do start: a troca de perfil Bluetooth pode derrubar o
+                // engine enquanto `engine.start()` ainda está abrindo o HAL.
+                observeConfigurationChanges()
                 do {
                     try await startEngine(deviceUID: deviceUID, baseMeta: baseMeta)
                 } catch is CancellationError {
@@ -820,6 +827,7 @@ actor AudioCapture {
                     streamResampler.reset()
                     try await Task.sleep(nanoseconds: 250_000_000)
                     replaceEngine()
+                    observeConfigurationChanges()
                     try await startEngine(deviceUID: deviceUID, baseMeta: baseMeta)
                 }
                 let tEngineStart = engineStartTimestamp ?? CFAbsoluteTimeGetCurrent()
@@ -834,13 +842,6 @@ actor AudioCapture {
             liveSampleEmitter.deactivate()
             restoreSystemDefaultInput()
             throw error
-        }
-
-        // Se veio do cold path, precisa instalar observer agora; o warmUp já o
-        // instalou (vinculado ao engine atual), então no fast path é no-op
-        // evitando remover/reinstalar.
-        if !canReusePrewarm {
-            observeConfigurationChanges()
         }
 
         isRunning = true
@@ -1008,7 +1009,13 @@ actor AudioCapture {
 
         // NB: engine já foi recriado pelo chamador (`start()`), garantindo que
         // nasça alinhado com o default do HAL recém-trocado.
+        currentResolvedDeviceUID = deviceUID ?? systemDefaultUIDProvider()
+        try openEngine(baseMeta: baseMeta)
+    }
 
+    /// Instala o tap e abre o engine no default atual do HAL. Síncrono: sem
+    /// suspensão, um `stop()` concorrente não pode deixar o microfone aberto.
+    private func openEngine(baseMeta: [String: String]) throws {
         engine.removeInputTap()
         applyVoiceProcessingIfRequested()
 
@@ -1028,7 +1035,6 @@ actor AudioCapture {
         PerfSignposter.end(iPrep, metadata: baseMeta)
 
         let iStart = PerfSignposter.begin(.engineStart, metadata: baseMeta)
-        currentResolvedDeviceUID = deviceUID ?? systemDefaultUIDProvider()
         try engine.start()
         PerfSignposter.end(iStart, metadata: baseMeta)
         engineStartTimestamp = now()
@@ -1370,6 +1376,9 @@ actor AudioCapture {
 
         guard isRunning else { return }
 
+        // `start()` ainda está abrindo o engine (troca de default ou retry).
+        guard engineStartTimestamp != nil else { return }
+
         // Ignorar mudanças ocorridas durante estabilização do engine (antes do
         // primeiro sample chegar no tap). Nesse intervalo o HAL ainda está
         // negociando formato com o device recém-selecionado e dispara
@@ -1383,6 +1392,15 @@ actor AudioCapture {
             return
         }
 
+        // Engine derrubado antes do primeiro sample (AirPods alternando entre
+        // música e chamada mudam o formato no meio da abertura). Sem religar, o
+        // usuário espera o watchdog inteiro e recebe erro.
+        if firstSampleTimestamp == nil, recoverStartup() { return }
+
+        endInterruptedCapture()
+    }
+
+    private func endInterruptedCapture() {
         engine.stop()
         engine.removeInputTap()
         isRunning = false
@@ -1395,6 +1413,45 @@ actor AudioCapture {
             hotWindowResolvedDeviceUID = nil
             preRollBuffer.clear()
         }
+    }
+
+    /// Reabre a captura com engine novo, no formato atual do HAL. Limitado por
+    /// sessão para não entrar em loop com um device instável; esgotado o limite,
+    /// o watchdog do controller segue para o próximo microfone.
+    /// Só religa no mesmo microfone: se o padrão mudou (AirPods desconectados),
+    /// quem escolhe o próximo é o controller, que respeita os bloqueados.
+    private func recoverStartup() -> Bool {
+        guard startupRecoveryAttempts < Self.maxStartupRecoveryAttempts,
+              systemDefaultUIDProvider() == currentResolvedDeviceUID else { return false }
+        startupRecoveryAttempts += 1
+        engine.stop()
+        engine.removeInputTap()
+        streamResampler.reset()
+        firstSampleScheduled.reset()
+        firstResampleLogged.reset()
+        replaceEngine()
+        observeConfigurationChanges()
+        do {
+            try openEngine(baseMeta: ["path": "startup_recovery"])
+            logger.notice("recoverStartup: microfone religado (tentativa \(self.startupRecoveryAttempts, privacy: .public))")
+            return true
+        } catch {
+            logger.error("recoverStartup: falhou (\(String(describing: error), privacy: .private))")
+            guard startupRecoveryAttempts < Self.maxStartupRecoveryAttempts else { return false }
+            // O HAL ainda está renegociando o formato: mesma espera do `start()`.
+            let generation = engineGeneration
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                await self?.retryStartupRecovery(generation: generation)
+            }
+            return true
+        }
+    }
+
+    private func retryStartupRecovery(generation: UUID) {
+        guard generation == engineGeneration, isRunning, isRecordingToMain.current,
+              !isHotWindowActive, firstSampleTimestamp == nil, !engine.isRunning else { return }
+        if !recoverStartup() { endInterruptedCapture() }
     }
 
     /// Exposto para testes — simula uma mudança de configuração do engine

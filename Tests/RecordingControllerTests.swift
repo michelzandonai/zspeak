@@ -37,6 +37,7 @@ struct RecordingControllerTests {
             defaults: isolated.defaults,
             observeSystemEvents: false
         )
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
         microphoneManager.systemDefaultUIDProvider = { "builtin-mic" }
         microphoneManager.isBluetoothTransportProvider = { _ in false }
@@ -72,6 +73,7 @@ struct RecordingControllerTests {
         let transcriber = LiveFakeTranscriber()
         let textInserter = RecordingTextInserterSpy()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(
@@ -110,6 +112,7 @@ struct RecordingControllerTests {
         let transcriber = ClosingOrderTranscriber(session: session)
         let textInserter = RecordingTextInserterSpy()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
         let controller = RecordingController(
             audioCapture: LiveFakeAudioCapture(), transcriber: transcriber,
@@ -137,6 +140,7 @@ struct RecordingControllerTests {
         let transcriber = LiveFakeTranscriber()
         let textInserter = FakeRecordingTextInserter()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(
@@ -178,6 +182,7 @@ struct RecordingControllerTests {
         let transcriber = LiveFakeTranscriber()
         let textInserter = RecordingTextInserterSpy()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(
@@ -224,6 +229,7 @@ struct RecordingControllerTests {
 
         let audioCapture = ZombieThenGoodAudioCapture()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
         microphoneManager.useSystemDefault = false
         microphoneManager.systemDefaultUIDProvider = { "mic-default" }
@@ -267,6 +273,7 @@ struct RecordingControllerTests {
         let defaults = isolated.defaults
 
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
         microphoneManager.useSystemDefault = true
         microphoneManager.systemDefaultUIDProvider = { "mic-A" }
@@ -301,6 +308,7 @@ struct RecordingControllerTests {
         defer { isolated.cleanup() }
         let defaults = isolated.defaults
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         let audioCapture = InterruptibleAudioCapture()
         let controller = RecordingController(
             audioCapture: audioCapture,
@@ -333,6 +341,7 @@ struct RecordingControllerTests {
         let defaults = isolated.defaults
         defaults.set(["airpods-pro-3", "macbook"], forKey: "microphonePriorityOrder")
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.useSystemDefault = false
         microphoneManager.systemDefaultUIDProvider = { "macbook" }
         microphoneManager.microphones = [
@@ -364,6 +373,7 @@ struct RecordingControllerTests {
         defer { isolated.cleanup() }
         let defaults = isolated.defaults
         let manager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        manager.authorizationStatusProvider = { .denied }
         manager.permissionState = .denied
         manager.connectedDevicesProvider = { [] }
         manager.systemDefaultUIDProvider = { nil }
@@ -395,6 +405,7 @@ struct RecordingControllerTests {
         defer { isolated.cleanup() }
         let defaults = isolated.defaults
         let manager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        manager.authorizationStatusProvider = { .authorized }
         let capture = ControlledSourceSwitchCapture()
         var system = true
         let controller = RecordingController(
@@ -436,6 +447,7 @@ struct RecordingControllerTests {
     @Test("Troca aguarda Bluetooth abrir, mas encerra se a nova fonte continuar sem áudio", arguments: [true, false])
     func sourceSwitchAllowsMicrophoneStartup(receivesAudio: Bool) async throws {
         let manager = MicrophoneManager(skipBundlePermissionCheck: true)
+        manager.authorizationStatusProvider = { .authorized }
         let capture = ControlledSourceSwitchCapture()
         let controller = RecordingController(
             audioCapture: capture, transcriber: LiveFakeTranscriber(),
@@ -468,6 +480,7 @@ struct RecordingControllerTests {
     @Test("Atalho ocioso alterna somente a preferência sem começar gravação")
     func idleShortcutOnlySelectsSource() async throws {
         let manager = MicrophoneManager(skipBundlePermissionCheck: true)
+        manager.authorizationStatusProvider = { .authorized }
         let capture = ControlledSourceSwitchCapture()
         var system = true
         let controller = RecordingController(
@@ -491,6 +504,7 @@ struct RecordingControllerTests {
         defer { isolated.cleanup() }
         let defaults = isolated.defaults
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.useSystemDefault = false
         microphoneManager.connectedDevicesProvider = {
             [MicrophoneInfo(id: "mic-one", name: "Microfone", isConnected: true)]
@@ -518,6 +532,7 @@ struct RecordingControllerTests {
         let transcriber = SampleCountSpyTranscriber()
         let textInserter = RecordingTextInserterSpy()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(
@@ -553,6 +568,7 @@ struct RecordingControllerTests {
 
         let textInserter = RecordingTextInserterSpy()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(
@@ -586,6 +602,7 @@ struct RecordingControllerTests {
         defaults.set("instant", forKey: TextInserter.pasteModeKey)
         let inserter = RecordingTextInserterSpy()
         let microphone = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphone.authorizationStatusProvider = { .authorized }
         microphone.permissionState = .authorized
         let controller = RecordingController(
             audioCapture: LiveFakeAudioCapture(), transcriber: LiveFakeTranscriber(),
@@ -637,6 +654,7 @@ struct RecordingControllerTests {
 
         let textInserter = RecordingTextInserterSpy()
         let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults)
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(
@@ -680,6 +698,7 @@ struct RecordingControllerTests {
             defaults: defaults,
             observeSystemEvents: false
         )
+        microphoneManager.authorizationStatusProvider = { .authorized }
         microphoneManager.permissionState = .authorized
 
         let controller = RecordingController(

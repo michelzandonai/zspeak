@@ -1,0 +1,33 @@
+{
+  "schema": "energimap-doc/v1",
+  "kind": "task",
+  "id": "TASK-016",
+  "title": "Abrir o app sem esperar a senha do Keychain",
+  "status": "in_review",
+  "dateCreated": "2026-12-22",
+  "dateModified": "2026-12-22",
+  "owner": "Michel Zandonai",
+  "context": "Após instalar a 1.0.114, o zspeak ficou parado na abertura, sem ícone nem modelo carregado, até o usuário responder ao pedido de senha do macOS.",
+  "rootCause": "RemoteBridgeServer.init lia o Keychain na main thread durante ZSpeakApp.init, mesmo com o acesso remoto desligado. CloudSyncManager.init fazia o mesmo com conta conectada. Após trocar o binário, o macOS pode exigir a senha e SecItemCopyMatching bloqueia até a resposta.",
+  "evidence": [
+    "sample do processo em 2026-12-22 10:07: main thread presa em KeychainRemoteBridgeTokenStorage.readToken > SecItemCopyMatching",
+    "SecurityAgent iniciado 2 s após a abertura do app"
+  ],
+  "goal": "O app abre e transcreve sem depender do Keychain.",
+  "acceptance": [
+    "Abertura não lê o Keychain na main thread",
+    "Com acesso remoto desligado e sem conta, nenhuma leitura ocorre",
+    "Servidor remoto só escuta com o token carregado",
+    "Parear antes da leitura não apaga dispositivos já pareados",
+    "Testes falham com a leitura na abertura"
+  ],
+  "relatedChanges": [
+    "RecordingControllerTests não depende mais da permissão real de microfone do processo de teste (16 falhas locais corrigidas)"
+  ],
+  "changelog": [
+    {
+      "date": "2026-12-22",
+      "change": "Leitura adiada e assíncrona no Remote Bridge e no Cloud Sync; tela Dispositivos aguarda o token. Regressão validada com e sem a correção."
+    }
+  ]
+}

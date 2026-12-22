@@ -49,6 +49,11 @@ struct AccountPage: View {
 
             if cloudSync.isAuthenticated, let user = cloudSync.user {
                 authenticatedSections(user: user)
+            } else if cloudSync.user != nil, !cloudSync.isTokenLoaded {
+                Section {
+                    Label("Aguardando o macOS liberar o acesso às Chaves…", systemImage: "key.fill")
+                        .font(.callout)
+                }
             } else {
                 unauthenticatedSections
             }
@@ -57,7 +62,7 @@ struct AccountPage: View {
         .zsAppSurface()
         .navigationTitle("Conta e Nuvem")
         .navigationSubtitle("Vocabulário, histórico e prompts sincronizados com segurança")
-        .task {
+        .task(id: cloudSync.isTokenLoaded) {
             if cloudSync.isAuthenticated {
                 await cloudSync.refreshSessions()
             } else {

@@ -269,6 +269,8 @@ struct RemotePage: View {
         masked: Bool,
         server: RemoteBridgeServer
     ) -> String? {
+        // Antes de ler o Keychain o token é vazio: não gera QR inválido.
+        guard server.credentialsLoaded else { return nil }
         switch mode {
         case .perDevice:
             guard let activeDeviceID,
@@ -302,6 +304,8 @@ struct RemotePage: View {
     /// ou emitindo um novo quando ainda estiver no token compartilhado legado).
     @discardableResult
     static func ensureDeviceToken(for deviceID: String, on server: RemoteBridgeServer) -> String {
+        // Sem isto, um aparelho já pareado receberia token novo e perderia o acesso.
+        server.ensureCredentialsLoaded()
         if let existing = server.deviceToken(for: deviceID) {
             return existing
         }
@@ -332,7 +336,7 @@ struct RemotePage: View {
             if let tokenError = server.tokenPersistenceError {
                 Section {
                     ZSStatusBanner(
-                        title: "Falha ao persistir token de acesso",
+                        title: "Falha no token de acesso",
                         subtitle: tokenError,
                         systemImage: "key.slash.fill",
                         tone: .danger,
@@ -400,6 +404,7 @@ struct RemotePage: View {
                                 Image(systemName: "qrcode")
                             }
                             .buttonStyle(.borderless)
+                            .disabled(!server.credentialsLoaded)
                             .help(
                                 tokenKind == .dedicated
                                     ? "Exibir QR individual deste dispositivo"
@@ -417,6 +422,7 @@ struct RemotePage: View {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
+                            .disabled(!server.credentialsLoaded)
                             .help("Remover dispositivo e revogar acesso")
                             .accessibilityLabel("Remover e revogar dispositivo \(device.name)")
                         }
@@ -566,6 +572,7 @@ struct RemotePage: View {
                         .controlSize(.small)
                         .accessibilityLabel("Gerar QR com token individual para novo dispositivo")
                     }
+                    .disabled(!server.credentialsLoaded)
 
                     if let activeID = activeValidPairingDeviceID,
                        let currentURL = pairingURL,
@@ -743,6 +750,7 @@ struct RemotePage: View {
                     .help("Gera um novo token legado preservando os tokens individuais por dispositivo")
                     .accessibilityLabel("Gerar novo token de acesso legado")
                 }
+                .disabled(!server.credentialsLoaded)
 
                 LabeledContent("Blindagem ativa") {
                     Text("Tokens individuais revogáveis • Somente áudio → texto • Bearer 192 bits • Anti-força-bruta (429) • Timeout 15s • Máx. 25 MB")
@@ -772,6 +780,10 @@ struct RemotePage: View {
         .zsAppSurface()
         .navigationTitle("Dispositivos")
         .navigationSubtitle("Gerencie celulares pareados e dite direto de qualquer teclado")
+        .task {
+            await server.loadCredentials()
+            if server.credentialsLoaded { server.startIfEnabled() }
+        }
         .onAppear {
             server.pruneStaleGhostDevices()
             portInput = String(server.activePort)

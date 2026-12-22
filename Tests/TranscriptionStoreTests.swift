@@ -373,7 +373,7 @@ struct TranscriptionStoreTests {
     }
 
     @Test("retenção apaga os WAVs dos registros descartados")
-    func testRetentionDeletesPrunedWAVs() throws {
+    func testRetentionDeletesPrunedWAVs() async throws {
         let tmpDir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let isolated = makeDefaults(limit: 1)
@@ -391,7 +391,8 @@ struct TranscriptionStoreTests {
         _ = store.audioURL(for: newRecord)
 
         #expect(store.records.count == 1)
-        #expect(!FileManager.default.fileExists(atPath: oldURL.path))
+        // A remoção do WAV roda na fila de persistência, em segundo plano.
+        try await waitUntil(interval: .milliseconds(5)) { !FileManager.default.fileExists(atPath: oldURL.path) }
     }
 
     @Test("limite 0 significa ilimitado")

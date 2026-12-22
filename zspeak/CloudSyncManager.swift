@@ -34,8 +34,11 @@ final class CloudSyncManager {
     var errorMessage: String?
     var registrationMode: String?
 
+    /// Espelha `accountStore.isTokenLoaded` para a UI reagir ao fim da leitura.
+    private(set) var isTokenLoaded = false
+
     var isAuthenticated: Bool {
-        user != nil && !isSessionExpired && (accountStore.token?.isEmpty == false)
+        user != nil && isTokenLoaded && !isSessionExpired && (accountStore.token?.isEmpty == false)
     }
 
     var baseURL: String {
@@ -117,7 +120,8 @@ final class CloudSyncManager {
         }
         self.user = accountStore.currentUser
         self.lastSyncAt = accountStore.lastSyncAt
-        self.isSessionExpired = (self.user != nil) && (accountStore.token?.isEmpty != false)
+        self.isTokenLoaded = accountStore.isTokenLoaded
+        self.isSessionExpired = isTokenLoaded && (self.user != nil) && (accountStore.token?.isEmpty != false)
         self.lastObservedPreferencesValues = currentPreferencesValues()
         self.loadSyncedManifest()
 
@@ -185,11 +189,29 @@ final class CloudSyncManager {
             self?.handleStoreMutation()
         }
 
-        if isAuthenticated {
-            startPeriodicPullIfNeeded()
+        guard user != nil else { return }
+        if isTokenLoaded {
+            startBackgroundSyncIfAuthenticated()
+        } else {
             Task { @MainActor [weak self] in
-                await self?.syncNow(userInitiated: false)
+                await self?.accountStore.loadToken()
+                self?.finishTokenLoading()
             }
+        }
+    }
+
+    private func finishTokenLoading() {
+        guard !isTokenLoaded else { return }
+        isTokenLoaded = true
+        isSessionExpired = user != nil && accountStore.token?.isEmpty != false
+        startBackgroundSyncIfAuthenticated()
+    }
+
+    private func startBackgroundSyncIfAuthenticated() {
+        guard isAuthenticated else { return }
+        startPeriodicPullIfNeeded()
+        Task { @MainActor [weak self] in
+            await self?.syncNow(userInitiated: false)
         }
     }
 
@@ -987,6 +1009,7 @@ final class CloudSyncManager {
             }
         }
         accountStore.saveAuthSession(token: token, user: newUser)
+        isTokenLoaded = true
         self.user = newUser
         self.isSessionExpired = false
         self.consecutiveSyncFailures = 0

@@ -132,6 +132,11 @@ final class MacCloudAccountStore: @unchecked Sendable {
     private let userDefaults: UserDefaults
     private let tokenStorage: any MacCloudTokenStorageProtocol
     private let lock = NSLock()
+    /// O Keychain pode abrir um diálogo de senha: o app lê o token uma única vez,
+    /// fora da main thread, e usa este cache. Sem adiamento, lê direto do storage.
+    private let defersTokenRead: Bool
+    private var cachedToken: String?
+    private var tokenLoaded: Bool
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -142,16 +147,22 @@ final class MacCloudAccountStore: @unchecked Sendable {
 
     init(
         userDefaults: UserDefaults = .standard,
-        tokenStorage: (any MacCloudTokenStorageProtocol)? = nil
+        tokenStorage: (any MacCloudTokenStorageProtocol)? = nil,
+        defersTokenRead: Bool? = nil
     ) {
         self.userDefaults = userDefaults
+        let resolvedStorage: any MacCloudTokenStorageProtocol
         if let tokenStorage {
-            self.tokenStorage = tokenStorage
+            resolvedStorage = tokenStorage
         } else if userDefaults === UserDefaults.standard && !RemoteBridgeServer.isRunningUnderUnitTests {
-            self.tokenStorage = KeychainMacCloudTokenStorage()
+            resolvedStorage = KeychainMacCloudTokenStorage()
         } else {
-            self.tokenStorage = InMemoryMacCloudTokenStorage()
+            resolvedStorage = InMemoryMacCloudTokenStorage()
         }
+        self.tokenStorage = resolvedStorage
+        let defers = defersTokenRead ?? (resolvedStorage is KeychainMacCloudTokenStorage)
+        self.defersTokenRead = defers
+        self.tokenLoaded = !defers
     }
 
     var baseURL: String {
@@ -172,8 +183,38 @@ final class MacCloudAccountStore: @unchecked Sendable {
         }
     }
 
+    /// `nil` enquanto `isTokenLoaded` for falso; nunca bloqueia esperando o Keychain.
     var token: String? {
-        tokenStorage.readToken()
+        guard defersTokenRead else { return tokenStorage.readToken() }
+        return lock.withLock { cachedToken }
+    }
+
+    var isTokenLoaded: Bool {
+        lock.withLock { tokenLoaded }
+    }
+
+    /// Lê o token fora da main thread. Um login feito durante a espera prevalece.
+    func loadToken() async {
+        guard !isTokenLoaded else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let stored = tokenStorage.readToken()
+                lock.withLock {
+                    if !tokenLoaded {
+                        cachedToken = stored
+                        tokenLoaded = true
+                    }
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    private func cacheToken(_ token: String?) {
+        lock.withLock {
+            cachedToken = token
+            tokenLoaded = true
+        }
     }
 
     var currentUser: MacCloudUserProfile? {
@@ -285,12 +326,14 @@ final class MacCloudAccountStore: @unchecked Sendable {
     }
 
     func saveAuthSession(token: String, user: MacCloudUserProfile) {
+        cacheToken(token)
         tokenStorage.saveToken(token)
         currentUser = user
     }
 
     /// Remove apenas o token expirado do Keychain (usado em 401 sem apagar dados nem watermarks locais).
     func clearTokenOnly() {
+        cacheToken(nil)
         tokenStorage.clearToken()
     }
 
@@ -303,6 +346,7 @@ final class MacCloudAccountStore: @unchecked Sendable {
     }
 
     func clearSession() {
+        cacheToken(nil)
         tokenStorage.clearToken()
         currentUser = nil
         lastSyncAt = nil
