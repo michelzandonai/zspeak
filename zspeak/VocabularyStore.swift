@@ -18,14 +18,28 @@ enum VocabularyBiasingProfile {
     static let minTermLength = 3
     /// Margem temporal reduzida ao redor da palavra TDT (antes era o default 0.5s do FluidAudio).
     static let marginSeconds: Double = 0.12
+    /// Peso conservador de context biasing calibrado em A/B real PT-BR (`parakeet-ultra` + `parakeet-ctc-110m`).
+    /// Corrige `'pool request'` → `'pull request'` (gap acústico +0.13) e compostos técnicos
+    /// (`'Clobe Code'` → `'Claude Code'`, `'Pulo Request'` → `'pull request'`) mantendo folga
+    /// abaixo do limiar de falsos positivos PT-BR (`cbw >= 0.75`).
+    static let cbw: Float = 0.50
+    /// Atenuação cúbica do `cbw` para termos curtos (`< 5` tokens CTC, FluidAudio #702):
+    /// reduz drasticamente o bônus em palavras curtas (ex.: `main`, `cache`, `Codex`)
+    /// para evitar falsos positivos em PT-BR sem perder o ganho em termos longos/compostos.
+    static let shortTermCbwTaperPivot: Int = 5
+    static let shortTermCbwTaperExponent: Float = 3.0
     static let thresholds = VocabularyBoostingSession.Thresholds(
-        cbw: 0,
+        cbw: cbw,
         minSimilarity: minSimilarity,
         marginSeconds: marginSeconds
     )
     // Em listas curtas, o resgate puramente acústico pode inserir um termo
     // sem candidato semelhante no texto, mesmo com os limiares conservadores.
-    static let rescorerConfig = VocabularyRescorer.Config(spotterRescueEnabled: false)
+    static let rescorerConfig = VocabularyRescorer.Config(
+        shortTermCbwTaperPivot: shortTermCbwTaperPivot,
+        shortTermCbwTaperExponent: shortTermCbwTaperExponent,
+        spotterRescueEnabled: false
+    )
 
     /// Calcula o `minSimilarity` individual do termo no `CustomVocabularyTerm`.
     /// Termos curtos ou próximos de palavras comuns em PT-BR exigem similaridade
