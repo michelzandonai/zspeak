@@ -331,7 +331,6 @@ final class AppState {
         self.recordingController.shouldRunLivePreview = { [weak self] in
             TrayLivePreview.isEnabled()
                 || (self?.promptModeManager?.isEnabled == true)
-                || UserDefaults.standard.bool(forKey: "overlayResultExpanded")
         }
         self.recordingController.autoPolishTranscription = { [weak self] text, duration, recordID, targetAppName in
             guard let self else { return nil }

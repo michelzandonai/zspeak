@@ -347,10 +347,13 @@ actor AudioCapture {
     private static let liveChunkSampleCount = targetSampleRate / 4
 
     /// Chave em UserDefaults para cool-down automático do hot-window por inatividade
-    /// (em segundos). Quando ausente, usa `recommendedBluetoothIdleCooldownSeconds` (60 s);
-    /// `0` salvo explicitamente mantém o hot-window sempre pronto em microfones com fio/embutidos.
+    /// (em segundos). Quando ausente, usa `defaultNonBluetoothIdleCooldownSeconds` (`0` =
+    /// sempre pronto em microfones com fio/embutidos). Dispositivos Bluetooth nunca
+    /// mantêm hot-window (proteção A2DP sempre ativa).
     static let hotWindowIdleCooldownSecondsKey = "hotWindowIdleCooldownSeconds"
-    /// Valor padrão e recomendado para liberar o microfone após inatividade.
+    /// Valor padrão para microfones não-Bluetooth (embutidos/USB): sempre pronto (~0 ms).
+    static let defaultNonBluetoothIdleCooldownSeconds: TimeInterval = 0
+    /// Valor recomendado para presets de UI quando o usuário quer liberar o microfone após inatividade.
     static let recommendedBluetoothIdleCooldownSeconds: TimeInterval = 60
     /// Teto automático de cool-down quando um `warmUp` direto sobrescreveu o
     /// microfone padrão global do macOS e o usuário deixou o cool-down em `0`.
@@ -375,7 +378,7 @@ actor AudioCapture {
 
     static func idleCooldownSeconds(defaults: UserDefaults = .standard) -> TimeInterval {
         guard defaults.object(forKey: hotWindowIdleCooldownSecondsKey) != nil else {
-            return recommendedBluetoothIdleCooldownSeconds
+            return defaultNonBluetoothIdleCooldownSeconds
         }
         let raw = defaults.double(forKey: hotWindowIdleCooldownSecondsKey)
         guard raw.isFinite, raw > 0 else { return 0 }

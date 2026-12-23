@@ -46,7 +46,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     public AppController()
     {
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.114";
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.115";
         _cloudAccountStore = new CloudAccountStore(tokenStorage: new DpapiCloudTokenStorage());
         _cloudClient = new CloudSyncClient(appVersion: version);
         _cloudSync = new CloudSyncManager(
@@ -142,7 +142,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         ? $"{item.CreatedAt.LocalDateTime:dd/MM/yyyy · HH:mm} · {item.AudioSeconds:F1}s de áudio · RTF {item.RealTimeFactor:F2}"
         : string.Empty;
     public string MicrophoneSummary => SelectedMicrophone?.Name ?? "Não encontrado";
-    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.114"}";
+    public string VersionText => $"Versão {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.115"}";
     public string HistoryRetentionSummary => $"{_settings.HistoryRetentionLimit:N0} textos · {_settings.AudioRetentionLimit:N0} áudios";
     public string AudioRetentionDescription => _settings.SaveHistoryAudio
         ? $"Mantém até {_settings.AudioRetentionLimit:N0} áudios recentes neste computador para transcrever novamente."
@@ -311,8 +311,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         _historyStore.MaxAudioFiles = _settings.AudioRetentionLimit;
         _settingsLoaded = true;
 
+        var enumeratedDevices = await Task.Run(WasapiMicrophoneCapture.EnumerateDevices);
         Microphones.Clear();
-        foreach (var microphone in WasapiMicrophoneCapture.EnumerateDevices())
+        foreach (var microphone in enumeratedDevices)
         {
             Microphones.Add(microphone);
         }
@@ -367,17 +368,18 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         if (!await _toggleGate.WaitAsync(0)) return;
         try
         {
-            if (Status == AppStatus.Ready) StartRecording();
+            if (Status == AppStatus.Ready) await StartRecordingAsync();
             else if (Status == AppStatus.Recording) await StopAndTranscribeAsync();
         }
         catch (Exception exception) { SetFatalError(exception.Message); }
         finally { _toggleGate.Release(); }
     }
 
-    private void StartRecording()
+    private async Task StartRecordingAsync()
     {
         if (_asr is null) throw new InvalidOperationException("O modelo local ainda não está pronto.");
-        if (SelectedMicrophone is null) throw new InvalidOperationException("Nenhum microfone ativo foi encontrado.");
+        var selectedMicrophone = SelectedMicrophone;
+        if (selectedMicrophone is null) throw new InvalidOperationException("Nenhum microfone ativo foi encontrado.");
 
         _warningTimer.Stop();
         _targetWindow = TextInserter.CaptureForegroundWindow();
@@ -385,7 +387,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         capture.LevelChanged += OnCaptureLevelChanged;
         try
         {
-            capture.Start(SelectedMicrophone.Id);
+            await Task.Run(() => capture.Start(selectedMicrophone.Id));
             _capture = capture;
         }
         catch
@@ -411,7 +413,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         if (_settings.SoundFeedback) SystemSounds.Asterisk.Play();
         Status = AppStatus.Recording;
         StatusMessage = "Gravando — pressione Ctrl+Alt+Espaço para encerrar.";
-        if (_settings.ShowOverlay) _overlay.ShowRecording(TextInserter.GetWindowTitle(_targetWindow), SelectedMicrophone.Name);
+        if (_settings.ShowOverlay) _overlay.ShowRecording(TextInserter.GetWindowTitle(_targetWindow), selectedMicrophone.Name);
     }
 
     private async Task StopAndTranscribeAsync()

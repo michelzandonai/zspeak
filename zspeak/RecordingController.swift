@@ -227,7 +227,9 @@ final class RecordingController {
         guard microphoneManager.isPermissionGranted else {
             return .coolDown
         }
-        microphoneManager.refreshDevices()
+        if !microphoneManager.canStartWithSystemDefaultWithoutRefresh() || microphoneManager.microphones.isEmpty {
+            microphoneManager.refreshDevices()
+        }
         // Mesmo candidato da próxima gravação (respeita bloqueados); lista vazia =
         // nenhum microfone permitido — desmonta qualquer hot-window ativo.
         guard let firstCandidate = microphoneManager.recordingCandidateUIDs().first else {
@@ -422,7 +424,6 @@ final class RecordingController {
         let sessionIncludesMicrophone = !sessionIncludesSystemAudio || includesMicrophone()
         if sessionIncludesMicrophone {
             microphoneManager.refreshPermissionState()
-            microphoneManager.refreshDevices()
             guard microphoneManager.isPermissionGranted else {
                 resolveMicrophonePermission()
                 return
@@ -477,7 +478,13 @@ final class RecordingController {
         recordingTask = Task {
             guard !Task.isCancelled, recordingSessionID == sessionID else { return }
             let onSamples = prepareLiveTranscriptionIfNeeded(sessionID: sessionID)
-            let candidates: [String?] = sessionIncludesMicrophone ? microphoneManager.recordingCandidateUIDs() : [nil]
+            let skippedInitialRefresh = sessionIncludesMicrophone
+                && microphoneManager.canStartWithSystemDefaultWithoutRefresh()
+            if sessionIncludesMicrophone && !skippedInitialRefresh {
+                await microphoneManager.refreshDevicesAsync()
+                guard !Task.isCancelled, recordingSessionID == sessionID else { return }
+            }
+            var candidates: [String?] = sessionIncludesMicrophone ? microphoneManager.recordingCandidateUIDs() : [nil]
 
             guard !candidates.isEmpty else {
                 logger.error("startRecording: nenhum microfone permitido (todos bloqueados/desconectados)")
@@ -489,8 +496,14 @@ final class RecordingController {
                 return
             }
 
-            for (index, uid) in candidates.enumerated() {
-                let isLast = index == candidates.count - 1
+            var didRefreshAfterFailure = !skippedInitialRefresh
+            var attemptedUIDs: Set<String?> = []
+            var index = 0
+            while index < candidates.count {
+                let uid = candidates[index]
+                attemptedUIDs.insert(uid)
+                let hasRemaining = index + 1 < candidates.count
+                let isLast = !hasRemaining && didRefreshAfterFailure
                 let label = uid ?? "system-default"
                 microphoneManager.activeMicrophoneID = uid
 
@@ -519,7 +532,14 @@ final class RecordingController {
                         errorMessage = systemError.localizedDescription
                         return
                     }
-                    if isLast { break }
+                    if !hasRemaining && !didRefreshAfterFailure {
+                        didRefreshAfterFailure = true
+                        await microphoneManager.refreshDevicesAsync()
+                        guard !Task.isCancelled, recordingSessionID == sessionID else { return }
+                        let refreshed = microphoneManager.recordingCandidateUIDs().filter { !attemptedUIDs.contains($0) }
+                        candidates.append(contentsOf: refreshed)
+                    }
+                    index += 1
                     continue
                 }
 
@@ -539,7 +559,14 @@ final class RecordingController {
                 logger.error("startRecording: \(label, privacy: .private) iniciou mas não entregou samples em \(Int(Self.firstSampleTimeoutSeconds * 1000), privacy: .public)ms\(isLast ? "" : " — tentando próximo candidato", privacy: .public)")
                 _ = await audioCapture.stop()
                 await audioCapture.coolDown()
-                if isLast { break }
+                if !hasRemaining && !didRefreshAfterFailure {
+                    didRefreshAfterFailure = true
+                    await microphoneManager.refreshDevicesAsync()
+                    guard !Task.isCancelled, recordingSessionID == sessionID else { return }
+                    let refreshed = microphoneManager.recordingCandidateUIDs().filter { !attemptedUIDs.contains($0) }
+                    candidates.append(contentsOf: refreshed)
+                }
+                index += 1
             }
 
             // Todos os candidatos falharam
@@ -772,7 +799,6 @@ final class RecordingController {
             return shouldRunLivePreview()
         }
         return TrayLivePreview.isEnabled(defaults: userDefaults)
-            || userDefaults.bool(forKey: "overlayResultExpanded")
     }
 
     private func prepareLiveTranscriptionIfNeeded(sessionID: UUID) -> (@Sendable ([Float]) -> Void)? {
