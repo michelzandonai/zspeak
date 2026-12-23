@@ -3,10 +3,11 @@ import CryptoKit
 import Darwin
 import Foundation
 import Observation
+import os
 
 /// Manifesto persistido com hashes de registros confirmados na nuvem por ID,
 /// eliminando dependência de comparação de relógio local (`updatedAt > lastSyncAt`).
-private struct SyncedRecordsManifest: Codable, Equatable {
+private struct SyncedRecordsManifest: Codable, Equatable, Sendable {
     var userId: String
     var vocabulary: [String: String] = [:]
     var transcriptions: [String: String] = [:]
@@ -22,7 +23,7 @@ final class CloudSyncManager {
     static let defaultBaseRetryDelaySeconds: TimeInterval = 5
     static let defaultMaxRetryDelaySeconds: TimeInterval = 300
     static let maxAutomaticRetries = 6
-    static let privateSyncDirectoryName = "cloud-sync-private"
+    nonisolated static let privateSyncDirectoryName = "cloud-sync-private"
     static let defaultPreCloudBackupRetention: TimeInterval = 30 * 24 * 60 * 60
 
     var user: MacCloudUserProfile?
@@ -87,6 +88,28 @@ final class CloudSyncManager {
 
     private var syncedManifest: SyncedRecordsManifest?
     private var manifestLoadedFromPersistence = false
+
+    /// Fila serial de I/O fora da `@MainActor` para manifesto (`fsync`) e backups.
+    @ObservationIgnored
+    private let ioQueue = DispatchQueue(label: "com.zspeak.CloudSync.io", qos: .utility)
+    @ObservationIgnored
+    private var didEnsurePreCloudBackupsThisSession = false
+
+    /// Hooks internos de teste para confirmar execução fora da Main Thread.
+    @ObservationIgnored
+    private let beforeDirtyDigestLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    @ObservationIgnored
+    private let beforeManifestWriteLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+    var onBeforeDirtyDigestComputation: (@Sendable () -> Void)? {
+        get { beforeDirtyDigestLock.withLock { $0 } }
+        set { beforeDirtyDigestLock.withLock { $0 = newValue } }
+    }
+
+    var onBeforeManifestDiskWrite: (@Sendable () -> Void)? {
+        get { beforeManifestWriteLock.withLock { $0 } }
+        set { beforeManifestWriteLock.withLock { $0 = newValue } }
+    }
 
     private static let manifestDefaultsKey = "zspeak.cloud.syncedManifest"
     private static let manifestFileName = "cloud-sync-state.json"
@@ -455,7 +478,8 @@ final class CloudSyncManager {
             !Task.isCancelled && user?.id == activeUser.id && accountStore.token == token
                 && accountStore.baseURL == sessionURL && !isSessionExpired
         }
-        createPreCloudBackupsIfNeeded()
+        await ensurePreCloudBackupsAsync()
+        guard sameSession() else { return false }
 
         do {
             let previousUserId = accountStore.lastSyncedUserId
@@ -537,12 +561,13 @@ final class CloudSyncManager {
                 isInitialAccountPull: isInitialPull
             )
 
-            recordPulledParityInManifest(
+            await recordPulledParityInManifestAsync(
                 userId: activeUser.id,
                 pulledVocab: pulledVocab,
                 pulledTranscriptions: pulledTranscriptions,
                 pulledPrompts: pulledPrompts
             )
+            guard sameSession() else { return false }
 
             if let remotePrefs = pulledPreferences {
                 let currentPrefsBeforePull = currentPreferencesValues()
@@ -599,41 +624,59 @@ final class CloudSyncManager {
             }
 
             guard sameSession() else { return false }
-            // 3. Seleciona registros locais dirty (por diferença contra o manifesto confirmado, imune a clock skew).
+            // 3. Seleciona registros locais dirty fora da @MainActor (JSONEncoder único + SHA-256).
             var manifest = syncedManifest ?? SyncedRecordsManifest(userId: activeUser.id)
             let allLocalVocab = vocabularyStore?.syncableRecords(since: nil) ?? []
             let allLocalTranscriptions = transcriptionStore?.syncableRecords(since: nil) ?? []
             let allLocalPrompts = promptStore?.syncablePrompts(since: nil) ?? []
+            let manifestSnapshot = manifest
+            let digestHook = onBeforeDirtyDigestComputation
 
-            var dirtyVocab: [MacCloudVocabularyDTO] = []
-            var sentVocabDigests: [String: String] = [:]
-            for dto in allLocalVocab {
-                let digest = Self.recordDigest(dto)
-                if manifest.vocabulary[dto.id] != digest {
-                    dirtyVocab.append(dto)
-                    sentVocabDigests[dto.id] = digest
-                }
-            }
+            let dirtySelection = await Task.detached(priority: .utility) {
+                digestHook?()
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
 
-            var dirtyTranscriptions: [MacCloudTranscriptionDTO] = []
-            var sentTransDigests: [String: String] = [:]
-            for dto in allLocalTranscriptions {
-                let digest = Self.recordDigest(dto)
-                if manifest.transcriptions[dto.id] != digest {
-                    dirtyTranscriptions.append(dto)
-                    sentTransDigests[dto.id] = digest
+                var vocab: [MacCloudVocabularyDTO] = []
+                var vocabDigests: [String: String] = [:]
+                for dto in allLocalVocab {
+                    let digest = Self.recordDigest(dto, using: encoder)
+                    if manifestSnapshot.vocabulary[dto.id] != digest {
+                        vocab.append(dto)
+                        vocabDigests[dto.id] = digest
+                    }
                 }
-            }
 
-            var dirtyPrompts: [MacCloudPromptDTO] = []
-            var sentPromptDigests: [String: String] = [:]
-            for dto in allLocalPrompts {
-                let digest = Self.recordDigest(dto)
-                if manifest.prompts[dto.id] != digest {
-                    dirtyPrompts.append(dto)
-                    sentPromptDigests[dto.id] = digest
+                var transcriptions: [MacCloudTranscriptionDTO] = []
+                var transDigests: [String: String] = [:]
+                for dto in allLocalTranscriptions {
+                    let digest = Self.recordDigest(dto, using: encoder)
+                    if manifestSnapshot.transcriptions[dto.id] != digest {
+                        transcriptions.append(dto)
+                        transDigests[dto.id] = digest
+                    }
                 }
-            }
+
+                var prompts: [MacCloudPromptDTO] = []
+                var promptDigests: [String: String] = [:]
+                for dto in allLocalPrompts {
+                    let digest = Self.recordDigest(dto, using: encoder)
+                    if manifestSnapshot.prompts[dto.id] != digest {
+                        prompts.append(dto)
+                        promptDigests[dto.id] = digest
+                    }
+                }
+
+                return (vocab, vocabDigests, transcriptions, transDigests, prompts, promptDigests)
+            }.value
+            guard sameSession() else { return false }
+
+            let dirtyVocab = dirtySelection.0
+            let sentVocabDigests = dirtySelection.1
+            let dirtyTranscriptions = dirtySelection.2
+            let sentTransDigests = dirtySelection.3
+            let dirtyPrompts = dirtySelection.4
+            let sentPromptDigests = dirtySelection.5
 
             // Preferências: nunca envia `updatedAt = Date()` a cada boot; só envia quando dirty ou no 1º registro sem prefs remotas.
             let currentPrefs = currentPreferencesValues()
@@ -742,7 +785,7 @@ final class CloudSyncManager {
                     if hasRejectedItems || index + 1 < batches.count {
                         syncedManifest = manifest
                         manifestLoadedFromPersistence = true
-                        saveSyncedManifest(manifest)
+                        await saveSyncedManifestAsync(manifest)
                     }
                     if hasRejectedItems {
                         lastStaleConflictCount = staleConflictCount
@@ -759,7 +802,7 @@ final class CloudSyncManager {
             pruneManifest(&manifest)
             syncedManifest = manifest
             manifestLoadedFromPersistence = true
-            saveSyncedManifest(manifest)
+            await saveSyncedManifestAsync(manifest)
 
             // IMPORTANTE: o cursor de pull avança apenas para o watermark do pull (`latestPullCursor`),
             // nunca para `pushRes.serverTime`, para não pular registros de outros aparelhos entre pull e push.
@@ -769,7 +812,7 @@ final class CloudSyncManager {
             }
             if let url = try? pendingURL(for: activeUser.id) { try? FileManager.default.removeItem(at: url) }
             if let legacyURL = try? legacyPendingURL(for: activeUser.id) { try? FileManager.default.removeItem(at: legacyURL) }
-            cleanupOldPreCloudBackups()
+            cleanupOldPreCloudBackupsAsync()
             accountStore.lastSyncAt = finalDisplaySyncTime
             lastSyncAt = finalDisplaySyncTime
             lastSyncSucceeded = true
@@ -854,11 +897,11 @@ final class CloudSyncManager {
         }
     }
 
-    static func privateSyncDirectory(in appSupportDirectory: URL) -> URL {
+    nonisolated static func privateSyncDirectory(in appSupportDirectory: URL) -> URL {
         appSupportDirectory.appendingPathComponent(privateSyncDirectoryName, isDirectory: true)
     }
 
-    private static func ensurePrivateDirectory(at directory: URL) throws {
+    nonisolated private static func ensurePrivateDirectory(at directory: URL) throws {
         let fm = FileManager.default
         try fm.createDirectory(
             at: directory,
@@ -870,7 +913,7 @@ final class CloudSyncManager {
 
     /// Grava o arquivo já com permissão `0o600` na criação do arquivo temporário e faz
     /// `rename` atômico para eliminar qualquer janela `0o644` em disco.
-    static func writePrivateFile(
+    nonisolated static func writePrivateFile(
         _ data: Data,
         to url: URL,
         enforceDirectoryPermissions: Bool = true
@@ -1053,8 +1096,19 @@ final class CloudSyncManager {
         appState?.lastTranscriptionRecordID = nil
     }
 
-    private func createPreCloudBackupsIfNeeded() {
+    private func ensurePreCloudBackupsAsync() async {
+        guard !didEnsurePreCloudBackupsThisSession else { return }
+        didEnsurePreCloudBackupsThisSession = true
         guard let dir = appSupportDirectory else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            ioQueue.async {
+                Self.createPreCloudBackups(in: dir)
+                continuation.resume()
+            }
+        }
+    }
+
+    nonisolated private static func createPreCloudBackups(in dir: URL) {
         let fm = FileManager.default
         let privateDir = Self.privateSyncDirectory(in: dir)
         for filename in ["vocabulary.json", "history.json", "correction-prompts.json"] {
@@ -1085,6 +1139,16 @@ final class CloudSyncManager {
         }
     }
 
+    private func cleanupOldPreCloudBackupsAsync(
+        olderThan maxAge: TimeInterval = CloudSyncManager.defaultPreCloudBackupRetention,
+        referenceDate: Date = Date()
+    ) {
+        guard let dir = appSupportDirectory else { return }
+        ioQueue.async {
+            _ = Self.cleanupOldPreCloudBackups(in: dir, olderThan: maxAge, referenceDate: referenceDate)
+        }
+    }
+
     /// Remove backups `.pre-cloud-sync.bak` mais antigos que `maxAge` (tanto no diretório
     /// privado `0o700` quanto no diretório legado de `appSupportDirectory`).
     @discardableResult
@@ -1093,6 +1157,15 @@ final class CloudSyncManager {
         referenceDate: Date = Date()
     ) -> Int {
         guard let dir = appSupportDirectory else { return 0 }
+        return Self.cleanupOldPreCloudBackups(in: dir, olderThan: maxAge, referenceDate: referenceDate)
+    }
+
+    @discardableResult
+    nonisolated private static func cleanupOldPreCloudBackups(
+        in dir: URL,
+        olderThan maxAge: TimeInterval,
+        referenceDate: Date
+    ) -> Int {
         let fm = FileManager.default
         let cutoff = referenceDate.addingTimeInterval(-max(0, maxAge))
         let searchDirs = [
@@ -1144,51 +1217,59 @@ final class CloudSyncManager {
         syncedManifest = manifest
     }
 
-    private func recordPulledParityInManifest(
+    private func recordPulledParityInManifestAsync(
         userId: String,
         pulledVocab: [MacCloudVocabularyDTO],
         pulledTranscriptions: [MacCloudTranscriptionDTO],
         pulledPrompts: [MacCloudPromptDTO]
-    ) {
-        var manifest = syncedManifest ?? SyncedRecordsManifest(userId: userId)
+    ) async {
+        guard !pulledVocab.isEmpty || !pulledTranscriptions.isEmpty || !pulledPrompts.isEmpty else {
+            if syncedManifest == nil {
+                syncedManifest = SyncedRecordsManifest(userId: userId)
+            }
+            return
+        }
+        let manifestSnapshot = syncedManifest ?? SyncedRecordsManifest(userId: userId)
+        let localVocab = pulledVocab.isEmpty ? [] : (vocabularyStore?.syncableRecords(since: nil) ?? [])
+        let localTrans = pulledTranscriptions.isEmpty ? [] : (transcriptionStore?.syncableRecords(since: nil) ?? [])
+        let localPrompts = pulledPrompts.isEmpty ? [] : (promptStore?.syncablePrompts(since: nil) ?? [])
 
-        if !pulledVocab.isEmpty {
-            let localByID = Dictionary(
-                (vocabularyStore?.syncableRecords(since: nil) ?? []).map { ($0.id, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for remote in pulledVocab {
-                if let local = localByID[remote.id], Self.vocabularyMatchesRemote(local: local, remote: remote) {
-                    manifest.vocabulary[remote.id] = Self.recordDigest(local)
+        let updatedManifest = await Task.detached(priority: .utility) {
+            var manifest = manifestSnapshot
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+
+            if !pulledVocab.isEmpty {
+                let localByID = Dictionary(localVocab.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                for remote in pulledVocab {
+                    if let local = localByID[remote.id], Self.vocabularyMatchesRemote(local: local, remote: remote) {
+                        manifest.vocabulary[remote.id] = Self.recordDigest(local, using: encoder)
+                    }
                 }
             }
-        }
 
-        if !pulledTranscriptions.isEmpty {
-            let localByID = Dictionary(
-                (transcriptionStore?.syncableRecords(since: nil) ?? []).map { ($0.id, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for remote in pulledTranscriptions {
-                if let local = localByID[remote.id], Self.transcriptionMatchesRemote(local: local, remote: remote) {
-                    manifest.transcriptions[remote.id] = Self.recordDigest(local)
+            if !pulledTranscriptions.isEmpty {
+                let localByID = Dictionary(localTrans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                for remote in pulledTranscriptions {
+                    if let local = localByID[remote.id], Self.transcriptionMatchesRemote(local: local, remote: remote) {
+                        manifest.transcriptions[remote.id] = Self.recordDigest(local, using: encoder)
+                    }
                 }
             }
-        }
 
-        if !pulledPrompts.isEmpty {
-            let localByID = Dictionary(
-                (promptStore?.syncablePrompts(since: nil) ?? []).map { ($0.id, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for remote in pulledPrompts {
-                if let local = localByID[remote.id], Self.promptMatchesRemote(local: local, remote: remote) {
-                    manifest.prompts[remote.id] = Self.recordDigest(local)
+            if !pulledPrompts.isEmpty {
+                let localByID = Dictionary(localPrompts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                for remote in pulledPrompts {
+                    if let local = localByID[remote.id], Self.promptMatchesRemote(local: local, remote: remote) {
+                        manifest.prompts[remote.id] = Self.recordDigest(local, using: encoder)
+                    }
                 }
             }
-        }
 
-        syncedManifest = manifest
+            return manifest
+        }.value
+
+        syncedManifest = updatedManifest
     }
 
     private func pruneManifest(_ manifest: inout SyncedRecordsManifest) {
@@ -1202,7 +1283,7 @@ final class CloudSyncManager {
         manifest.prompts = manifest.prompts.filter { validPromptIDs.contains($0.key) }
     }
 
-    static func vocabularyMatchesRemote(local: MacCloudVocabularyDTO, remote: MacCloudVocabularyDTO) -> Bool {
+    nonisolated static func vocabularyMatchesRemote(local: MacCloudVocabularyDTO, remote: MacCloudVocabularyDTO) -> Bool {
         let localWeight = local.weight ?? 10.0
         let remoteWeight = remote.weight ?? 10.0
         return local.term == remote.term
@@ -1213,7 +1294,7 @@ final class CloudSyncManager {
             && (local.deletedAt != nil) == (remote.deletedAt != nil)
     }
 
-    static func transcriptionMatchesRemote(local: MacCloudTranscriptionDTO, remote: MacCloudTranscriptionDTO) -> Bool {
+    nonisolated static func transcriptionMatchesRemote(local: MacCloudTranscriptionDTO, remote: MacCloudTranscriptionDTO) -> Bool {
         let normalizeApp: (String?) -> String? = { value in
             guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
                 return nil
@@ -1234,19 +1315,23 @@ final class CloudSyncManager {
             && (local.deletedAt != nil) == (remote.deletedAt != nil)
     }
 
-    private static func promptMatchesRemote(local: MacCloudPromptDTO, remote: MacCloudPromptDTO) -> Bool {
+    nonisolated private static func promptMatchesRemote(local: MacCloudPromptDTO, remote: MacCloudPromptDTO) -> Bool {
         local.name == remote.name
             && local.systemPrompt == remote.systemPrompt
             && local.isActive == remote.isActive
             && (local.deletedAt != nil) == (remote.deletedAt != nil)
     }
 
-    private static func recordDigest<T: Encodable>(_ value: T) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+    nonisolated private static func recordDigest<T: Encodable>(_ value: T, using encoder: JSONEncoder) -> String {
         guard let data = try? encoder.encode(value) else { return "" }
         let hash = SHA256.hash(data: data)
         return hash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated private static func recordDigest<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return recordDigest(value, using: encoder)
     }
 
     private var manifestFileURL: URL? {
@@ -1268,18 +1353,52 @@ final class CloudSyncManager {
         }
     }
 
+    private func saveSyncedManifestAsync(_ manifest: SyncedRecordsManifest) async {
+        guard let fileURL = manifestFileURL else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(manifest) {
+                userDefaults.set(data, forKey: Self.manifestDefaultsKey)
+            }
+            return
+        }
+        let writeHook = onBeforeManifestDiskWrite
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            ioQueue.async {
+                Self.writeSyncedManifest(manifest, to: fileURL, beforeWrite: writeHook)
+                continuation.resume()
+            }
+        }
+    }
+
     private func saveSyncedManifest(_ manifest: SyncedRecordsManifest) {
+        guard let fileURL = manifestFileURL else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(manifest) {
+                userDefaults.set(data, forKey: Self.manifestDefaultsKey)
+            }
+            return
+        }
+        let writeHook = onBeforeManifestDiskWrite
+        ioQueue.async {
+            Self.writeSyncedManifest(manifest, to: fileURL, beforeWrite: writeHook)
+        }
+    }
+
+    nonisolated private static func writeSyncedManifest(
+        _ manifest: SyncedRecordsManifest,
+        to fileURL: URL,
+        beforeWrite: (@Sendable () -> Void)?
+    ) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(manifest) else { return }
-        if let fileURL = manifestFileURL {
-            do {
-                try Self.writePrivateFile(data, to: fileURL, enforceDirectoryPermissions: false)
-            } catch {
-                StoreLog.shared.log("CloudSyncManager: falha ao gravar manifesto \(fileURL.lastPathComponent): \(error)")
-            }
-        } else {
-            userDefaults.set(data, forKey: Self.manifestDefaultsKey)
+        beforeWrite?()
+        do {
+            try Self.writePrivateFile(data, to: fileURL, enforceDirectoryPermissions: false)
+        } catch {
+            StoreLog.shared.log("CloudSyncManager: falha ao gravar manifesto \(fileURL.lastPathComponent): \(error)")
         }
     }
 
@@ -1294,7 +1413,9 @@ final class CloudSyncManager {
         syncedManifest = nil
         manifestLoadedFromPersistence = false
         if let fileURL = manifestFileURL {
-            try? FileManager.default.removeItem(at: fileURL)
+            ioQueue.async {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
         }
         userDefaults.removeObject(forKey: Self.manifestDefaultsKey)
     }

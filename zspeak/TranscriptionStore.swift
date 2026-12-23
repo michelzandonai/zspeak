@@ -169,7 +169,7 @@ final class TranscriptionStore {
             audioFileName: audioFileName,
             sourceRecordID: sourceRecordID,
             origin: origin,
-            deviceName: deviceName ?? (origin == .local ? Host.current().localizedName : nil),
+            deviceName: deviceName ?? (origin == .local ? LocalDeviceName.current : nil),
             devicePlatform: devicePlatform ?? (origin == .local ? "macos" : nil),
             updatedAt: now,
             deletedAt: nil,

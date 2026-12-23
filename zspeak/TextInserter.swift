@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import os
 import os.log
 
 private let logger = Logger(subsystem: "com.zspeak", category: "TextInserter")
@@ -29,9 +30,33 @@ struct TextInserter {
         let location: Int
         let text: String
     }
+    private struct SendableAXElement: @unchecked Sendable {
+        let value: AXUIElement
+    }
+
+    private struct SendableRecordingTarget: Sendable {
+        let element: SendableAXElement
+        let pid: pid_t
+        let location: Int
+    }
+
+    typealias RecordingTargetResolver = @Sendable (pid_t) -> (element: AXUIElement, location: Int)?
+
+    private static let recordingTargetResolverLock = OSAllocatedUnfairLock<RecordingTargetResolver?>(initialState: nil)
+
+    nonisolated static func setRecordingTargetResolverForTests(_ resolver: RecordingTargetResolver?) {
+        recordingTargetResolverLock.withLock { $0 = resolver }
+    }
+
+    private nonisolated static func currentRecordingTargetResolver() -> RecordingTargetResolver? {
+        recordingTargetResolverLock.withLock { $0 }
+    }
+
     @MainActor private static var pasteAnchor: PasteAnchor?
     @MainActor private static var recordingTarget: PasteAnchor?
     @MainActor private static var recordingAppPID: pid_t?
+    @MainActor private static var recordingTargetGeneration: UInt64 = 0
+    @MainActor private static var recordingTargetCaptureTask: Task<Void, Never>?
     @MainActor private static var deferredTarget: PasteAnchor?
     private final class PasteStatus {
         @MainActor var clipboardChanged = false
@@ -41,10 +66,14 @@ struct TextInserter {
 
     /// Uma primeira inserção adiada só vale para o cursor que iniciou o ditado.
     @MainActor static func deferInitialPaste() {
-        resetLastPaste()
-        deferredTarget = recordingTarget
+        let pendingTarget = recordingTarget
+        recordingTargetCaptureTask?.cancel()
+        recordingTargetCaptureTask = nil
+        recordingTargetGeneration &+= 1
         recordingTarget = nil
         recordingAppPID = nil
+        resetLastPaste()
+        deferredTarget = pendingTarget
     }
 
     static func canDeliverDeferred(sameField: Bool, start: Int, selection: CFRange) -> Bool {
@@ -135,14 +164,66 @@ struct TextInserter {
     }
 
     /// Atalhos auxiliares podem mudar previousApp, mas não o destino deste ditado.
-    @MainActor static func captureRecordingTarget() {
-        saveFocusedApp()
+    /// As consultas AX IPC rodam fora da `@MainActor` para não atrasar o início da gravação.
+    @MainActor static func captureRecordingTarget(targetPIDOverride: pid_t? = nil) {
+        if targetPIDOverride == nil {
+            saveFocusedApp()
+        }
+        recordingTargetCaptureTask?.cancel()
+        recordingTargetCaptureTask = nil
+        recordingTargetGeneration &+= 1
+        let generation = recordingTargetGeneration
         recordingTarget = nil
-        recordingAppPID = previousApp?.processIdentifier
-        guard let pid = recordingAppPID, pid != ProcessInfo.processInfo.processIdentifier,
-              AXIsProcessTrusted(), let field = focusedEditor(pid: pid),
-              let selection = selectedRange(in: field), selection.length == 0, selection.location >= 0 else { return }
-        recordingTarget = PasteAnchor(element: field, pid: pid, location: selection.location, text: "")
+        recordingAppPID = targetPIDOverride ?? previousApp?.processIdentifier
+
+        guard let pid = recordingAppPID, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        let customResolver = currentRecordingTargetResolver()
+        guard customResolver != nil || AXIsProcessTrusted() else { return }
+
+        recordingTargetCaptureTask = Task.detached(priority: .userInitiated) {
+            let resolved: SendableRecordingTarget?
+            if let customResolver {
+                resolved = customResolver(pid).map {
+                    SendableRecordingTarget(element: SendableAXElement(value: $0.element), pid: pid, location: $0.location)
+                }
+            } else if let field = Self.focusedEditor(pid: pid),
+                      let selection = Self.selectedRange(in: field),
+                      selection.length == 0,
+                      selection.location >= 0 {
+                resolved = SendableRecordingTarget(
+                    element: SendableAXElement(value: field),
+                    pid: pid,
+                    location: selection.location
+                )
+            } else {
+                resolved = nil
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      Self.recordingTargetGeneration == generation,
+                      Self.recordingAppPID == pid else { return }
+                Self.recordingTargetCaptureTask = nil
+                if let resolved {
+                    Self.recordingTarget = PasteAnchor(
+                        element: resolved.element.value,
+                        pid: resolved.pid,
+                        location: resolved.location,
+                        text: ""
+                    )
+                }
+            }
+        }
+    }
+
+    /// Aguarda a captura assíncrona do cursor inicial antes de ler `recordingTarget` em `insert(_:)`.
+    @MainActor static func awaitPendingRecordingTargetCapture() async {
+        while let pending = recordingTargetCaptureTask {
+            await pending.value
+            if recordingTargetCaptureTask == pending {
+                recordingTargetCaptureTask = nil
+            }
+        }
     }
 
     /// Aguarda a conclusão da restauração pendente (se houver) antes de uma nova
@@ -315,6 +396,7 @@ struct TextInserter {
     @discardableResult
     @MainActor func insert(_ text: String) async -> Bool {
         pasteStatus.clipboardChanged = false
+        await Self.awaitPendingRecordingTargetCapture()
         let originalTarget = Self.recordingTarget
         let originalApp = Self.recordingAppPID
         Self.recordingTarget = nil

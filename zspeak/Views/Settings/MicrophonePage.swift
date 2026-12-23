@@ -12,7 +12,7 @@ struct MicrophonePage: View {
     @AppStorage(RecordingAudioCapture.microphoneWithSystemAudioKey) private var includeMicrophone = false
     @Environment(MicrophoneManager.self) private var microphoneManager
     @AppStorage(RecordingAudioCapture.systemAudioEnabledKey) private var captureSystemAudio = false
-    nonisolated static let defaultIdleCooldownSeconds: Double = AudioCapture.recommendedBluetoothIdleCooldownSeconds
+    nonisolated static let defaultIdleCooldownSeconds: Double = AudioCapture.defaultNonBluetoothIdleCooldownSeconds
 
     @AppStorage(AudioCapture.hotWindowIdleCooldownSecondsKey) private var hotWindowIdleCooldownSeconds: Double = MicrophonePage.defaultIdleCooldownSeconds
 
@@ -65,11 +65,11 @@ struct MicrophonePage: View {
                         "Cool-down do microfone em ocioso",
                         systemImage: "headphones",
                         color: .indigo,
-                        subtitle: "Libera o microfone para preservar áudio A2DP em Bluetooth"
+                        subtitle: "Microfones Bluetooth já liberam automaticamente ao fim do ditado"
                     )
                 }
             } footer: {
-                Text("Com fones Bluetooth (AirPods/headsets), definir um cool-down (ex.: 60s) libera o microfone após a inatividade para devolver música/vídeos à qualidade A2DP. Em \"Sempre pronto\", o pré-aquecimento fica ativo para latência mínima.")
+                Text("Fones Bluetooth (AirPods/headsets) nunca ficam abertos em ocioso e voltam para A2DP assim que a gravação termina. Em \"Sempre pronto\", microfones embutidos/USB ficam pré-aquecidos para início instantâneo (~0 ms).")
             }
 
             Section {

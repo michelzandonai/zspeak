@@ -516,23 +516,23 @@ struct BluetoothHotWindowTests {
         #expect(immediateCount == 1)
     }
 
-    // MARK: - Caso (g): Default de hotWindowIdleCooldownSeconds = 60 preservando 0 explícito
+    // MARK: - Caso (g): Default de hotWindowIdleCooldownSeconds = 0 preservando valores explícitos
 
-    @Test("hotWindowIdleCooldownSeconds ausente retorna 60, alinha MicrophonePage e preserva 0 explícito")
-    func idleCooldownDefaultsTo60AndPreservesExplicitZero() {
+    @Test("hotWindowIdleCooldownSeconds ausente retorna 0, alinha MicrophonePage e preserva 60/180 explícitos")
+    func idleCooldownDefaultsToZeroAndPreservesExplicitValues() {
         let isolated = TestUserDefaults(prefix: "bt-cooldown-default")
         defer { isolated.cleanup() }
         let defaults = isolated.defaults
 
-        // Ausente → 60s (recommendedBluetoothIdleCooldownSeconds), alinhado com MicrophonePage.
+        // Ausente → 0s (defaultNonBluetoothIdleCooldownSeconds), alinhado com MicrophonePage.
         #expect(defaults.object(forKey: AudioCapture.hotWindowIdleCooldownSecondsKey) == nil)
-        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 60)
-        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == AudioCapture.recommendedBluetoothIdleCooldownSeconds)
-        #expect(MicrophonePage.defaultIdleCooldownSeconds == AudioCapture.recommendedBluetoothIdleCooldownSeconds)
-
-        // Valor explícito 0 ("Sempre pronto") preservado.
-        defaults.set(0.0, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)
         #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 0)
+        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == AudioCapture.defaultNonBluetoothIdleCooldownSeconds)
+        #expect(MicrophonePage.defaultIdleCooldownSeconds == AudioCapture.defaultNonBluetoothIdleCooldownSeconds)
+
+        // Valor explícito 60 (preset Bluetooth/economia) preservado.
+        defaults.set(AudioCapture.recommendedBluetoothIdleCooldownSeconds, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)
+        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 60)
 
         // Outro valor explícito positivo funciona normalmente.
         defaults.set(180.0, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)

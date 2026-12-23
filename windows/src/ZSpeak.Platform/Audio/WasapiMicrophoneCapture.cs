@@ -196,7 +196,10 @@ public sealed class WasapiMicrophoneCapture : IDisposable
         int read;
         while ((read = provider.Read(buffer, 0, buffer.Length)) > 0)
         {
-            output.AddRange(buffer.AsSpan(0, read).ToArray());
+            for (var index = 0; index < read; index++)
+            {
+                output.Add(buffer[index]);
+            }
         }
 
         return output.ToArray();

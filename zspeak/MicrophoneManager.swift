@@ -5,7 +5,7 @@ import os.log
 
 private let logger = Logger(subsystem: "com.zspeak", category: "MicrophoneManager")
 
-struct MicrophoneInfo: Identifiable, Codable, Equatable {
+struct MicrophoneInfo: Identifiable, Codable, Equatable, Sendable {
     let id: String
     let name: String
     var isConnected: Bool
@@ -93,7 +93,16 @@ final class MicrophoneManager {
     }
 
     @ObservationIgnored
+    private var usesCustomConnectedDevicesProvider = false
+
+    @ObservationIgnored
     var connectedDevicesProvider: () -> [MicrophoneInfo] = {
+        MicrophoneManager.discoverConnectedDevices()
+    } {
+        didSet { usesCustomConnectedDevicesProvider = true }
+    }
+
+    nonisolated private static func discoverConnectedDevices() -> [MicrophoneInfo] {
         let session = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified
         )
@@ -121,13 +130,14 @@ final class MicrophoneManager {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var uid: CFString = "" as CFString
-        var uidSize = UInt32(MemoryLayout<CFString>.size)
-        let status = withUnsafeMutablePointer(to: &uid) { pointer in
+        var uidRef: Unmanaged<CFString>?
+        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &uidRef) { pointer in
             AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, pointer)
         }
-        guard status == noErr else { return nil }
-        let result = uid as String
+        // kAudioDevicePropertyDeviceUID entrega CFString retido (+1); takeRetainedValue evita vazamento.
+        guard status == noErr, let cfUID = uidRef?.takeRetainedValue() else { return nil }
+        let result = cfUID as String
         return result.isEmpty ? nil : result
     }
 
@@ -161,6 +171,9 @@ final class MicrophoneManager {
 
     @ObservationIgnored
     private nonisolated(unsafe) var routeChangeDebounceTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private nonisolated(unsafe) var deviceRefreshTask: Task<Void, Never>?
 
     /// Consulta CoreAudio para identificar se o dispositivo usa transporte Bluetooth
     /// (útil para recomendar ou aplicar idle cool-down preservando áudio A2DP).
@@ -296,6 +309,14 @@ final class MicrophoneManager {
         return candidates
     }
 
+    /// Indica se o início da gravação pode usar diretamente o padrão do sistema sem
+    /// enumerar dispositivos via `AVCaptureDevice` (evita bloquear a Main Thread no hotkey).
+    func canStartWithSystemDefaultWithoutRefresh() -> Bool {
+        guard useSystemDefault else { return false }
+        guard let defaultUID = systemDefaultUIDProvider() else { return true }
+        return !blockedMicrophoneIDs.contains(defaultUID)
+    }
+
     var isPermissionGranted: Bool {
         permissionState.isGranted
     }
@@ -331,6 +352,7 @@ final class MicrophoneManager {
 
     deinit {
         routeChangeDebounceTask?.cancel()
+        deviceRefreshTask?.cancel()
         // Remove observers registrados por self para evitar callbacks após liberação.
         // Os closures usam [weak self] e o Task { @MainActor in ... } faz hop para a
         // main thread — aqui só invalidamos a subscrição.
@@ -358,8 +380,25 @@ final class MicrophoneManager {
     }
 
     func refreshDevices() {
+        applyConnectedDevices(connectedDevicesProvider())
+    }
+
+    /// Atualiza a lista de dispositivos rodando a descoberta `AVCaptureDevice` fora
+    /// da `@MainActor` em produção (preserva provider síncrono injetado em testes).
+    func refreshDevicesAsync() async {
+        if usesCustomConnectedDevicesProvider {
+            refreshDevices()
+            return
+        }
+        let discovered = await Task.detached(priority: .userInitiated) {
+            MicrophoneManager.discoverConnectedDevices()
+        }.value
+        applyConnectedDevices(discovered)
+    }
+
+    private func applyConnectedDevices(_ rawDevices: [MicrophoneInfo]) {
         // Filtra dispositivos agregados internos do CoreAudio (criados por Teams, Zoom, etc.)
-        let connectedDevices = connectedDevicesProvider().filter { device in
+        let connectedDevices = rawDevices.filter { device in
             device.isConnected && !device.id.hasPrefix("CADefaultDeviceAggregate")
         }
 
@@ -386,7 +425,9 @@ final class MicrophoneManager {
             ordered.append(device)
         }
 
-        microphones = ordered
+        if microphones != ordered {
+            microphones = ordered
+        }
         savePriorityOrder()
     }
 
@@ -458,6 +499,8 @@ final class MicrophoneManager {
 
     private func savePriorityOrder() {
         let ids = microphones.map(\.id)
+        // Evita disparo espúrio de UserDefaults.didChangeNotification (que aciona CloudSyncManager).
+        guard defaults.stringArray(forKey: "microphonePriorityOrder") != ids else { return }
         defaults.set(ids, forKey: "microphonePriorityOrder")
     }
 
@@ -488,7 +531,14 @@ final class MicrophoneManager {
             onImmediateRouteChange?()
         }
 
-        refreshDevices()
+        if usesCustomConnectedDevicesProvider {
+            refreshDevices()
+        } else {
+            deviceRefreshTask?.cancel()
+            deviceRefreshTask = Task { @MainActor [weak self] in
+                await self?.refreshDevicesAsync()
+            }
+        }
         guard onRouteOrWakeChange != nil else { return }
         routeChangeDebounceTask?.cancel()
         let debounceNs = routeChangeDebounceNanoseconds

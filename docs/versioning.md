@@ -1,6 +1,6 @@
 # Versionamento do zspeak
 
-Versão atual do app: `1.0.114`.
+Versão atual do app: `1.0.115`.
 
 ## Regra padrão
 
@@ -25,7 +25,7 @@ Ao atualizar a versão dos apps, manter todos os arquivos abaixo sincronizados:
 
 | Plataforma / pacote | Arquivo | Chaves / campos |
 |---|---|---|
-| macOS app | `zspeak/Info.plist` | `CFBundleShortVersionString` (ex.: `1.0.114`), `CFBundleVersion` (ex.: `214`) |
+| macOS app | `zspeak/Info.plist` | `CFBundleShortVersionString` (ex.: `1.0.115`), `CFBundleVersion` (ex.: `215`) |
 | iOS app | `ios/ZSpeakIOS/Info.plist` | `CFBundleShortVersionString`, `CFBundleVersion` |
 | iOS keyboard extension | `ios/ZSpeakKeyboard/Info.plist` | `CFBundleShortVersionString`, `CFBundleVersion` |
 | iOS Xcode project | `ios/ZSpeakIOS.xcodeproj/project.pbxproj` | `MARKETING_VERSION`, `CURRENT_PROJECT_VERSION` (todas as configurações) |
@@ -36,4 +36,4 @@ Ao atualizar a versão dos apps, manter todos os arquivos abaixo sincronizados:
 | Site | `site/package.json` | `"version"` |
 | Docs Windows | `windows/README.md` | Referencia `<versao>` via `ZSpeak.App.csproj` (não fixar número) |
 
-> **Nota:** `windows/installer/zspeak.iss`, `cloud/package.json` e `site/package.json` (incluindo as versões raiz em `package-lock.json`) estão alinhados com os apps em `1.0.114` / build `214`.
+> **Nota:** `windows/installer/zspeak.iss`, `cloud/package.json` e `site/package.json` (incluindo as versões raiz em `package-lock.json`) estão alinhados com os apps em `1.0.115` / build `215`.

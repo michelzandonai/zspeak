@@ -42,6 +42,12 @@ Adotamos **AVAudioEngine** com `installTap` e **AVAudioConverter** para resample
 - O observer de `AVAudioEngineConfigurationChange` e instalado antes do `engine.start()`, para nao perder uma queda que ocorra durante a abertura.
 - Depois do primeiro sample a regra nao muda: a captura e encerrada e a fala ja gravada e preservada.
 
+### Hot-window padrao e caminho de inicio sem bloqueio na Main Thread
+- O cool-down padrao em `AudioCapture.idleCooldownSeconds(defaults:)` voltou para `0` (sempre pronto, ~0 ms) em microfones embutidos/USB. A protecao A2DP continua exclusiva para transporte Bluetooth: fones Bluetooth nunca abrem hot-window em ocioso e desmontam imediatamente ao fim de cada gravacao.
+- No inicio da gravacao (`startRecording()`), o `RecordingController` nao executa enumeracao sincrona de `AVCaptureDevice` quando o microfone padrao do sistema esta ativo e nao bloqueado (faz descoberta assincrona apenas como fallback se o start/watchdog falhar).
+- `TextInserter.captureRecordingTarget()` moveu as consultas AX IPC do cursor inicial para fora da `@MainActor`, e `insert(_:)` aguarda a conclusao antes de validar o alvo.
+- `MicrophoneManager.savePriorityOrder()` evita regravar `microphonePriorityOrder` no `UserDefaults` quando a ordem nao mudou, suprimindo notificacoes espurias para o `CloudSyncManager`.
+
 ## Consequencias
 
 ### Positivas

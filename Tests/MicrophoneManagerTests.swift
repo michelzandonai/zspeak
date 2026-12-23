@@ -443,7 +443,7 @@ struct MicrophoneManagerTests {
         defer { isolated.cleanup() }
         let defaults = isolated.defaults
 
-        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == AudioCapture.recommendedBluetoothIdleCooldownSeconds)
+        #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == AudioCapture.defaultNonBluetoothIdleCooldownSeconds)
         defaults.set(0.0, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)
         #expect(AudioCapture.idleCooldownSeconds(defaults: defaults) == 0)
         defaults.set(AudioCapture.recommendedBluetoothIdleCooldownSeconds, forKey: AudioCapture.hotWindowIdleCooldownSecondsKey)

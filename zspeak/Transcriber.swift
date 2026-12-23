@@ -36,8 +36,11 @@ actor Transcriber {
     private var ctcModels: CtcModels?
     private var ctcLoadTask: Task<CtcModels, Error>?
     private var vocabularySessions: [VocabularyEntryContext: PreparedVocabulary] = [:]
+    private var pendingVocabularyContexts: [VocabularyEntryContext: (signature: Data, context: CustomVocabularyContext)] = [:]
     private var vocabularyRevision = 0
     var isReady: Bool { asrManager != nil }
+    var hasLoadedCTCModels: Bool { ctcModels != nil }
+    var pendingVocabularyScopes: Set<VocabularyEntryContext> { Set(pendingVocabularyContexts.keys) }
 
     /// Cache exclusivo do zspeak. Cada modelo tem seu próprio subdiretório.
     private static let modelsDirectory: URL = {
@@ -79,8 +82,13 @@ actor Transcriber {
 
     /// Prepara o vocabulário fora da gravação e preserva o contexto por destino.
     /// O perfil de desenvolvimento inclui as entradas globais.
+    /// Por padrão (`preloadCTC: false`), apenas registra os escopos pendentes e
+    /// adia a carga do modelo Parakeet CTC 110M (~98 MB) para o primeiro ditado
+    /// elegível, reduzindo RAM e tempo de boot em máquinas mais modestas.
     func configureVocabulary(
-        global: CustomVocabularyContext?, development: CustomVocabularyContext?
+        global: CustomVocabularyContext?,
+        development: CustomVocabularyContext?,
+        preloadCTC: Bool = false
     ) async throws {
         guard asrManager != nil else { throw TranscriberError.notInitialized }
 
@@ -88,7 +96,7 @@ actor Transcriber {
         let revision = vocabularyRevision
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        var pending: [(scope: VocabularyEntryContext, context: CustomVocabularyContext, signature: Data)] = []
+        var pending: [VocabularyEntryContext: (signature: Data, context: CustomVocabularyContext)] = [:]
         var ready: [VocabularyEntryContext: PreparedVocabulary] = [:]
 
         let scopes: [(VocabularyEntryContext, CustomVocabularyContext?)] = [
@@ -102,19 +110,21 @@ actor Transcriber {
             if let cached = vocabularySessions[scope], cached.signature == signature {
                 ready[scope] = cached
             } else {
-                pending.append((scope, context, signature))
+                pending[scope] = (signature, context)
             }
         }
 
         // Mudanças removem o contexto obsoleto antes de qualquer suspensão.
         // Se o CTC falhar, a transcrição continua com os aliases no pós-processamento.
         vocabularySessions = ready
-        guard !pending.isEmpty else { return }
+        pendingVocabularyContexts = pending
+        guard preloadCTC, !pending.isEmpty else { return }
         let ctc = try await loadCtcModelsIfNeeded()
-        for item in pending {
+        for (scope, item) in pending {
             guard revision == vocabularyRevision else { return }
             if let identical = ready.values.first(where: { $0.signature == item.signature }) {
-                ready[item.scope] = identical
+                ready[scope] = identical
+                pending.removeValue(forKey: scope)
                 continue
             }
             let session = try await VocabularyBoostingSession(
@@ -123,10 +133,43 @@ actor Transcriber {
                 config: VocabularyBiasingProfile.rescorerConfig,
                 thresholds: VocabularyBiasingProfile.thresholds
             )
-            ready[item.scope] = PreparedVocabulary(signature: item.signature, session: session)
+            ready[scope] = PreparedVocabulary(signature: item.signature, session: session)
+            pending.removeValue(forKey: scope)
         }
         guard revision == vocabularyRevision else { return }
         vocabularySessions = ready
+        pendingVocabularyContexts = pending
+    }
+
+    private func ensureVocabularySession(for scope: VocabularyEntryContext) async -> VocabularyBoostingSession? {
+        guard ctcEnabledProvider() else { return nil }
+        if let existing = vocabularySessions[scope] {
+            return existing.session
+        }
+        guard let item = pendingVocabularyContexts[scope] else { return nil }
+        if let identical = vocabularySessions.values.first(where: { $0.signature == item.signature }) {
+            vocabularySessions[scope] = identical
+            pendingVocabularyContexts.removeValue(forKey: scope)
+            return identical.session
+        }
+        let revision = vocabularyRevision
+        do {
+            let ctc = try await loadCtcModelsIfNeeded()
+            guard revision == vocabularyRevision else { return nil }
+            let session = try await VocabularyBoostingSession(
+                vocabulary: item.context,
+                ctcModels: ctc,
+                config: VocabularyBiasingProfile.rescorerConfig,
+                thresholds: VocabularyBiasingProfile.thresholds
+            )
+            guard revision == vocabularyRevision else { return nil }
+            vocabularySessions[scope] = PreparedVocabulary(signature: item.signature, session: session)
+            pendingVocabularyContexts.removeValue(forKey: scope)
+            return session
+        } catch {
+            Self.logger.warning("CTC sob demanda indisponível (\(error.localizedDescription, privacy: .public)); seguindo sem rescoring CTC.")
+            return nil
+        }
     }
 
     func transcribe(_ samples: [Float]) async throws -> String {
@@ -144,15 +187,28 @@ actor Transcriber {
     ///   sem ganho de WER em áudio limpo (apenas blinda contra vazamento cirílico/grego).
     /// - Default seguro mantido em `nil` (desligado), sem toggle de UI por ora.
     static let scriptFilterDefaultsKey = "asrScriptFilterPortugueseEnabled"
+    /// Chave em UserDefaults para ligar/desligar o rescoring CTC 110M (padrão: ligado).
+    /// `defaults write com.zspeak.app ctcRescoringEnabled -bool NO` desativa em máquinas fracas.
+    static let ctcRescoringEnabledDefaultsKey = "ctcRescoringEnabled"
 
     nonisolated static func preferredLanguageHint(defaults: UserDefaults = .standard) -> Language? {
         defaults.bool(forKey: scriptFilterDefaultsKey) ? .portuguese : nil
     }
 
-    private let languageHintProvider: @Sendable () -> Language?
+    nonisolated static func isCTCRescoringEnabled(defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: ctcRescoringEnabledDefaultsKey) != nil else { return true }
+        return defaults.bool(forKey: ctcRescoringEnabledDefaultsKey)
+    }
 
-    init(languageHintProvider: @escaping @Sendable () -> Language? = { Transcriber.preferredLanguageHint() }) {
+    private let languageHintProvider: @Sendable () -> Language?
+    private let ctcEnabledProvider: @Sendable () -> Bool
+
+    init(
+        languageHintProvider: @escaping @Sendable () -> Language? = { Transcriber.preferredLanguageHint() },
+        ctcEnabledProvider: @escaping @Sendable () -> Bool = { Transcriber.isCTCRescoringEnabled() }
+    ) {
         self.languageHintProvider = languageHintProvider
+        self.ctcEnabledProvider = ctcEnabledProvider
     }
 
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String {
@@ -310,7 +366,9 @@ actor Transcriber {
         audioWindowProvider: @Sendable (Double, Double) -> [Float]?
     ) async -> String {
         let timings = result.tokenTimings ?? []
-        guard let vocabulary = vocabularySessions[vocabularyScope]?.session, !timings.isEmpty else {
+        guard ctcEnabledProvider(),
+              !timings.isEmpty,
+              vocabularySessions[vocabularyScope] != nil || pendingVocabularyContexts[vocabularyScope] != nil else {
             return result.text
         }
 
@@ -318,6 +376,10 @@ actor Transcriber {
         // para impedir que stopwords PT-BR entrem no span enviado ao rescorer
         // (ex.: "um pool request" virando candidato bloqueado em vez de "pool request").
         let eligibleSpans = Self.eligibleCTCSpans(from: timings)
+        guard !eligibleSpans.isEmpty,
+              let vocabulary = await ensureVocabularySession(for: vocabularyScope) else {
+            return result.text
+        }
         let candidateSpans = eligibleSpans.filter { span in
             vocabulary.hasCTCRescoringCandidates(text: span.text, tokenTimings: span.timings)
         }

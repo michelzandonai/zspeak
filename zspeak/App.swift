@@ -194,7 +194,7 @@ final class OverlayController {
         model.showLatency = UserDefaults.standard.bool(forKey: "showOverlayLatency")
         model.transientNotice = appState.transientNotice
         let trayModeEnabled = TrayLivePreview.isEnabled()
-        model.livePreviewEnabled = trayModeEnabled || promptModeManager.isEnabled || model.isResultExpanded
+        model.livePreviewEnabled = trayModeEnabled || promptModeManager.isEnabled
 
         // Nota: o tamanho do panel é auto-ajustado via KVO em OverlayPanel
         // (NSHostingController.preferredContentSize → adjustToPreferredSize)
