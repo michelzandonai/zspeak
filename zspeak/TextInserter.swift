@@ -165,14 +165,16 @@ struct TextInserter {
 
     /// Atalhos auxiliares podem mudar previousApp, mas não o destino deste ditado.
     /// As consultas AX IPC rodam fora da `@MainActor` para não atrasar o início da gravação.
-    @MainActor static func captureRecordingTarget() {
-        saveFocusedApp()
+    @MainActor static func captureRecordingTarget(targetPIDOverride: pid_t? = nil) {
+        if targetPIDOverride == nil {
+            saveFocusedApp()
+        }
         recordingTargetCaptureTask?.cancel()
         recordingTargetCaptureTask = nil
         recordingTargetGeneration &+= 1
         let generation = recordingTargetGeneration
         recordingTarget = nil
-        recordingAppPID = previousApp?.processIdentifier
+        recordingAppPID = targetPIDOverride ?? previousApp?.processIdentifier
 
         guard let pid = recordingAppPID, pid != ProcessInfo.processInfo.processIdentifier else { return }
         let customResolver = currentRecordingTargetResolver()

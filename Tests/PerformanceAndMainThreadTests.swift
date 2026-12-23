@@ -145,6 +145,64 @@ struct PerformanceAndMainThreadTests {
         }
     }
 
+    @Test("Fallback pós-falha do default executa refreshDevicesAsync e tenta próximo candidato")
+    @MainActor
+    func fallbackAfterDefaultStartFailureRefreshesDevices() async throws {
+        let isolated = TestUserDefaults(prefix: "perf-fallback-refresh")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        let manager = MicrophoneManager(
+            skipBundlePermissionCheck: true,
+            defaults: defaults,
+            observeSystemEvents: false
+        )
+        manager.authorizationStatusProvider = { .authorized }
+        manager.permissionState = .authorized
+        manager.useSystemDefault = true
+        let defaultUID = OSAllocatedUnfairLock<String?>(initialState: "dead-default")
+        manager.systemDefaultUIDProvider = { defaultUID.withLock { $0 } }
+        #expect(manager.canStartWithSystemDefaultWithoutRefresh() == true)
+
+        let discoverCalls = OSAllocatedUnfairLock(initialState: 0)
+        manager.connectedDevicesProvider = {
+            discoverCalls.withLock { $0 += 1 }
+            // Após a falha do default inicial, simula que o default virou bloqueado
+            // e há um microfone alternativo conectado e permitido.
+            defaultUID.withLock { $0 = "dead-default" }
+            manager.setBlocked("dead-default", blocked: true)
+            return [
+                MicrophoneInfo(id: "dead-default", name: "Morto", isConnected: true),
+                MicrophoneInfo(id: "usb-backup", name: "USB Backup", isConnected: true),
+            ]
+        }
+
+        let audioCapture = PerfFailDefaultThenSucceedBackupCapture()
+        let controller = RecordingController(
+            audioCapture: audioCapture,
+            transcriber: PerfStubTranscriber(),
+            textInserter: PerfStubTextInserter(),
+            microphoneManager: manager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+        controller.accessibilityGranted = true
+        controller.shouldRunLivePreview = { false }
+
+        controller.startRecordingIfIdle()
+        try await waitUntilOnMain(timeout: .seconds(5), interval: .milliseconds(5)) {
+            controller.state == .recording
+        }
+
+        #expect(discoverCalls.withLock { $0 } == 1)
+        #expect(await audioCapture.startedUIDs == [nil, "usb-backup"])
+
+        controller.cancelRecording()
+        try await waitUntilOnMain(timeout: .seconds(5), interval: .milliseconds(5)) {
+            controller.state == .idle
+        }
+    }
+
     @Test("TextInserter.captureRecordingTarget executa consulta AX fora da Main Thread")
     @MainActor
     func captureRecordingTargetRunsAXOffMainThread() async throws {
@@ -160,13 +218,9 @@ struct PerformanceAndMainThreadTests {
         let ranOnMainThread = OSAllocatedUnfairLock(initialState: true)
         let resolverCalls = OSAllocatedUnfairLock(initialState: 0)
 
-        // Simula um app externo usando um PID distinto (qualquer valor diferente do processo atual).
+        // Simula um app externo usando um PID distinto (sem depender de frontmostApplication).
         let fakeExternalPID: pid_t = ProcessInfo.processInfo.processIdentifier + 10_000
-        let fakeApp = PerfFakeRunningApp(pid: fakeExternalPID)
-        TextInserter.previousApp = fakeApp
 
-        // Quando previousApp != self e frontmost == self, saveFocusedApp() preserva previousApp.
-        // Caso o runner esteja em ambiente sem frontmost == self, garantimos via resolver.
         TextInserter.setRecordingTargetResolverForTests { _ in
             enteredResolver.withLock { $0 = true }
             ranOnMainThread.withLock { $0 = Thread.isMainThread }
@@ -176,22 +230,20 @@ struct PerformanceAndMainThreadTests {
         }
 
         let started = ContinuousClock.now
-        TextInserter.captureRecordingTarget()
+        TextInserter.captureRecordingTarget(targetPIDOverride: fakeExternalPID)
         let callDuration = ContinuousClock.now - started
 
         // Não deve bloquear a Main Thread esperando o semáforo do resolver AX.
         #expect(callDuration < .milliseconds(100))
 
-        // Se o ambiente de teste expôs um frontmost externo diferente, não exige captura do fakePID.
-        try await waitUntilOnMain(timeout: .seconds(1), interval: .milliseconds(10)) {
-            enteredResolver.withLock { $0 } || TextInserter.previousApp?.processIdentifier != fakeExternalPID
+        try await waitUntil(timeout: .seconds(2), interval: .milliseconds(5)) {
+            enteredResolver.withLock { $0 }
         }
         gate.signal()
         await TextInserter.awaitPendingRecordingTargetCapture()
 
-        if resolverCalls.withLock({ $0 }) > 0 {
-            #expect(ranOnMainThread.withLock { $0 } == false)
-        }
+        #expect(resolverCalls.withLock { $0 } == 1)
+        #expect(ranOnMainThread.withLock { $0 } == false)
     }
 
     @Test("CloudSyncManager calcula digests SHA-256 e grava manifesto com fsync fora da Main Thread")
@@ -425,15 +477,20 @@ private final class PerfStubTextInserter: TextInserting {
     func replaceLastPaste(_ newText: String) async -> Bool { true }
 }
 
-private final class PerfFakeRunningApp: NSRunningApplication, @unchecked Sendable {
-    private let fakePID: pid_t
-    init(pid: pid_t) {
-        self.fakePID = pid
-        super.init()
+private actor PerfFailDefaultThenSucceedBackupCapture: AudioCapturing {
+    private(set) var startedUIDs: [String?] = []
+    nonisolated func currentAudioLevel() -> Float { 0 }
+    nonisolated func isInputClipping() -> Bool { false }
+    func start(deviceUID: String?, onFirstSample: (@Sendable () -> Void)?, onSamples: (@Sendable ([Float]) -> Void)?) async throws {
+        startedUIDs.append(deviceUID)
+        if deviceUID == nil {
+            throw AudioCaptureError.invalidFormat
+        }
+        onFirstSample?()
     }
-    override var processIdentifier: pid_t { fakePID }
-    override var isTerminated: Bool { false }
-    override var localizedName: String? { "FakeExternalApp" }
+    func stop() async -> [Float] { [] }
+    func warmUp(deviceUID: String?) async throws {}
+    func coolDown() async {}
 }
 
 private final class PerfStubCloudClient: MacCloudSyncClientProtocol, Sendable {
