@@ -385,8 +385,11 @@ actor AudioCapture {
         return min(raw, 3600)
     }
 
-    private var engine: any AudioCaptureEngine
+    private var engine: (any AudioCaptureEngine)?
     private let engineFactory: @Sendable () -> any AudioCaptureEngine
+    /// True quando o engine inicial suporta vínculo direto ao dispositivo sem
+    /// alterar o DefaultInputDevice global nem criar aggregate device com a saída.
+    nonisolated let supportsDirectDeviceBinding: Bool
     private let systemDefaultUIDProvider: @Sendable () -> String?
     private let isBluetoothTransportProvider: @Sendable (String) -> Bool
     private let now: @Sendable () -> CFAbsoluteTime
@@ -406,9 +409,14 @@ actor AudioCapture {
     /// Enquanto `now() < autoRewarmBlockedUntil`, rewarms automáticos ficam bloqueados.
     private var autoRewarmBlockedUntil: CFAbsoluteTime?
     private var engineGeneration = UUID()
-    /// Religamentos feitos na sessão atual antes do primeiro sample.
+    /// Religamentos feitos na sessão atual (pré ou pós-primeiro-sample em Bluetooth).
     private var startupRecoveryAttempts = 0
     private static let maxStartupRecoveryAttempts = 3
+    /// Mantém o engine anterior vivo enquanto o novo abre o AUHAL (ou durante o
+    /// retry de 250 ms), evitando teardown imediato de eSCO no coreaudiod.
+    private var retainedEngineDuringRecovery: (any AudioCaptureEngine)?
+    private var recoveryRetryTask: Task<Void, Never>?
+    private var lastRecoveryTimestamp: CFAbsoluteTime?
     private let samplesBuffer = SynchronizedBuffer()
     /// Ring buffer alimentado pelo tap enquanto o engine está aberto em hot window.
     /// Seu conteúdo é prefixado ao início de cada gravação para eliminar perda do
@@ -437,6 +445,7 @@ actor AudioCapture {
     private var configObserver: NSObjectProtocol?
     private var currentDeviceUID: String?
     private var currentResolvedDeviceUID: String?
+    private var currentResolvedDeviceIsBluetooth = false
     /// Default input device original do HAL, salvo quando trocamos temporariamente.
     /// Restaurado em `stop()` ou em caso de erro durante `start()`.
     private var originalDefaultInputDeviceID: AudioDeviceID?
@@ -480,7 +489,7 @@ actor AudioCapture {
     private var timedSamplesHandler: (@Sendable (TimestampedAudioChunk) -> Void)?
 
     init(
-        engineFactory: @escaping @Sendable () -> any AudioCaptureEngine = { AVAudioEngine() },
+        engineFactory: (@Sendable () -> any AudioCaptureEngine)? = nil,
         systemDefaultUIDProvider: @escaping @Sendable () -> String? = { MicrophoneManager.halDefaultInputUID() },
         isBluetoothTransportProvider: @escaping @Sendable (String) -> Bool = { MicrophoneManager.isBluetoothTransport(deviceUID: $0) },
         now: @escaping @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() },
@@ -489,7 +498,16 @@ actor AudioCapture {
         defaultInputAccessor: SystemDefaultInputAccessor = .live,
         onHotWindowInvalidated: (@Sendable () -> Void)? = nil
     ) {
-        self.engineFactory = engineFactory
+        // Congela a escolha de engine na criação da instância para manter
+        // `supportsDirectDeviceBinding` invariante mesmo se o UserDefaults mudar em runtime.
+        let useVoiceProcessingAtInit = AudioCapture.isVoiceProcessingRequested()
+        let resolvedFactory: @Sendable () -> any AudioCaptureEngine = engineFactory ?? {
+            if useVoiceProcessingAtInit {
+                return AVAudioEngine()
+            }
+            return HALInputAudioEngine()
+        }
+        self.engineFactory = resolvedFactory
         self.systemDefaultUIDProvider = systemDefaultUIDProvider
         self.isBluetoothTransportProvider = isBluetoothTransportProvider
         self.now = now
@@ -497,7 +515,9 @@ actor AudioCapture {
         self.rewarmDebounce = rewarmDebounce
         self.defaultInputAccessor = defaultInputAccessor
         self.onHotWindowInvalidated = onHotWindowInvalidated
-        self.engine = engineFactory()
+        let initialEngine = resolvedFactory()
+        self.engine = initialEngine
+        self.supportsDirectDeviceBinding = initialEngine.supportsDirectDeviceBinding
     }
 
     func setOnHotWindowInvalidated(_ handler: (@Sendable () -> Void)?) {
@@ -647,17 +667,35 @@ actor AudioCapture {
         onHotWindowInvalidated?()
     }
 
+    private func cancelRecoveryState(releaseRetainedEngine: Bool = true) {
+        recoveryRetryTask?.cancel()
+        recoveryRetryTask = nil
+        lastRecoveryTimestamp = nil
+        if releaseRetainedEngine {
+            retainedEngineDuringRecovery = nil
+        }
+    }
+
     private func matchesHotWindow(deviceUID: String?) -> Bool {
-        guard isRunning, engine.isRunning, isHotWindowActive,
+        guard isRunning, engine?.isRunning == true, isHotWindowActive,
               hotWindowDeviceUID == deviceUID,
               let resolvedUID = deviceUID ?? systemDefaultUIDProvider() else { return false }
         return hotWindowResolvedDeviceUID == resolvedUID
     }
 
-    private func replaceEngine() {
+    private func replaceEngine(keepPreviousEngineForRecovery: Bool = false) {
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
             configObserver = nil
+        }
+        recoveryRetryTask?.cancel()
+        recoveryRetryTask = nil
+        if keepPreviousEngineForRecovery {
+            if retainedEngineDuringRecovery == nil {
+                retainedEngineDuringRecovery = engine
+            }
+        } else {
+            retainedEngineDuringRecovery = nil
         }
         engineGeneration = UUID()
         engine = engineFactory()
@@ -672,10 +710,28 @@ actor AudioCapture {
     var resamplerResetCount: Int { streamResampler.resetCount }
 
     /// Saúde da captura real, inclusive quando o Bluetooth mantém o engine
-    /// aparentemente ativo sem entregar buffers. Silêncio válido conta como áudio.
+    /// aparentemente ativo sem entregar buffers ou para momentaneamente antes
+    /// da notificação `.AVAudioEngineConfigurationChange`.
     func isReceivingAudio() -> Bool {
-        isRunning && engine.isRunning
-            && preRollBuffer.hasRecentActivity(now: now(), maxAge: RecordingController.firstSampleTimeoutSeconds)
+        guard isRunning else { return false }
+        let currentTime = now()
+        let maxAge = RecordingController.firstSampleTimeoutSeconds
+        let hasRecentSample = preRollBuffer.hasRecentActivity(now: currentTime, maxAge: maxAge)
+        let withinRecoveryGrace: Bool = {
+            guard let recoveryAt = lastRecoveryTimestamp else { return false }
+            let elapsed = currentTime - recoveryAt
+            return elapsed >= 0 && elapsed <= maxAge
+        }()
+        if engine?.isRunning == true {
+            return hasRecentSample || withinRecoveryGrace
+        }
+        // Em Bluetooth, o AVAudioEngine para ~240 ms antes de postar
+        // AVAudioEngineConfigurationChange (troca A2DP 48 kHz -> HFP 24 kHz)
+        // e também fica parado durante o retry de 250 ms.
+        guard isRecordingToMain.current, !isHotWindowActive, currentResolvedDeviceIsBluetooth else {
+            return false
+        }
+        return hasRecentSample || withinRecoveryGrace
     }
 
     /// Leitura não-isolated do nível de áudio. Evita hop para o actor no hotpath
@@ -723,12 +779,13 @@ actor AudioCapture {
         timedHandler: (@Sendable (TimestampedAudioChunk) -> Void)?
     ) async throws {
         cancelBackgroundHotWindowTasks()
+        cancelRecoveryState()
         resetAutoRewarmCircuitBreaker()
         let callTime = now()
 
         if isRunning && !isHotWindowActive {
-            engine.removeInputTap()
-            engine.stop()
+            engine?.removeInputTap()
+            engine?.stop()
             streamResampler.reset()
             isRunning = false
         }
@@ -777,6 +834,7 @@ actor AudioCapture {
         do {
             if canReusePrewarm {
                 currentResolvedDeviceUID = hotWindowResolvedDeviceUID
+                currentResolvedDeviceIsBluetooth = currentResolvedDeviceUID.map { isBluetoothTransportProvider($0) } ?? false
                 // Fast path real: HAL já está aberto desde o warmUp. O clique só
                 // promove o hot window para gravação ativa.
                 //
@@ -825,8 +883,8 @@ actor AudioCapture {
                     // ("mic específico às vezes não capta"); persistindo, o
                     // erro propaga e a orquestração cai para o próximo mic.
                     logger.error("start: engine falhou (\(String(describing: error), privacy: .private)) — retry único após 250ms")
-                    engine.stop()
-                    engine.removeInputTap()
+                    engine?.stop()
+                    engine?.removeInputTap()
                     streamResampler.reset()
                     try await Task.sleep(nanoseconds: 250_000_000)
                     replaceEngine()
@@ -837,11 +895,19 @@ actor AudioCapture {
                 logger.info("start: cold path \(String(format: "%.1f", (tEngineStart - callTime) * 1000), privacy: .public)ms")
             }
         } catch {
-            engine.stop()
-            engine.removeInputTap()
+            cancelRecoveryState()
+            if let observer = configObserver {
+                NotificationCenter.default.removeObserver(observer)
+                configObserver = nil
+            }
+            engine?.stop()
+            engine?.removeInputTap()
+            engine = nil
+            engineGeneration = UUID()
             streamResampler.reset()
             isRecordingToMain.set(false)
             isRunning = false
+            currentResolvedDeviceIsBluetooth = false
             liveSampleEmitter.deactivate()
             restoreSystemDefaultInput()
             throw error
@@ -871,8 +937,8 @@ actor AudioCapture {
         // Nunca abrir hot window em microfone Bluetooth: manter o input BT ativo
         // em idle derruba A2DP para HFP/eSCO e provoca oscilações de saída.
         // Ditado em Bluetooth usa o cold path ao acionar o atalho (timeout de 2 s).
-        if let targetUID = deviceUID ?? systemDefaultUIDProvider(),
-           isBluetoothTransportProvider(targetUID) {
+        let resolvedUID = deviceUID ?? systemDefaultUIDProvider()
+        if let targetUID = resolvedUID, isBluetoothTransportProvider(targetUID) {
             cancelBackgroundHotWindowTasks()
             if isHotWindowActive {
                 tearDownHotWindow()
@@ -892,7 +958,7 @@ actor AudioCapture {
 
         let warmMeta: [String: String] = ["scope": "warmup"]
 
-        if let uid = deviceUID {
+        if let uid = deviceUID, !supportsDirectDeviceBinding {
             logger.debug("warmUp: trocando default input do HAL para \(uid, privacy: .private)")
             do {
                 try await overrideSystemDefaultInput(uniqueID: uid, scope: "warmup")
@@ -902,13 +968,30 @@ actor AudioCapture {
             }
         }
 
+        cancelRecoveryState()
         replaceEngine()
+        guard let engine else { throw AudioCaptureError.audioUnitUnavailable }
+        if engine.supportsDirectDeviceBinding {
+            do {
+                // Usa o UID já verificado como não-Bluetooth (evita TOCTOU em warmUp(nil)).
+                try engine.bindInputDevice(uniqueID: deviceUID ?? resolvedUID)
+            } catch {
+                streamResampler.reset()
+                self.engine = nil
+                engineGeneration = UUID()
+                currentResolvedDeviceIsBluetooth = false
+                throw error
+            }
+        }
         engine.removeInputTap()
         applyVoiceProcessingIfRequested()
 
         let hwFormat = engine.inputFormat
         guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
             streamResampler.reset()
+            self.engine = nil
+            engineGeneration = UUID()
+            currentResolvedDeviceIsBluetooth = false
             restoreSystemDefaultInput()
             throw AudioCaptureError.invalidFormat
         }
@@ -927,7 +1010,14 @@ actor AudioCapture {
         PerfSignposter.end(iPrep, metadata: warmMeta)
 
         let iStart = PerfSignposter.begin(.engineStart, metadata: warmMeta)
-        currentResolvedDeviceUID = deviceUID ?? systemDefaultUIDProvider()
+        let finalResolvedUID = deviceUID ?? resolvedUID ?? systemDefaultUIDProvider()
+        currentResolvedDeviceUID = finalResolvedUID
+        currentResolvedDeviceIsBluetooth = finalResolvedUID.map { isBluetoothTransportProvider($0) } ?? false
+        if currentResolvedDeviceIsBluetooth {
+            tearDownHotWindow()
+            logger.info("warmUp: padrão virou Bluetooth durante preparo — preservando A2DP")
+            return
+        }
         do {
             try engine.start()
             PerfSignposter.end(iStart, metadata: warmMeta)
@@ -936,14 +1026,25 @@ actor AudioCapture {
             PerfSignposter.end(iStart, metadata: warmMeta)
             engine.removeInputTap()
             engine.stop()
+            self.engine = nil
+            engineGeneration = UUID()
             streamResampler.reset()
             restoreSystemDefaultInput()
             isRunning = false
             isHotWindowActive = false
             hotWindowDeviceUID = nil
             hotWindowResolvedDeviceUID = nil
+            currentResolvedDeviceIsBluetooth = false
             isRecordingToMain.set(false)
             throw error
+        }
+
+        if deviceUID == nil,
+           let latestDefault = systemDefaultUIDProvider(),
+           isBluetoothTransportProvider(latestDefault) {
+            tearDownHotWindow()
+            logger.info("warmUp: padrão virou Bluetooth durante abertura — desmontando hot window")
+            return
         }
 
         observeConfigurationChanges()
@@ -975,12 +1076,15 @@ actor AudioCapture {
         rewarmGeneration &+= 1
         rewarmTask?.cancel()
         rewarmTask = nil
+        cancelRecoveryState()
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
             configObserver = nil
         }
-        engine.removeInputTap()
-        engine.stop()
+        engine?.removeInputTap()
+        engine?.stop()
+        engine = nil
+        engineGeneration = UUID()
         restoreSystemDefaultInput()
         preRollBuffer.clear()
         liveSampleEmitter.deactivate()
@@ -988,6 +1092,7 @@ actor AudioCapture {
         isHotWindowActive = false
         hotWindowDeviceUID = nil
         hotWindowResolvedDeviceUID = nil
+        currentResolvedDeviceIsBluetooth = false
         isRunning = false
         isRecordingToMain.set(false)
         audioLevelMonitor.reset()
@@ -1003,7 +1108,10 @@ actor AudioCapture {
 
     /// Configura device, instala tap e inicia engine — pode lançar erro
     private func configureAndStartEngine(deviceUID: String?, baseMeta: [String: String] = [:]) async throws {
-        if let uid = deviceUID {
+        if engine?.supportsDirectDeviceBinding == true {
+            logger.debug("configureAndStartEngine: vinculando HAL input direto para \(deviceUID ?? "system-default", privacy: .private)")
+            try engine?.bindInputDevice(uniqueID: deviceUID)
+        } else if let uid = deviceUID {
             logger.debug("configureAndStartEngine: trocando default input do HAL para \(uid, privacy: .private)")
             try await overrideSystemDefaultInput(uniqueID: uid, scope: "start")
         } else {
@@ -1011,14 +1119,16 @@ actor AudioCapture {
         }
 
         // NB: engine já foi recriado pelo chamador (`start()`), garantindo que
-        // nasça alinhado com o default do HAL recém-trocado.
+        // nasça alinhado com o device escolhido.
         currentResolvedDeviceUID = deviceUID ?? systemDefaultUIDProvider()
+        currentResolvedDeviceIsBluetooth = currentResolvedDeviceUID.map { isBluetoothTransportProvider($0) } ?? false
         try openEngine(baseMeta: baseMeta)
     }
 
     /// Instala o tap e abre o engine no default atual do HAL. Síncrono: sem
     /// suspensão, um `stop()` concorrente não pode deixar o microfone aberto.
     private func openEngine(baseMeta: [String: String]) throws {
+        guard let engine else { throw AudioCaptureError.audioUnitUnavailable }
         engine.removeInputTap()
         applyVoiceProcessingIfRequested()
 
@@ -1058,7 +1168,7 @@ actor AudioCapture {
     /// o formato do input (o processamento muda o formato do node). Erro não é
     /// fatal — a captura segue crua, como sempre foi.
     private func applyVoiceProcessingIfRequested() {
-        guard Self.isVoiceProcessingRequested() else { return }
+        guard Self.isVoiceProcessingRequested(), let engine, !engine.supportsDirectDeviceBinding else { return }
         do {
             try engine.setVoiceProcessingEnabled(true)
             logger.info("Voice Processing habilitado no input")
@@ -1080,6 +1190,7 @@ actor AudioCapture {
     /// de ~74 ms na latência percebida até o primeiro sample chegar. Custo: mais
     /// callbacks/s (~94 vs ~12), cada um ainda é barato (RMS via vDSP + resample).
     private func installTap() {
+        guard let engine else { return }
         // Capturas nonisolated dos helpers usados pelo tap — evitam cruzar o actor
         // no hotpath (o tap roda na render thread, não no actor).
         let mainBuffer = samplesBuffer
@@ -1218,6 +1329,16 @@ actor AudioCapture {
     /// Para a gravação, drena buffers em voo e volta para hot window.
     func stop() async -> [Float] {
         guard isRunning else {
+            cancelRecoveryState()
+            if let observer = configObserver {
+                NotificationCenter.default.removeObserver(observer)
+                configObserver = nil
+            }
+            engine?.removeInputTap()
+            engine?.stop()
+            engine = nil
+            engineGeneration = UUID()
+            currentResolvedDeviceIsBluetooth = false
             restoreSystemDefaultInput()
             streamResampler.reset()
             liveSampleEmitter.flush()
@@ -1253,12 +1374,15 @@ actor AudioCapture {
         liveSampleEmitter.flush()
         liveSampleEmitter.deactivate()
         preRollBuffer.clear()
-        let resolvedIsBluetooth = currentResolvedDeviceUID.map { isBluetoothTransportProvider($0) } ?? false
+        cancelRecoveryState()
+        let resolvedIsBluetooth = currentResolvedDeviceIsBluetooth
+            || (currentResolvedDeviceUID.map { isBluetoothTransportProvider($0) } ?? false)
         // Quando não houve override, o AVAudioEngine acompanha o default input do
         // sistema — se o default virou Bluetooth durante a gravação (mesmo com
         // deviceUID explícito igual ao default anterior), desmontamos o hot window.
         let currentDefaultIsBluetooth = isBluetoothDevice(uid: nil)
-        if timedSamplesHandler != nil || overriddenDefaultInputDeviceID != nil || resolvedIsBluetooth || currentDefaultIsBluetooth {
+        let keepDirectBoundHotWindow = (engine?.supportsDirectDeviceBinding == true) && (currentDeviceUID != nil)
+        if !isRunning || engine == nil || timedSamplesHandler != nil || overriddenDefaultInputDeviceID != nil || resolvedIsBluetooth || (!keepDirectBoundHotWindow && currentDefaultIsBluetooth) {
             // Desmonta o hot window imediatamente em modo combinado, quando
             // sobrescrevemos o default input global, ou em entrada Bluetooth
             // (devolve AirPods/headset para A2DP assim que a fala termina).
@@ -1324,7 +1448,9 @@ actor AudioCapture {
     private func observeConfigurationChanges() {
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
+            configObserver = nil
         }
+        guard let engine else { return }
 
         let generation = engineGeneration
         configObserver = NotificationCenter.default.addObserver(
@@ -1390,24 +1516,32 @@ actor AudioCapture {
         // porque o tap nunca chega a receber o primeiro buffer. Regressão
         // intermitente introduzida na Onda 1 (reinstalação do observer em
         // warmUp expôs mais esses callbacks benignos).
-        guard firstSampleTimestamp != nil || !engine.isRunning else {
+        guard firstSampleTimestamp != nil || !(engine?.isRunning ?? false) else {
             logger.debug("handleConfigurationChange: ignorado (pré-primeiro-sample, HAL estabilizando)")
             return
         }
 
-        // Engine derrubado antes do primeiro sample (AirPods alternando entre
-        // música e chamada mudam o formato no meio da abertura). Sem religar, o
-        // usuário espera o watchdog inteiro e recebe erro.
-        if firstSampleTimestamp == nil, recoverStartup() { return }
+        // Engine derrubado antes do primeiro sample — ou logo após em Bluetooth
+        // (AirPods alternando A2DP 48 kHz <-> HFP 24 kHz derrubam o engine mesmo
+        // depois dos primeiros buffers). Sem religar, o usuário perde a gravação.
+        if (firstSampleTimestamp == nil || currentResolvedDeviceIsBluetooth), recoverCapture() { return }
 
         endInterruptedCapture()
     }
 
     private func endInterruptedCapture() {
-        engine.stop()
-        engine.removeInputTap()
+        cancelRecoveryState()
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configObserver = nil
+        }
+        engine?.stop()
+        engine?.removeInputTap()
+        engine = nil
+        engineGeneration = UUID()
         isRunning = false
         isRecordingToMain.set(false)
+        currentResolvedDeviceIsBluetooth = false
         audioLevelMonitor.reset()
         streamResampler.reset()
         if isHotWindowActive {
@@ -1420,31 +1554,55 @@ actor AudioCapture {
 
     /// Reabre a captura com engine novo, no formato atual do HAL. Limitado por
     /// sessão para não entrar em loop com um device instável; esgotado o limite,
-    /// o watchdog do controller segue para o próximo microfone.
+    /// o watchdog do controller segue para o próximo microfone ou encerra a fala.
     /// Só religa no mesmo microfone: se o padrão mudou (AirPods desconectados),
     /// quem escolhe o próximo é o controller, que respeita os bloqueados.
-    private func recoverStartup() -> Bool {
+    private func recoverCapture() -> Bool {
+        let canRecoverSameDevice: Bool
+        if let explicitUID = currentDeviceUID, supportsDirectDeviceBinding {
+            canRecoverSameDevice = (try? defaultInputAccessor.findDeviceID(explicitUID)) != nil
+        } else {
+            canRecoverSameDevice = systemDefaultUIDProvider() == currentResolvedDeviceUID
+        }
         guard startupRecoveryAttempts < Self.maxStartupRecoveryAttempts,
-              systemDefaultUIDProvider() == currentResolvedDeviceUID else { return false }
+              canRecoverSameDevice else { return false }
         startupRecoveryAttempts += 1
-        engine.stop()
-        engine.removeInputTap()
+        lastRecoveryTimestamp = now()
+        let isPostFirstSample = firstSampleTimestamp != nil
+        engine?.stop()
+        engine?.removeInputTap()
         streamResampler.reset()
-        firstSampleScheduled.reset()
-        firstResampleLogged.reset()
-        replaceEngine()
+        if !isPostFirstSample {
+            firstSampleScheduled.reset()
+            firstResampleLogged.reset()
+        }
+        // No AVAudioEngine, reter a instância anterior durante a abertura do novo
+        // engine evita queda de refcount (teardown imediato de eSCO). No HALInputAudioEngine,
+        // stop() já libera o AudioUnit diretamente.
+        let keepPreviousEngine = currentResolvedDeviceIsBluetooth && !(engine?.supportsDirectDeviceBinding == true)
+        replaceEngine(keepPreviousEngineForRecovery: keepPreviousEngine)
         observeConfigurationChanges()
         do {
-            try openEngine(baseMeta: ["path": "startup_recovery"])
-            logger.notice("recoverStartup: microfone religado (tentativa \(self.startupRecoveryAttempts, privacy: .public))")
+            if engine?.supportsDirectDeviceBinding == true {
+                try engine?.bindInputDevice(uniqueID: currentDeviceUID)
+            }
+            try openEngine(baseMeta: ["path": isPostFirstSample ? "bluetooth_recovery" : "startup_recovery"])
+            // Mantém o engine anterior vivo até o novo abrir o AUHAL para evitar
+            // teardown imediato de eSCO (ping-pong tsco -> tacl -> tsco).
+            retainedEngineDuringRecovery = nil
+            logger.notice("recoverCapture: microfone religado (tentativa \(self.startupRecoveryAttempts, privacy: .public), posPrimeiroSample=\(isPostFirstSample, privacy: .public))")
             return true
         } catch {
-            logger.error("recoverStartup: falhou (\(String(describing: error), privacy: .private))")
+            logger.error("recoverCapture: falhou (\(String(describing: error), privacy: .private))")
             guard startupRecoveryAttempts < Self.maxStartupRecoveryAttempts else { return false }
             // O HAL ainda está renegociando o formato: mesma espera do `start()`.
             let generation = engineGeneration
-            Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(250))
+            recoveryRetryTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    return
+                }
                 await self?.retryStartupRecovery(generation: generation)
             }
             return true
@@ -1452,9 +1610,11 @@ actor AudioCapture {
     }
 
     private func retryStartupRecovery(generation: UUID) {
-        guard generation == engineGeneration, isRunning, isRecordingToMain.current,
-              !isHotWindowActive, firstSampleTimestamp == nil, !engine.isRunning else { return }
-        if !recoverStartup() { endInterruptedCapture() }
+        guard generation == engineGeneration, !Task.isCancelled, isRunning, isRecordingToMain.current,
+              !isHotWindowActive, (firstSampleTimestamp == nil || currentResolvedDeviceIsBluetooth),
+              !(engine?.isRunning ?? false) else { return }
+        recoveryRetryTask = nil
+        if !recoverCapture() { endInterruptedCapture() }
     }
 
     /// Exposto para testes — simula uma mudança de configuração do engine
@@ -1562,7 +1722,7 @@ actor AudioCapture {
         return original
     }
 
-    private nonisolated static func currentCoreAudioDefaultInputDeviceID() -> AudioDeviceID? {
+    nonisolated static func currentCoreAudioDefaultInputDeviceID() -> AudioDeviceID? {
         var deviceID: AudioDeviceID = 0
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
@@ -1596,7 +1756,7 @@ actor AudioCapture {
     }
 
     /// Busca o AudioDeviceID do CoreAudio pelo uniqueID do AVCaptureDevice
-    private nonisolated static func findCoreAudioDeviceID(for uniqueID: String) throws -> AudioDeviceID {
+    nonisolated static func findCoreAudioDeviceID(for uniqueID: String) throws -> AudioDeviceID {
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,

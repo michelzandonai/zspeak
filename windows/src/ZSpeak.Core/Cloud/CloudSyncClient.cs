@@ -99,7 +99,7 @@ public sealed class CloudSyncClient : ICloudSyncClient, IDisposable
         }
 
         _deviceName = string.IsNullOrWhiteSpace(deviceName) ? Environment.MachineName : deviceName;
-        _appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.0.115" : appVersion;
+        _appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.0.117" : appVersion;
     }
 
     public Task<CloudAuthConfigResponse> GetAuthConfigAsync(string baseUrl, CancellationToken cancellationToken = default)

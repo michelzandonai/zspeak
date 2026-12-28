@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import zspeak
@@ -332,6 +333,61 @@ struct RecordingControllerTests {
         #expect(controller.errorMessage == nil)
         controller.cancelRecording()
         try await waitUntil(interval: .milliseconds(5)) { await audioCapture.stopCount == 2 }
+    }
+
+    @Test("RecordingController + AudioCapture real: queda AirPods pós-1º sample antes da notificação não encerra gravação")
+    func airpodsDropBeforeConfigurationNotificationContinuesRecording() async throws {
+        let isolated = TestUserDefaults(prefix: "recording-airpods-recovery")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+        let factory = ControllerBluetoothEngineFactory()
+        let audioCapture = AudioCapture(
+            engineFactory: { factory.makeEngine() },
+            systemDefaultUIDProvider: { "airpods-pro-3" },
+            isBluetoothTransportProvider: { $0 == "airpods-pro-3" }
+        )
+        let microphoneManager = MicrophoneManager(skipBundlePermissionCheck: true, defaults: defaults, observeSystemEvents: false)
+        microphoneManager.authorizationStatusProvider = { .authorized }
+        microphoneManager.refreshPermissionState()
+        microphoneManager.systemDefaultUIDProvider = { "airpods-pro-3" }
+        microphoneManager.isBluetoothTransportProvider = { $0 == "airpods-pro-3" }
+        microphoneManager.connectedDevicesProvider = {
+            [MicrophoneInfo(id: "airpods-pro-3", name: "AirPods Pro", isConnected: true)]
+        }
+        microphoneManager.refreshDevices()
+
+        let controller = RecordingController(
+            audioCapture: audioCapture,
+            transcriber: LiveFakeTranscriber(),
+            textInserter: RecordingTextInserterSpy(),
+            microphoneManager: microphoneManager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+        controller.accessibilityGranted = true
+
+        controller.startRecordingIfIdle()
+        try await waitUntil { factory.latest?.isRunning == true }
+        let droppedEngine = try #require(factory.latest)
+        let enginesBefore = factory.count
+        droppedEngine.emit(samples: Array(repeating: 0.1, count: 1_600))
+        try await waitUntilOnMain(interval: .milliseconds(5)) { controller.state == .recording }
+
+        // Engine para imediatamente na troca A2DP 48 kHz -> HFP 24 kHz, mas a
+        // notificação só chega ~240 ms depois — após ao menos 1 tick de 250 ms do monitor.
+        droppedEngine.stop()
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(controller.state == .recording)
+        #expect(controller.errorMessage == nil)
+
+        droppedEngine.notifyConfigurationChange()
+        try await waitUntil { factory.count == enginesBefore + 1 && factory.latest?.isRunning == true }
+        factory.latest?.emit(samples: Array(repeating: 0.1, count: 4_000))
+
+        controller.stopRecordingIfActive()
+        try await waitUntilOnMain(timeout: .seconds(5), interval: .milliseconds(10)) { controller.state == .idle }
+        #expect(controller.errorMessage == nil)
+        #expect(controller.lastTranscription == "texto final")
     }
 
     @Test("Atualiza dispositivos antes de gravar para reconhecer AirPods recém-conectados")
@@ -1086,4 +1142,46 @@ private actor ControlledSourceSwitchCapture: AudioCapturing {
     func coolDown() {}
     func setReceiving(_ value: Bool) { receiving = value; healthChecks = 0 }
     func isReceivingAudio() -> Bool { healthChecks += 1; return receiving }
+}
+
+private final class ControllerBluetoothEngineFactory: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engines: [ControllerBluetoothEngine] = []
+
+    var count: Int { lock.withLock { engines.count } }
+    var latest: ControllerBluetoothEngine? { lock.withLock { engines.last } }
+
+    func makeEngine() -> any AudioCaptureEngine {
+        let engine = ControllerBluetoothEngine()
+        lock.withLock { engines.append(engine) }
+        return engine
+    }
+}
+
+private final class ControllerBluetoothEngine: NSObject, AudioCaptureEngine, @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    private var tap: AVAudioNodeTapBlock?
+
+    var isRunning: Bool { lock.withLock { running } }
+    var inputFormat: AVAudioFormat { AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)! }
+    var configurationChangeSource: AnyObject { self }
+    func setVoiceProcessingEnabled(_ enabled: Bool) throws {}
+    func installInputTap(_ block: @escaping AVAudioNodeTapBlock) { lock.withLock { tap = block } }
+    func removeInputTap() { lock.withLock { tap = nil } }
+    func prepare() {}
+    func start() throws { lock.withLock { running = true } }
+    func stop() { lock.withLock { running = false } }
+
+    func emit(samples: [Float]) {
+        guard let callback = lock.withLock({ tap }) else { return }
+        let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(max(1, samples.count)))!
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        for (index, sample) in samples.enumerated() { buffer.floatChannelData![0][index] = sample }
+        callback(buffer, AVAudioTime(sampleTime: 0, atRate: 16_000))
+    }
+
+    func notifyConfigurationChange() {
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: self)
+    }
 }

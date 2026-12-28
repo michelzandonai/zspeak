@@ -56,6 +56,17 @@ struct MicrophonePage: View {
                     ZSRowLabel("Usar padrão do sistema", systemImage: "mic.fill", color: .red, subtitle: "Segue o microfone escolhido no macOS")
                 }
 
+                if mic.useSystemDefault {
+                    Toggle(isOn: $mic.preferLocalMicrophoneOverBluetooth) {
+                        ZSRowLabel(
+                            "Preservar áudio nos fones Bluetooth",
+                            systemImage: "airpodspro",
+                            color: .teal,
+                            subtitle: "Usa canal separado no microfone do Mac/USB (~0 ms) sem alterar o som nos fones"
+                        )
+                    }
+                }
+
                 Picker(selection: $hotWindowIdleCooldownSeconds) {
                     ForEach(Self.idleCooldownOptions, id: \.seconds) { option in
                         Text(option.label).tag(option.seconds)
@@ -77,9 +88,10 @@ struct MicrophonePage: View {
                     emptyMicrophoneState
                         .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
                 } else {
+                    let preferredID = preferredMicrophoneID
                     List {
                         ForEach(microphoneManager.microphones) { mic in
-                            micRow(for: mic)
+                            micRow(for: mic, preferredID: preferredID)
                         }
                         .onMove { offsets, destination in
                             microphoneManager.reorder(fromOffsets: offsets, toOffset: destination)
@@ -110,6 +122,9 @@ struct MicrophonePage: View {
             Task { await appState.warmUpAudioCapture() }
         }
         .onChange(of: microphoneManager.useSystemDefault) { _, _ in
+            Task { await appState.warmUpAudioCapture() }
+        }
+        .onChange(of: microphoneManager.preferLocalMicrophoneOverBluetooth) { _, _ in
             Task { await appState.warmUpAudioCapture() }
         }
         .onChange(of: microphoneManager.blockedMicrophoneIDs) { _, _ in
@@ -159,10 +174,10 @@ struct MicrophonePage: View {
     }
 
     @ViewBuilder
-    private func micRow(for mic: MicrophoneInfo) -> some View {
+    private func micRow(for mic: MicrophoneInfo, preferredID: String?) -> some View {
         let isBlocked = microphoneManager.isBlocked(mic.id)
         let isActive = microphoneManager.activeMicrophoneID == mic.id
-        let isPreferred = preferredMicrophoneID == mic.id && !isActive && !isBlocked
+        let isPreferred = preferredID == mic.id && !isActive && !isBlocked
 
         HStack(spacing: 10) {
             ZSSettingsIcon(
@@ -222,7 +237,9 @@ struct MicrophonePage: View {
         if let activeID = microphoneManager.activeMicrophoneID {
             return activeID
         }
-        guard !microphoneManager.useSystemDefault else { return nil }
-        return microphoneManager.connectedMicrophones().first?.id
+        if let explicitCandidate = microphoneManager.recordingCandidateUIDs().first ?? nil {
+            return explicitCandidate
+        }
+        return nil
     }
 }
