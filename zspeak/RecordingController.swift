@@ -236,10 +236,10 @@ final class RecordingController {
             return .coolDown
         }
         let systemDefault = microphoneManager.systemDefaultUIDProvider()
-        // Evita sequestrar o microfone padrão global do macOS em idle (inclusive
-        // quando o padrão atual está bloqueado — elimina ping-pong de override):
-        // só mantém hot-window quando o candidato já é o padrão atual do sistema.
-        if let firstCandidate {
+        // Sem vínculo direto (AVAudioEngine), evita sequestrar o microfone padrão
+        // global do macOS em idle. Com vínculo direto (AUHAL input-only), pode
+        // manter hot-window no microfone local sem tocar nos AirPods.
+        if let firstCandidate, !audioCapture.supportsDirectDeviceBinding {
             guard let systemDefault, firstCandidate == systemDefault else {
                 return .coolDown
             }
@@ -283,10 +283,26 @@ final class RecordingController {
     }
 
     /// Desmonta o hot-window imediatamente (antes do debounce de rota) quando o
-    /// microfone padrão muda ou vira Bluetooth, evitando migração do engine ocioso.
+    /// microfone padrão muda ou vira Bluetooth. Com vínculo direto (AUHAL input-only),
+    /// preserva/promove o microfone físico local para não derrubar o áudio A2DP.
     func handleImmediateRouteChange() {
         guard !isRecordingOrPreparing else { return }
-        Task { await audioCapture.coolDown() }
+        guard audioCapture.supportsDirectDeviceBinding else {
+            Task { await audioCapture.coolDown() }
+            return
+        }
+        guard isModelReady else {
+            Task { await audioCapture.coolDown() }
+            return
+        }
+        switch resolveHotWindowEligibility(requireModelReady: true) {
+        case .ignore:
+            return
+        case .warmUp(let deviceUID) where deviceUID != nil:
+            Task { try? await audioCapture.warmUp(deviceUID: deviceUID) }
+        case .coolDown, .warmUp:
+            Task { await audioCapture.coolDown() }
+        }
     }
 
     func coolDownAudioCapture() async {

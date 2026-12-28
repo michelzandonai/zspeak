@@ -14,6 +14,9 @@ import Foundation
 /// Abstrai `AudioCapture` para testes que precisam simular start/stop
 /// sem abrir o HAL.
 protocol AudioCapturing: Actor {
+    /// True quando a captura vincula o microfone diretamente (ex.: AUHAL input-only),
+    /// sem alterar o dispositivo padrão global nem criar aggregate device com a saída.
+    nonisolated var supportsDirectDeviceBinding: Bool { get }
     /// Leitura não-isolated do nível atual (UI faz pull em 30 Hz).
     nonisolated func currentAudioLevel() -> Float
     /// Clipping recente na captação (aviso "mic muito alto" na UI).
@@ -85,6 +88,8 @@ enum RecordingSourceSwitchError: LocalizedError {
 }
 
 extension AudioCapturing {
+    nonisolated var supportsDirectDeviceBinding: Bool { false }
+
     func switchSource(deviceUID: String?, includesSystemAudio: Bool) async throws {
         throw RecordingSourceSwitchError.unsupported
     }

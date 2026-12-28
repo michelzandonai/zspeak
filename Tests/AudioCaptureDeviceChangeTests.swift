@@ -5,10 +5,15 @@ import Testing
 
 @Suite("AudioCapture - Reconexão de microfone")
 struct AudioCaptureDeviceChangeTests {
-    private func makeCapture(_ factory: SimulatedCaptureEngineFactory, _ route: SimulatedInputRoute) -> AudioCapture {
+    private func makeCapture(
+        _ factory: SimulatedCaptureEngineFactory,
+        _ route: SimulatedInputRoute,
+        bluetoothUIDs: Set<String> = []
+    ) -> AudioCapture {
         AudioCapture(
             engineFactory: { factory.makeEngine() },
             systemDefaultUIDProvider: { route.uid },
+            isBluetoothTransportProvider: { bluetoothUIDs.contains($0) },
             now: { route.time }
         )
     }
@@ -314,6 +319,225 @@ struct AudioCaptureDeviceChangeTests {
         #expect(plain == [0.3, 0.4])
         await capture.coolDown()
     }
+
+    @Test("AirPods Pro derrubam engine após 1º sample (A2DP 48 kHz -> HFP 24 kHz): mantém saúde, religa, retém engine anterior e libera no stop")
+    func bluetoothDropAfterFirstSampleRecoversRetainsAndReleases() async throws {
+        let factory = WeakSimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        route.uid = "airpods-pro-3"
+        let engine1AliveDuringEngine2Start = AtomicBool()
+        let capture = AudioCapture(
+            engineFactory: { factory.makeEngine() },
+            systemDefaultUIDProvider: { route.uid },
+            isBluetoothTransportProvider: { $0 == "airpods-pro-3" },
+            now: { route.time }
+        )
+        let firstSample = AtomicInt()
+
+        try await capture.start(onFirstSample: { firstSample.increment() })
+        let enginesBefore = factory.count
+        let engine1Index = enginesBefore
+        factory.latest?.emit(samples: [0.1, 0.2])
+        try await waitUntil { await capture.firstSampleTimestamp != nil }
+        #expect(firstSample.current == 1)
+
+        // Simula o intervalo de ~240 ms em que o AVAudioEngine já parou, mas
+        // ainda não postou AVAudioEngineConfigurationChange.
+        factory.latest?.stop()
+        #expect(await capture.isReceivingAudio() == true)
+
+        factory.onStart = { [factory] index in
+            if index == engine1Index + 1 {
+                engine1AliveDuringEngine2Start.set(factory.isAlive(index: engine1Index))
+            }
+        }
+        factory.latest?.notifyConfigurationChange()
+
+        try await waitUntil { factory.count == enginesBefore + 1 && factory.latest?.isRunning == true }
+        #expect(engine1AliveDuringEngine2Start.current == true, "Engine anterior deve ficar vivo enquanto o novo abre para evitar teardown de eSCO")
+        #expect(await capture.isCapturing == true)
+        #expect(await capture.isReceivingAudio() == true)
+        #expect(factory.isAlive(index: engine1Index) == false, "Engine anterior deve ser liberado após o novo iniciar")
+
+        let engine2Index = factory.count
+        factory.latest?.emit(samples: [0.3, 0.4])
+        #expect(firstSample.current == 1, "onFirstSample não pode disparar novamente após recuperação")
+
+        let samples = await capture.stop()
+        #expect(samples == [0.1, 0.2, 0.3, 0.4])
+        #expect(await capture.isHot == false)
+        #expect(factory.isAlive(index: engine2Index) == false, "Engine Bluetooth deve ser desalocado no stop() para devolver A2DP")
+    }
+
+    @Test("Recuperação Bluetooth pós-1º sample faz retry de 250 ms após falha mantendo saúde")
+    func bluetoothRecoveryAfterFirstSampleRetriesOnStartFailure() async throws {
+        let factory = SimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        route.uid = "airpods-pro-3"
+        let capture = makeCapture(factory, route, bluetoothUIDs: ["airpods-pro-3"])
+
+        try await capture.start()
+        factory.latest.emit(samples: [0.1, 0.2])
+        try await waitUntil { await capture.firstSampleTimestamp != nil }
+
+        let enginesBefore = factory.count
+        factory.failNextStart()
+        factory.latest.stop()
+        factory.latest.notifyConfigurationChange()
+
+        try await waitUntil { factory.count == enginesBefore + 1 }
+        #expect(await capture.isReceivingAudio() == true, "Durante o retry de 250 ms, captura deve continuar saudável")
+
+        try await waitUntil { factory.count == enginesBefore + 2 && factory.latest.isRunning }
+        factory.latest.emit(samples: [0.5, 0.6])
+        let samples = await capture.stop()
+        #expect(samples == [0.1, 0.2, 0.5, 0.6])
+    }
+
+    @Test("Retirar AirPods após 1º sample (padrão mudou) encerra sem religar e preserva fala")
+    func bluetoothRemovalAfterFirstSampleDoesNotRecover() async throws {
+        let factory = SimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        route.uid = "airpods-pro-3"
+        let capture = makeCapture(factory, route, bluetoothUIDs: ["airpods-pro-3"])
+
+        try await capture.start()
+        factory.latest.emit(samples: [0.6, 0.8])
+        try await waitUntil { await capture.firstSampleTimestamp != nil }
+
+        let enginesBefore = factory.count
+        route.uid = "macbook-microphone"
+        factory.latest.stop()
+        factory.latest.notifyConfigurationChange()
+
+        try await waitUntil { await capture.isCapturing == false }
+        #expect(factory.count == enginesBefore)
+        #expect(await capture.isReceivingAudio() == false)
+        #expect(await capture.stop() == [0.6, 0.8])
+    }
+
+    @Test("Recuperação Bluetooth pós-1º sample respeita limite de 3 tentativas e preserva fala")
+    func bluetoothRecoveryAfterFirstSampleIsBounded() async throws {
+        let factory = SimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        route.uid = "airpods-pro-3"
+        let capture = makeCapture(factory, route, bluetoothUIDs: ["airpods-pro-3"])
+
+        try await capture.start()
+        factory.latest.emit(samples: [0.1])
+        try await waitUntil { await capture.firstSampleTimestamp != nil }
+
+        let enginesBefore = factory.count
+        for attempt in 1...3 {
+            let dropped = factory.latest
+            dropped.stop()
+            dropped.notifyConfigurationChange()
+            try await waitUntil { factory.count == enginesBefore + attempt && factory.latest.isRunning }
+        }
+        factory.latest.emit(samples: [0.2])
+        factory.latest.stop()
+        factory.latest.notifyConfigurationChange()
+
+        try await waitUntil { await capture.isCapturing == false }
+        #expect(factory.count == enginesBefore + 3)
+        #expect(await capture.isReceivingAudio() == false)
+        #expect(await capture.stop() == [0.1, 0.2])
+    }
+
+    @Test("Morte silenciosa do engine Bluetooth tolera janela de 2 s e expira depois")
+    func bluetoothSilentEngineStopExpiresAfterGraceWindow() async throws {
+        let factory = SimulatedCaptureEngineFactory()
+        let route = SimulatedInputRoute()
+        route.uid = "airpods-pro-3"
+        let capture = makeCapture(factory, route, bluetoothUIDs: ["airpods-pro-3"])
+
+        try await capture.start()
+        factory.latest.emit(samples: [0.25])
+        try await waitUntil { await capture.firstSampleTimestamp != nil }
+
+        factory.latest.stop()
+        route.time += 1.0
+        #expect(await capture.isReceivingAudio() == true)
+        route.time += 1.5
+        #expect(await capture.isReceivingAudio() == false)
+        #expect(await capture.stop() == [0.25])
+    }
+
+    @Test("Vínculo direto (AUHAL) religa device explícito enquanto padrão é AirPods e encerra se ele sumir")
+    func directBindingRecoveryFollowsExplicitDeviceAvailability() async throws {
+        let factory = SimulatedCaptureEngineFactory(supportsDirectDeviceBinding: true)
+        let route = SimulatedInputRoute()
+        route.uid = "airpods-pro-3"
+        let explicitAvailable = AtomicBool()
+        explicitAvailable.set(true)
+        let accessor = AudioCapture.SystemDefaultInputAccessor(
+            findDeviceID: { uid in
+                guard uid == "builtin-mic", explicitAvailable.current else {
+                    throw AudioCaptureError.coreAudioDeviceNotFound(uid: uid)
+                }
+                return 42
+            },
+            currentID: { 99 },
+            setID: { _ in Issue.record("Vínculo direto não deve alterar o DefaultInputDevice global") }
+        )
+        let capture = AudioCapture(
+            engineFactory: { factory.makeEngine() },
+            systemDefaultUIDProvider: { route.uid },
+            isBluetoothTransportProvider: { $0 == "airpods-pro-3" },
+            now: { route.time },
+            defaultInputAccessor: accessor
+        )
+
+        try await capture.start(deviceUID: "builtin-mic")
+        let enginesBefore = factory.count
+        let dropped = factory.latest
+        dropped.stop()
+        dropped.notifyConfigurationChange()
+
+        try await waitUntil { factory.count == enginesBefore + 1 && factory.latest.isRunning }
+        #expect(await capture.isCapturing == true)
+        #expect(factory.boundUIDs.last == "builtin-mic")
+
+        explicitAvailable.set(false)
+        let afterUnavailable = factory.count
+        factory.latest.stop()
+        factory.latest.notifyConfigurationChange()
+        try await waitUntil { await capture.isCapturing == false }
+        #expect(factory.count == afterUnavailable)
+        _ = await capture.stop()
+    }
+}
+
+private final class WeakSimulatedCaptureEngineFactory: @unchecked Sendable {
+    private final class WeakBox {
+        weak var value: SimulatedCaptureEngine?
+        init(_ value: SimulatedCaptureEngine) { self.value = value }
+    }
+
+    private let lock = NSLock()
+    private var totalCount = 0
+    private var weakEngines: [Int: WeakBox] = [:]
+    var onStart: (@Sendable (Int) -> Void)?
+
+    var count: Int { lock.withLock { totalCount } }
+    var latest: SimulatedCaptureEngine? { lock.withLock { weakEngines[totalCount]?.value } }
+
+    func isAlive(index: Int) -> Bool {
+        lock.withLock { weakEngines[index]?.value != nil }
+    }
+
+    func makeEngine() -> any AudioCaptureEngine {
+        let engine = SimulatedCaptureEngine()
+        let index: Int = lock.withLock {
+            totalCount += 1
+            weakEngines[totalCount] = WeakBox(engine)
+            return totalCount
+        }
+        engine.onStart = { [weak self] in
+            self?.onStart?(index)
+        }
+        return engine
+    }
 }
 
 /// Simula a rota e o relógio sem mudar dispositivos ou preferências do Mac.
@@ -336,14 +560,24 @@ private final class SimulatedCaptureEngineFactory: @unchecked Sendable {
     private let lock = NSLock()
     private var engines: [SimulatedCaptureEngine] = []
     private var failsNextStart = false
+    private var storedBoundUIDs: [String?] = []
+    let supportsDirectDeviceBinding: Bool
+
+    init(supportsDirectDeviceBinding: Bool = false) {
+        self.supportsDirectDeviceBinding = supportsDirectDeviceBinding
+    }
 
     func failNextStart() { lock.withLock { failsNextStart = true } }
 
     var count: Int { lock.withLock { engines.count } }
+    var boundUIDs: [String?] { lock.withLock { storedBoundUIDs } }
     var latest: SimulatedCaptureEngine { lock.withLock { engines.last! } }
 
     func makeEngine() -> any AudioCaptureEngine {
-        let engine = SimulatedCaptureEngine()
+        let engine = SimulatedCaptureEngine(supportsDirectDeviceBinding: supportsDirectDeviceBinding)
+        engine.onBind = { [self] uid in
+            lock.withLock { storedBoundUIDs.append(uid) }
+        }
         lock.withLock {
             engine.failsStart = failsNextStart
             failsNextStart = false
@@ -357,7 +591,18 @@ private final class SimulatedCaptureEngine: NSObject, AudioCaptureEngine, @unche
     private let lock = NSLock()
     private var running = false
     private var tap: AVAudioNodeTapBlock?
+    let supportsDirectDeviceBinding: Bool
     var failsStart = false
+    var onBind: (@Sendable (String?) -> Void)?
+    var onStart: (@Sendable () -> Void)?
+
+    init(supportsDirectDeviceBinding: Bool = false) {
+        self.supportsDirectDeviceBinding = supportsDirectDeviceBinding
+    }
+
+    func bindInputDevice(uniqueID: String?) throws {
+        onBind?(uniqueID)
+    }
 
     var isRunning: Bool { lock.withLock { running } }
     var inputFormat: AVAudioFormat { AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)! }
@@ -367,6 +612,7 @@ private final class SimulatedCaptureEngine: NSObject, AudioCaptureEngine, @unche
     func removeInputTap() { lock.withLock { tap = nil } }
     func prepare() {}
     func start() throws {
+        onStart?()
         if failsStart { throw AudioCaptureError.invalidFormat }
         lock.withLock { running = true }
     }

@@ -55,6 +55,14 @@ final class MicrophoneManager {
             defaults.set(useSystemDefault, forKey: "useSystemDefaultMic")
         }
     }
+    /// Quando ativo (padrão), se o microfone padrão do macOS for Bluetooth,
+    /// prefere o microfone físico local (embutido/USB) para evitar que os fones
+    /// saiam de A2DP 48 kHz estéreo e reduzir a latência de início (~0 ms).
+    var preferLocalMicrophoneOverBluetooth: Bool {
+        didSet {
+            defaults.set(preferLocalMicrophoneOverBluetooth, forKey: Self.preferLocalMicrophoneOverBluetoothKey)
+        }
+    }
     /// Microfones BLOQUEADOS: nunca são usados — nem como preferido, nem como
     /// fallback, nem quando são o padrão do sistema (a captura redireciona
     /// para o primeiro permitido).
@@ -75,6 +83,7 @@ final class MicrophoneManager {
     private let defaults: UserDefaults
 
     static let blockedIDsKey = "blockedMicrophoneIDs"
+    static let preferLocalMicrophoneOverBluetoothKey = "preferLocalMicrophoneOverBluetooth"
 
     /// Seam testável do UID do device padrão do sistema (xctest headless pode
     /// não expor AVCaptureDevice). Consulta o HAL primeiro: é ao default do HAL
@@ -90,6 +99,13 @@ final class MicrophoneManager {
     @ObservationIgnored
     var isBluetoothTransportProvider: @Sendable (String) -> Bool = {
         MicrophoneManager.isBluetoothTransport(deviceUID: $0)
+    }
+
+    /// Seam testável para identificar microfones físicos locais (embutido/USB/etc.),
+    /// excluindo Bluetooth, virtuais (Teams) e Continuity/iPhone.
+    @ObservationIgnored
+    var isLocalMicrophoneProvider: @Sendable (String) -> Bool = {
+        MicrophoneManager.isLocalPhysicalMicrophone(deviceUID: $0)
     }
 
     @ObservationIgnored
@@ -178,6 +194,30 @@ final class MicrophoneManager {
     /// Consulta CoreAudio para identificar se o dispositivo usa transporte Bluetooth
     /// (útil para recomendar ou aplicar idle cool-down preservando áudio A2DP).
     nonisolated static func isBluetoothTransport(deviceUID: String) -> Bool {
+        guard let info = transportInfo(deviceUID: deviceUID) else { return false }
+        return info.transport == kAudioDeviceTransportTypeBluetooth
+            || info.transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    /// True apenas para microfones físicos locais com canais de entrada (embutido, USB,
+    /// Thunderbolt, PCI, FireWire ou AVB). Exclui Bluetooth, dispositivos virtuais e Continuity.
+    nonisolated static func isLocalPhysicalMicrophone(deviceUID: String) -> Bool {
+        guard let info = transportInfo(deviceUID: deviceUID) else { return false }
+        guard hasInputChannels(deviceID: info.deviceID) else { return false }
+        switch info.transport {
+        case kAudioDeviceTransportTypeBuiltIn,
+             kAudioDeviceTransportTypeUSB,
+             kAudioDeviceTransportTypeThunderbolt,
+             kAudioDeviceTransportTypePCI,
+             kAudioDeviceTransportTypeFireWire,
+             kAudioDeviceTransportTypeAVB:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private nonisolated static func transportInfo(deviceUID: String) -> (deviceID: AudioDeviceID, transport: UInt32)? {
         var devicesAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -186,13 +226,13 @@ final class MicrophoneManager {
         var dataSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(
             AudioObjectID(kAudioObjectSystemObject), &devicesAddress, 0, nil, &dataSize
-        ) == noErr, dataSize > 0 else { return false }
+        ) == noErr, dataSize > 0 else { return nil }
 
         let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
         var devices = [AudioDeviceID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(
             AudioObjectID(kAudioObjectSystemObject), &devicesAddress, 0, nil, &dataSize, &devices
-        ) == noErr else { return false }
+        ) == noErr else { return nil }
 
         for deviceID in devices {
             var uidRef: Unmanaged<CFString>?
@@ -218,12 +258,31 @@ final class MicrophoneManager {
             )
             guard AudioObjectGetPropertyData(
                 deviceID, &transportAddress, 0, nil, &transportSize, &transport
-            ) == noErr else { return false }
-
-            return transport == kAudioDeviceTransportTypeBluetooth
-                || transport == kAudioDeviceTransportTypeBluetoothLE
+            ) == noErr else { return nil }
+            return (deviceID, transport)
         }
-        return false
+        return nil
+    }
+
+    private nonisolated static func hasInputChannels(deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize) == noErr,
+              dataSize >= UInt32(MemoryLayout<AudioBufferList>.size) else { return false }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(dataSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, raw) == noErr else {
+            return false
+        }
+        let bufferList = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return bufferList.contains { $0.mNumberChannels > 0 }
     }
 
     @ObservationIgnored
@@ -293,7 +352,14 @@ final class MicrophoneManager {
         }
 
         if useSystemDefault {
-            if !defaultBlocked { return [nil] }
+            if !defaultBlocked {
+                let defaultIsBluetooth = defaultUID.map { isBluetoothTransportProvider($0) } ?? false
+                if preferLocalMicrophoneOverBluetooth, defaultIsBluetooth,
+                   let localMic = firstAllowedLocalMicrophone(in: allowedConnected) {
+                    return [localMic.id, nil]
+                }
+                return [nil]
+            }
             return allowedConnected.prefix(1).map { $0.id as String? }
         }
 
@@ -309,12 +375,25 @@ final class MicrophoneManager {
         return candidates
     }
 
-    /// Indica se o início da gravação pode usar diretamente o padrão do sistema sem
+    /// Indica se o início da gravação pode usar diretamente o candidato atual sem
     /// enumerar dispositivos via `AVCaptureDevice` (evita bloquear a Main Thread no hotkey).
     func canStartWithSystemDefaultWithoutRefresh() -> Bool {
         guard useSystemDefault else { return false }
         guard let defaultUID = systemDefaultUIDProvider() else { return true }
-        return !blockedMicrophoneIDs.contains(defaultUID)
+        guard !blockedMicrophoneIDs.contains(defaultUID) else { return false }
+        if preferLocalMicrophoneOverBluetooth, isBluetoothTransportProvider(defaultUID) {
+            let allowedConnected = microphones.filter {
+                $0.isConnected && !blockedMicrophoneIDs.contains($0.id)
+            }
+            return firstAllowedLocalMicrophone(in: allowedConnected) != nil
+        }
+        return true
+    }
+
+    private func firstAllowedLocalMicrophone(in allowedConnected: [MicrophoneInfo]) -> MicrophoneInfo? {
+        allowedConnected.first {
+            !isBluetoothTransportProvider($0.id) && isLocalMicrophoneProvider($0.id)
+        }
     }
 
     var isPermissionGranted: Bool {
@@ -335,6 +414,11 @@ final class MicrophoneManager {
             self.useSystemDefault = defaults.bool(forKey: defaultKey)
         } else {
             self.useSystemDefault = true
+        }
+        if defaults.object(forKey: Self.preferLocalMicrophoneOverBluetoothKey) != nil {
+            self.preferLocalMicrophoneOverBluetooth = defaults.bool(forKey: Self.preferLocalMicrophoneOverBluetoothKey)
+        } else {
+            self.preferLocalMicrophoneOverBluetooth = true
         }
         self.blockedMicrophoneIDs = Set(
             defaults.stringArray(forKey: Self.blockedIDsKey) ?? []

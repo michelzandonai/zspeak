@@ -654,4 +654,83 @@ struct AudioCaptureHardwareTests {
             }
         }
     }
+
+    @Test("HALInputAudioEngine captura microfone local em hot-window (< 50 ms) sem alterar o padrão do macOS")
+    func halInputEngineCapturesWithoutChangingSystemDefault() async throws {
+        guard ProcessInfo.processInfo.environment["CI"] == nil else { return }
+
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external],
+            mediaType: .audio,
+            position: .unspecified
+        )
+        guard let builtIn = session.devices.first(where: { $0.uniqueID.contains("BuiltIn") }) else { return }
+
+        try await withRealAudioDevice {
+            let defaultBefore = MicrophoneManager.halDefaultInputUID()
+            let capture = AudioCapture(engineFactory: { HALInputAudioEngine() })
+            #expect(capture.supportsDirectDeviceBinding == true)
+
+            try await capture.warmUp(deviceUID: builtIn.uniqueID)
+            #expect(MicrophoneManager.halDefaultInputUID() == defaultBefore)
+            try await waitUntil(timeout: .seconds(2), interval: .milliseconds(10)) {
+                await capture.isReceivingAudio()
+            }
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            try await capture.start(deviceUID: builtIn.uniqueID)
+            try await waitUntil(timeout: .seconds(2), interval: .milliseconds(5)) {
+                await capture.firstSampleTimestamp != nil
+            }
+            let latencyMs = ((await capture.firstSampleTimestamp ?? t0) - (await capture.startCalledTimestamp ?? t0)) * 1000
+            #expect(latencyMs < 50, "Fast path no HALInputAudioEngine deve ser < 50 ms (medido: \(latencyMs) ms)")
+            #expect(MicrophoneManager.halDefaultInputUID() == defaultBefore)
+
+            try await Task.sleep(for: .milliseconds(150))
+            let samples = await capture.stop()
+            #expect(!samples.isEmpty)
+            #expect(await capture.isHot == true)
+            #expect(MicrophoneManager.halDefaultInputUID() == defaultBefore)
+
+            await capture.coolDown()
+            #expect(await capture.isCapturing == false)
+            #expect(MicrophoneManager.halDefaultInputUID() == defaultBefore)
+        }
+    }
+
+    @Test("HALInputAudioEngine start sem bind falha explicitamente e stop concorrente é seguro")
+    func halInputEngineRejectsUnboundStartAndSurvivesConcurrentStop() async throws {
+        guard ProcessInfo.processInfo.environment["CI"] == nil else { return }
+
+        let unbound = HALInputAudioEngine()
+        do {
+            try unbound.start()
+            Issue.record("Esperado erro ao chamar start() sem bind prévio")
+        } catch let error as AudioCaptureError {
+            if case .audioUnitUnavailable = error {
+                // Comportamento esperado: não re-binda silenciosamente sem tap.
+            } else {
+                Issue.record("Erro inesperado: \(error)")
+            }
+        }
+
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external],
+            mediaType: .audio,
+            position: .unspecified
+        )
+        guard let builtIn = session.devices.first(where: { $0.uniqueID.contains("BuiltIn") }) else { return }
+
+        try await withRealAudioDevice {
+            let engine = HALInputAudioEngine()
+            for _ in 0..<5 {
+                try engine.bindInputDevice(uniqueID: builtIn.uniqueID)
+                let prepareTask = Task.detached { engine.prepare() }
+                let stopTask = Task.detached { engine.stop() }
+                await prepareTask.value
+                await stopTask.value
+                #expect(engine.isRunning == false)
+            }
+        }
+    }
 }

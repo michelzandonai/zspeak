@@ -624,6 +624,184 @@ struct BluetoothHotWindowTests {
         controller.isModelReady = false
         #expect(controller.resolveHotWindowEligibility(requireModelReady: true) == .ignore)
     }
+
+    @Test("preferLocalMicrophoneOverBluetooth escolhe mic físico local sobre AirPods, ignora virtuais e faz fallback se ausente")
+    @MainActor
+    func preferLocalMicrophoneOverBluetoothPolicy() {
+        let isolated = TestUserDefaults(prefix: "bt-prefer-local")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        let micManager = MicrophoneManager(
+            skipBundlePermissionCheck: true,
+            defaults: defaults,
+            observeSystemEvents: false
+        )
+        #expect(micManager.preferLocalMicrophoneOverBluetooth == true)
+        micManager.permissionState = .authorized
+        micManager.useSystemDefault = true
+        micManager.systemDefaultUIDProvider = { "airpods-pro" }
+        micManager.isBluetoothTransportProvider = { $0 == "airpods-pro" }
+        micManager.isLocalMicrophoneProvider = { $0 == "builtin-mic" || $0 == "usb-mic" }
+        defaults.set(["virtual-teams", "iphone-continuity", "airpods-pro", "builtin-mic"], forKey: "microphonePriorityOrder")
+        micManager.connectedDevicesProvider = {
+            [
+                MicrophoneInfo(id: "virtual-teams", name: "Teams Audio", isConnected: true),
+                MicrophoneInfo(id: "iphone-continuity", name: "iPhone", isConnected: true),
+                MicrophoneInfo(id: "airpods-pro", name: "AirPods Pro", isConnected: true),
+                MicrophoneInfo(id: "builtin-mic", name: "MacBook Pro Microphone", isConnected: true),
+            ]
+        }
+        micManager.refreshDevices()
+
+        // Ignora virtual/Continuity e prefere o mic físico local, mantendo AirPods como fallback.
+        #expect(micManager.recordingCandidateUIDs() == ["builtin-mic", nil])
+        #expect(micManager.canStartWithSystemDefaultWithoutRefresh() == true)
+
+        // Desligando o toggle, volta a usar diretamente o padrão do sistema (AirPods).
+        micManager.preferLocalMicrophoneOverBluetooth = false
+        #expect(micManager.recordingCandidateUIDs() == [nil])
+        micManager.preferLocalMicrophoneOverBluetooth = true
+
+        // Sem mic físico local (ex.: MacBook fechado sem USB), cai para o padrão Bluetooth.
+        micManager.connectedDevicesProvider = {
+            [
+                MicrophoneInfo(id: "virtual-teams", name: "Teams Audio", isConnected: true),
+                MicrophoneInfo(id: "airpods-pro", name: "AirPods Pro", isConnected: true),
+            ]
+        }
+        micManager.refreshDevices()
+        #expect(micManager.recordingCandidateUIDs() == [nil])
+        #expect(micManager.canStartWithSystemDefaultWithoutRefresh() == false)
+    }
+
+    @Test("Vínculo direto (AUHAL) mantém hot-window no mic local com AirPods padrão sem alterar default global")
+    @MainActor
+    func directBindingKeepsLocalHotWindowOverBluetoothDefault() async throws {
+        let isolated = TestUserDefaults(prefix: "bt-direct-binding")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        let factory = BluetoothTestEngineFactory(supportsDirectDeviceBinding: true)
+        let fakeHAL = BluetoothTestDefaultInputHAL(
+            devices: ["builtin-mic": 10, "airpods-pro": 20],
+            currentID: 20
+        )
+        let micCapture = AudioCapture(
+            engineFactory: { factory.makeEngine() },
+            systemDefaultUIDProvider: { fakeHAL.currentUID },
+            isBluetoothTransportProvider: { $0 == "airpods-pro" },
+            idleCooldownProvider: { 0 },
+            defaultInputAccessor: fakeHAL.accessor
+        )
+        let recordingCapture = RecordingAudioCapture(
+            microphone: micCapture,
+            includesSystemAudio: { false },
+            includesMicrophone: { true }
+        )
+        #expect(recordingCapture.supportsDirectDeviceBinding == true)
+
+        let micManager = MicrophoneManager(
+            skipBundlePermissionCheck: true,
+            defaults: defaults,
+            observeSystemEvents: false
+        )
+        micManager.permissionState = .authorized
+        micManager.useSystemDefault = true
+        micManager.systemDefaultUIDProvider = { fakeHAL.currentUID }
+        micManager.isBluetoothTransportProvider = { $0 == "airpods-pro" }
+        micManager.isLocalMicrophoneProvider = { $0 == "builtin-mic" }
+        micManager.connectedDevicesProvider = {
+            [
+                MicrophoneInfo(id: "airpods-pro", name: "AirPods Pro", isConnected: true),
+                MicrophoneInfo(id: "builtin-mic", name: "MacBook Pro Microphone", isConnected: true),
+            ]
+        }
+        micManager.refreshDevices()
+
+        let controller = RecordingController(
+            audioCapture: recordingCapture,
+            transcriber: EligibilityStubTranscriber(),
+            textInserter: EligibilityStubTextInserter(),
+            microphoneManager: micManager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+
+        #expect(controller.resolveHotWindowEligibility(requireModelReady: true) == .warmUp(deviceUID: "builtin-mic"))
+        await controller.warmUpAudioCapture()
+        #expect(await micCapture.isHot == true)
+        #expect(factory.boundUIDs == ["builtin-mic"])
+        #expect(fakeHAL.setCalls.isEmpty, "Nunca deve alterar DefaultInputDevice global com vínculo direto")
+        #expect(fakeHAL.currentID == 20)
+
+        factory.latest.emit(samples: [0.2, 0.4])
+        let firstSample = AtomicInt()
+        try await micCapture.start(deviceUID: "builtin-mic", onFirstSample: { firstSample.increment() })
+        #expect(firstSample.current == 1)
+        #expect(factory.startCount == 1, "Deve usar fast path sem recriar o engine")
+
+        let samples = await micCapture.stop()
+        #expect(samples == [0.2, 0.4])
+        #expect(await micCapture.isHot == true, "Hot-window local deve permanecer ativo mesmo com AirPods como padrão")
+        #expect(fakeHAL.setCalls.isEmpty)
+        await micCapture.coolDown()
+    }
+
+    @Test("Troca de MacBook para AirPods com vínculo direto preserva hot-window no microfone local")
+    @MainActor
+    func directBindingRouteChangeToBluetoothKeepsLocalHotWindow() async throws {
+        let isolated = TestUserDefaults(prefix: "bt-direct-route-change")
+        defer { isolated.cleanup() }
+        let defaults = isolated.defaults
+
+        let route = BluetoothTestRoute(uid: "builtin-mic")
+        let factory = BluetoothTestEngineFactory(supportsDirectDeviceBinding: true)
+        let micCapture = AudioCapture(
+            engineFactory: { factory.makeEngine() },
+            systemDefaultUIDProvider: { route.uid },
+            isBluetoothTransportProvider: { $0 == "airpods-pro" },
+            now: { route.time },
+            idleCooldownProvider: { 0 }
+        )
+        let recordingCapture = RecordingAudioCapture(
+            microphone: micCapture,
+            includesSystemAudio: { false },
+            includesMicrophone: { true }
+        )
+        let micManager = MicrophoneManager(
+            skipBundlePermissionCheck: true,
+            defaults: defaults,
+            observeSystemEvents: false
+        )
+        micManager.permissionState = .authorized
+        micManager.useSystemDefault = true
+        micManager.systemDefaultUIDProvider = { route.uid }
+        micManager.isBluetoothTransportProvider = { $0 == "airpods-pro" }
+        micManager.isLocalMicrophoneProvider = { $0 == "builtin-mic" }
+        micManager.connectedDevicesProvider = {
+            [
+                MicrophoneInfo(id: "builtin-mic", name: "MacBook Pro Microphone", isConnected: true),
+                MicrophoneInfo(id: "airpods-pro", name: "AirPods Pro", isConnected: true),
+            ]
+        }
+        micManager.refreshDevices()
+
+        let controller = RecordingController(
+            audioCapture: recordingCapture,
+            transcriber: EligibilityStubTranscriber(),
+            textInserter: EligibilityStubTextInserter(),
+            microphoneManager: micManager,
+            userDefaults: defaults
+        )
+        controller.isModelReady = true
+
+        route.uid = "airpods-pro"
+        controller.handleImmediateRouteChange()
+        try await waitUntil { await micCapture.isHot == true }
+        #expect(factory.boundUIDs.last == "builtin-mic")
+        await micCapture.coolDown()
+    }
 }
 
 // MARK: - Doubles isolados (sem dependência de hardware)
@@ -697,15 +875,28 @@ private final class BluetoothTestEngineFactory: @unchecked Sendable {
     private let lock = NSLock()
     private var engines: [BluetoothTestEngine] = []
     private var starts = 0
+    private var storedBoundUIDs: [String?] = []
+    let supportsDirectDeviceBinding: Bool
+
+    init(supportsDirectDeviceBinding: Bool = false) {
+        self.supportsDirectDeviceBinding = supportsDirectDeviceBinding
+    }
 
     var count: Int { lock.withLock { engines.count } }
     var startCount: Int { lock.withLock { starts } }
+    var boundUIDs: [String?] { lock.withLock { storedBoundUIDs } }
     var latest: BluetoothTestEngine { lock.withLock { engines.last! } }
 
     func makeEngine() -> any AudioCaptureEngine {
-        let engine = BluetoothTestEngine { [self] in
-            lock.withLock { starts += 1 }
-        }
+        let engine = BluetoothTestEngine(
+            supportsDirectDeviceBinding: supportsDirectDeviceBinding,
+            onBind: { [self] uid in
+                lock.withLock { storedBoundUIDs.append(uid) }
+            },
+            onStart: { [self] in
+                lock.withLock { starts += 1 }
+            }
+        )
         lock.withLock { engines.append(engine) }
         return engine
     }
@@ -715,10 +906,22 @@ private final class BluetoothTestEngine: NSObject, AudioCaptureEngine, @unchecke
     private let lock = NSLock()
     private var running = false
     private var tap: AVAudioNodeTapBlock?
+    let supportsDirectDeviceBinding: Bool
+    private let onBind: @Sendable (String?) -> Void
     private let onStart: @Sendable () -> Void
 
-    init(onStart: @escaping @Sendable () -> Void) {
+    init(
+        supportsDirectDeviceBinding: Bool = false,
+        onBind: @escaping @Sendable (String?) -> Void = { _ in },
+        onStart: @escaping @Sendable () -> Void
+    ) {
+        self.supportsDirectDeviceBinding = supportsDirectDeviceBinding
+        self.onBind = onBind
         self.onStart = onStart
+    }
+
+    func bindInputDevice(uniqueID: String?) throws {
+        onBind(uniqueID)
     }
 
     var isRunning: Bool { lock.withLock { running } }

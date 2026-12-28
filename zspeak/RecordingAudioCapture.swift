@@ -38,6 +38,10 @@ actor RecordingAudioCapture: AudioCapturing {
         self.includesMicrophone = includesMicrophone
     }
 
+    nonisolated var supportsDirectDeviceBinding: Bool {
+        microphone.supportsDirectDeviceBinding
+    }
+
     nonisolated func currentAudioLevel() -> Float {
         combinedMode.current ? levelMonitor.currentLevel() : microphone.currentAudioLevel()
     }
