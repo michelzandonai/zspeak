@@ -4,6 +4,11 @@
 
 Aceito. O macOS usa o Parakeet Ultra a partir da versão 1.0.70. O Windows usa o Parakeet TDT 0.6B v3.
 
+## Decisão de 29/12/2026 (v1.0.118) — Modo automático Core ML e transcrição incremental
+
+- **Compute units do encoder no macOS:** alteramos `Transcriber.preferredEncoderComputeUnits` de `.cpuAndGPU` para `.all` (com override opcional via `defaults write com.zspeak.app asrEncoderComputeUnits <all|ane|gpu>`). Em medição real no Apple M3 Pro com o Parakeet Ultra (`int8`), forçar `.cpuAndGPU` elevava cada janela para 424–428 ms, enquanto `.all` entregou texto idêntico em 51 ms (áudio curto de 2,8 s) e 99 ms (áudio longo de 13,3 s), contra 80 ms e 106 ms em `.cpuAndNeuralEngine`.
+- **Transcrição incremental em falas longas (> 12 s):** durante o ditado com prévia ao vivo ativa, cada bloco confirmado pela janela deslizante (cortado no trecho mais silencioso entre 8 s e 12 s) passa pelo mesmo preparo final do batch (`high-pass → Silero VAD → normalização de loudness → padding de 250 ms`, dispensando blocos sem fala) seguido de Parakeet Ultra + rescoring CTC no escopo do app destino, em segundo plano enquanto o usuário continua falando. No encerramento, o `RecordingController` valida o alinhamento bit a bit (fingerprints de 16 amostras no início e na fronteira do corte, sem troca de fonte, sem retry de microfone e mesmo escopo de vocabulário) e transcreve apenas a cauda restante — mantendo a finalização em latência quase constante em vez de reprocessar toda a fala desde `t = 0`. Qualquer divergência ou falha de bloco cai automaticamente para o batch completo. O histórico continua gravando 100% do áudio original.
+
 ## Decisão de 18/11/2026 para o macOS
 
 O Parakeet Ultra roda com a FluidAudio 0.18.3 e Core ML, em um cache próprio do zspeak. O vocabulário acústico usa bônus zero, similaridade mínima de 0,70 e pré-checagem de candidatos. O resgate puramente acústico fica desligado para preservar palavras comuns em dicionários pequenos. A prévia usa o decodificador sem reforço acústico e passa pelos aliases do app. A transcrição final usa o contexto de vocabulário do destino. Arquivos usam o vocabulário completo.

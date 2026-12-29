@@ -7,6 +7,41 @@ struct LiveTranscriptionUpdate: Sendable, Equatable {
     let confidence: Float
 }
 
+/// Prefixo de áudio já transcrito com qualidade final durante uma gravação longa.
+/// Os fingerprints de amostras brutas (início da sessão e borda do último corte)
+/// garantem alinhamento bit a bit antes de reaproveitar o prefixo no encerramento.
+struct LiveCommittedPrefix: Sendable, Equatable {
+    static let fingerprintLength = 16
+
+    let text: String
+    let committedSampleCount: Int
+    let startFingerprint: [UInt32]
+    let endFingerprint: [UInt32]
+
+    /// Confirma que `samples` começa com exatamente as mesmas amostras brutas
+    /// já confirmadas (início em 0 e fronteira em `committedSampleCount`, bit a bit).
+    func matchesPrefix(of samples: [Float]) -> Bool {
+        guard committedSampleCount >= Self.fingerprintLength,
+              committedSampleCount <= samples.count,
+              startFingerprint.count == Self.fingerprintLength,
+              endFingerprint.count == Self.fingerprintLength else {
+            return false
+        }
+        for index in 0..<Self.fingerprintLength {
+            if samples[index].bitPattern != startFingerprint[index] {
+                return false
+            }
+        }
+        let tailStart = committedSampleCount - Self.fingerprintLength
+        for offset in 0..<Self.fingerprintLength {
+            if samples[tailStart + offset].bitPattern != endFingerprint[offset] {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 protocol LiveTranscriptionSession: Sendable {
     func append(_ samples: [Float]) async
     func finish() async throws -> String
@@ -15,20 +50,33 @@ protocol LiveTranscriptionSession: Sendable {
     /// apenas a inferência CoreML em voo antes de retornar, evitando concorrência
     /// nos mesmos `MLModel`s quando o batch final iniciar.
     func cancelImmediately() async
+    /// Encerra a sessão no encerramento da gravação e devolve o prefixo já
+    /// confirmado com qualidade final, se disponível e íntegro.
+    func cancelImmediatelyReturningCommittedPrefix() async -> LiveCommittedPrefix?
 }
 
 extension LiveTranscriptionSession {
     func cancelImmediately() async {
         await cancel()
     }
+
+    func cancelImmediatelyReturningCommittedPrefix() async -> LiveCommittedPrefix? {
+        await cancelImmediately()
+        return nil
+    }
 }
 
 actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
     typealias PreviewTranscriber = @Sendable ([Float]) async throws -> String
 
+    private enum InFlightKind {
+        case preview
+        case commit
+    }
+
     private static let sampleRate = 16_000
     private static let minimumPreviewSamples = sampleRate
-    private static let previewStrideSamples = 12_000
+    private static let previewStrideSamples = 8_000
     /// Silêncio curto à esquerda (100 ms) para evitar corte do primeiro fonema no preview.
     static let leadingPaddingSamples = 1_600
     /// Silêncio curto à direita (200 ms) para estabilidade de borda do encoder.
@@ -45,6 +93,10 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
     private static let commitCutWindowSamples = Int(0.240 * Double(sampleRate))
 
     private let transcribePreview: PreviewTranscriber
+    /// Pipeline final (ex.: Parakeet Ultra + CTC) usado nos blocos confirmados.
+    /// Quando `nil`, usa `transcribePreview` apenas para exibição visual (sem
+    /// reaproveitamento incremental no stop).
+    private let transcribeCommit: PreviewTranscriber?
     private let onUpdate: @Sendable (LiveTranscriptionUpdate) -> Void
     private let conditionAudio: Bool
 
@@ -55,6 +107,13 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
     private var reusablePaddedBuffer: [Float] = []
     /// Texto dos trechos já commitados — prefixo estável do preview.
     private var confirmedText = ""
+    /// Quantidade contígua de amostras 16 kHz já finalizadas com `transcribeCommit`.
+    private var committedSampleCount = 0
+    private var committedStartFingerprint: [UInt32]?
+    private var committedEndFingerprint: [UInt32]?
+    private var committedPrefixInvalidated = false
+    private var allowCommitCompletionWhileClosing = false
+    private var inFlightKind: InFlightKind?
     private var lastRequestedSampleCount = 0
     private var lastPublishedText = ""
     private var isProcessing = false
@@ -64,10 +123,12 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
 
     init(
         transcribePreview: @escaping PreviewTranscriber,
+        transcribeCommit: PreviewTranscriber? = nil,
         onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void,
         conditionAudio: Bool = true
     ) {
         self.transcribePreview = transcribePreview
+        self.transcribeCommit = transcribeCommit
         self.onUpdate = onUpdate
         self.conditionAudio = conditionAudio
     }
@@ -93,16 +154,50 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         await closeProcessing(waitForInFlight: true)
     }
 
-    private func closeProcessing(waitForInFlight: Bool) async {
+    /// Encerra a sessão no stop da gravação preservando os blocos já finalizados.
+    /// Se um commit final já estiver em voo no CoreML, deixa-o concluir em vez de
+    /// descartar o resultado e retranscrevê-lo na cauda.
+    func cancelImmediatelyReturningCommittedPrefix() async -> LiveCommittedPrefix? {
+        let shouldPreserveInFlightCommit = inFlightKind == .commit
+            && transcribeCommit != nil
+            && !committedPrefixInvalidated
+        await closeProcessing(
+            waitForInFlight: true,
+            preserveInFlightCommit: shouldPreserveInFlightCommit
+        )
+        guard transcribeCommit != nil,
+              !committedPrefixInvalidated,
+              committedSampleCount > 0,
+              let startFingerprint = committedStartFingerprint,
+              let endFingerprint = committedEndFingerprint else {
+            return nil
+        }
+        return LiveCommittedPrefix(
+            text: confirmedText,
+            committedSampleCount: committedSampleCount,
+            startFingerprint: startFingerprint,
+            endFingerprint: endFingerprint
+        )
+    }
+
+    private func closeProcessing(
+        waitForInFlight: Bool,
+        preserveInFlightCommit: Bool = false
+    ) async {
         isClosed = true
         pendingPreview = false
+        allowCommitCompletionWhileClosing = preserveInFlightCommit
         let task = processingTask
-        task?.cancel()
+        if !preserveInFlightCommit {
+            task?.cancel()
+        }
         if waitForInFlight {
             // CoreML pode estar dentro de uma prediction não cancelável. Espera
             // esse trabalho terminar antes do batch final usar o mesmo ANE.
             await task?.value
         }
+        allowCommitCompletionWhileClosing = false
+        inFlightKind = nil
         processingTask = nil
         samples = []
         reusableWorkBuffer = []
@@ -133,12 +228,37 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
                 windowSize: Self.commitCutWindowSamples,
                 searchEnd: Self.commitWindowSamples
             )
-            let commitChunk = takePreparedBuffer(from: samples[0..<cut])
+            let fpLength = LiveCommittedPrefix.fingerprintLength
+            let startFP: [UInt32]? = (committedSampleCount == 0 && cut >= fpLength)
+                ? samples[0..<fpLength].map(\.bitPattern)
+                : nil
+            let endFP: [UInt32]? = (cut >= fpLength)
+                ? samples[(cut - fpLength)..<cut].map(\.bitPattern)
+                : nil
+            // Quando há pipeline final (`transcribeCommit`), entrega o trecho bruto
+            // para que o preparo final (high-pass + Silero VAD + loudness + padding)
+            // rode com paridade exata ao batch, evitando amplificar ruído sem fala.
+            let commitChunk: [Float]
+            let shouldReclaimBuffer: Bool
+            if transcribeCommit != nil {
+                commitChunk = Array(samples[0..<cut])
+                shouldReclaimBuffer = false
+            } else {
+                commitChunk = takePreparedBuffer(from: samples[0..<cut])
+                shouldReclaimBuffer = true
+            }
             samples.removeFirst(cut)
             lastRequestedSampleCount = samples.count
             pendingPreview = true
+            inFlightKind = .commit
             processingTask = Task { [weak self] in
-                await self?.processCommit(commitChunk)
+                await self?.processCommit(
+                    commitChunk,
+                    rawSampleCount: cut,
+                    startFingerprint: startFP,
+                    endFingerprint: endFP,
+                    reclaimBuffer: shouldReclaimBuffer
+                )
             }
             return
         }
@@ -146,6 +266,7 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
         lastRequestedSampleCount = samples.count
         // Reutiliza buffer único padded e devolve após a inferência (COW protege leitores externos).
         let snapshot = takePreparedBuffer(from: samples[...])
+        inFlightKind = .preview
         processingTask = Task { [weak self] in
             await self?.processPreview(snapshot)
         }
@@ -170,25 +291,47 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
     }
 
     /// Transcreve o trecho que saiu da janela e o congela em `confirmedText`.
-    private func processCommit(_ chunk: [Float]) async {
+    private func processCommit(
+        _ chunk: [Float],
+        rawSampleCount: Int,
+        startFingerprint: [UInt32]?,
+        endFingerprint: [UInt32]?,
+        reclaimBuffer: Bool
+    ) async {
         do {
             try Task.checkCancellation()
-            let text = try await transcribePreview(chunk)
+            let runner = transcribeCommit ?? transcribePreview
+            let text = try await runner(chunk)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !Task.isCancelled, !text.isEmpty {
-                // Só acumula — publicar aqui encolheria o texto na tela (a
-                // janela corrente sumiria até o próximo preview), causando o
-                // efeito "apaga tudo e reescreve" no overlay. O preview
-                // pendente publica confirmado + janela de uma vez.
-                confirmedText = Self.joined(confirmedText, text)
+            let shouldRecord = !Task.isCancelled && (!isClosed || allowCommitCompletionWhileClosing)
+            if shouldRecord {
+                if !text.isEmpty {
+                    // Só acumula — publicar aqui encolheria o texto na tela (a
+                    // janela corrente sumiria até o próximo preview), causando o
+                    // efeito "apaga tudo e reescreve" no overlay. O preview
+                    // pendente publica confirmado + janela de uma vez.
+                    confirmedText = Self.joined(confirmedText, text)
+                }
+                if transcribeCommit != nil, !committedPrefixInvalidated {
+                    if committedSampleCount == 0 {
+                        committedStartFingerprint = startFingerprint
+                    }
+                    committedSampleCount += rawSampleCount
+                    committedEndFingerprint = endFingerprint
+                }
             }
         } catch is CancellationError {
-            // Sem problema: o batch final cobre o áudio completo.
+            // Sem problema: não avança committedSampleCount e o stop cobre a partir
+            // do último bloco efetivamente confirmado.
         } catch {
-            // Best-effort — o trecho some do preview mas não da transcrição final.
+            // Falha na transcrição de um bloco invalida o reaproveitamento incremental
+            // para garantir que o batch final processe o áudio completo sem lacunas.
+            committedPrefixInvalidated = true
         }
 
-        reclaimPreviewBuffer(chunk)
+        if reclaimBuffer {
+            reclaimPreviewBuffer(chunk)
+        }
         completePreview()
     }
 
@@ -205,6 +348,7 @@ actor CumulativeLiveTranscriptionSession: LiveTranscriptionSession {
 
     private func completePreview() {
         isProcessing = false
+        inFlightKind = nil
         processingTask = nil
 
         guard pendingPreview, !isClosed else {

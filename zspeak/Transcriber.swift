@@ -8,13 +8,46 @@ actor Transcriber {
     static let modelName = "Parakeet Ultra"
     /// Duração a partir da qual arquivos usam o caminho long-form (`dualDecodeArbitration` + `transcribeDiskBacked`).
     static let longAudioThresholdSeconds: Double = 30.0
-    /// No macOS (Apple Silicon desktop), o encoder Conformer em `.cpuAndGPU` é
-    /// ~24% mais rápido e neutro em WER segundo o benchmark do FluidAudio 0.18.3.
+    /// Chave em UserDefaults para sobrescrever as compute units do encoder do
+    /// Parakeet Ultra sem rebuild (`all`, `ane`, `gpu`).
+    static let encoderComputeUnitsDefaultsKey = "asrEncoderComputeUnits"
+    /// No macOS, `.all` permite ao Core ML combinar Neural Engine, GPU e CPU
+    /// conforme a geração de Apple Silicon. Em Apple M3 Pro com Parakeet Ultra
+    /// (int8), forçar `.cpuAndGPU` elevou cada janela para ~425 ms vs. 51–99 ms
+    /// em `.all` (e 80–106 ms em `.cpuAndNeuralEngine`), com texto idêntico.
     #if os(macOS)
-    static let preferredEncoderComputeUnits: MLComputeUnits = .cpuAndGPU
+    static let preferredEncoderComputeUnits: MLComputeUnits = .all
     #else
     static let preferredEncoderComputeUnits: MLComputeUnits = .cpuAndNeuralEngine
     #endif
+
+    nonisolated static func resolvedEncoderComputeUnits(
+        defaults: UserDefaults = .standard
+    ) -> MLComputeUnits {
+        let raw = defaults.string(forKey: encoderComputeUnitsDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case "all", "auto":
+            return .all
+        case "ane", "cpuandneuralengine":
+            return .cpuAndNeuralEngine
+        case "gpu", "cpuandgpu":
+            return .cpuAndGPU
+        default:
+            return preferredEncoderComputeUnits
+        }
+    }
+
+    nonisolated static func describeComputeUnits(_ units: MLComputeUnits) -> String {
+        switch units {
+        case .all: return ".all"
+        case .cpuAndNeuralEngine: return ".cpuAndNeuralEngine"
+        case .cpuAndGPU: return ".cpuAndGPU"
+        case .cpuOnly: return ".cpuOnly"
+        @unknown default: return "unknown(\(units.rawValue))"
+        }
+    }
 
     private static let logger = Logger(subsystem: "com.zspeak", category: "Transcriber")
 
@@ -55,10 +88,11 @@ actor Transcriber {
     func initialize() async throws {
         guard asrManager == nil else { return }
 
+        let encoderUnits = encoderComputeUnitsProvider()
         let models = try await AsrModels.downloadAndLoad(
             to: Self.modelsDirectory.appendingPathComponent(Repo.parakeetUltra.folderName, isDirectory: true),
             version: .ultra,
-            encoderComputeUnits: Self.preferredEncoderComputeUnits
+            encoderComputeUnits: encoderUnits
         )
         // Carregar os pesos não executa o grafo Core ML. Faz a primeira predição
         // antes de anunciar o modelo pronto, com a mesma janela da primeira prévia.
@@ -77,7 +111,7 @@ actor Transcriber {
             models: models
         )
         asrModels = models
-        Self.logger.info("Modelo ASR pronto: \(Self.modelName, privacy: .public) (encoder=.cpuAndGPU)")
+        Self.logger.info("Modelo ASR pronto: \(Self.modelName, privacy: .public) (encoder=\(Self.describeComputeUnits(encoderUnits), privacy: .public))")
     }
 
     /// Prepara o vocabulário fora da gravação e preserva o contexto por destino.
@@ -202,13 +236,16 @@ actor Transcriber {
 
     private let languageHintProvider: @Sendable () -> Language?
     private let ctcEnabledProvider: @Sendable () -> Bool
+    private let encoderComputeUnitsProvider: @Sendable () -> MLComputeUnits
 
     init(
         languageHintProvider: @escaping @Sendable () -> Language? = { Transcriber.preferredLanguageHint() },
-        ctcEnabledProvider: @escaping @Sendable () -> Bool = { Transcriber.isCTCRescoringEnabled() }
+        ctcEnabledProvider: @escaping @Sendable () -> Bool = { Transcriber.isCTCRescoringEnabled() },
+        encoderComputeUnitsProvider: @escaping @Sendable () -> MLComputeUnits = { Transcriber.resolvedEncoderComputeUnits() }
     ) {
         self.languageHintProvider = languageHintProvider
         self.ctcEnabledProvider = ctcEnabledProvider
+        self.encoderComputeUnitsProvider = encoderComputeUnitsProvider
     }
 
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String {
@@ -314,6 +351,58 @@ actor Transcriber {
                 }
             },
             onUpdate: onUpdate
+        )
+    }
+
+    /// Inicia prévia ao vivo com commits incrementais de qualidade final (mesmo
+    /// preparo VAD/condicionamento + decoder + rescoring CTC do escopo alvo),
+    /// permitindo que gravações longas transcrevam apenas a cauda no encerramento.
+    func startLiveTranscription(
+        vocabularyScope: VocabularyEntryContext,
+        prepareCommitSamples: (@Sendable ([Float]) async -> [Float]?)?,
+        onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void
+    ) async throws -> any LiveTranscriptionSession {
+        guard let previewManager = resolvedPreviewManager() else { throw TranscriberError.notInitialized }
+        let gate = modelGate
+        let language = languageHintProvider()
+
+        return CumulativeLiveTranscriptionSession(
+            transcribePreview: { samples in
+                try await gate.withLock(priority: .preview, checkCancellation: true) {
+                    try await Self.decode(samples, using: previewManager, language: language).text
+                }
+            },
+            transcribeCommit: { [weak self] rawSamples in
+                guard let self else { throw TranscriberError.notInitialized }
+                let prepared: [Float]
+                if let prepareCommitSamples {
+                    guard let trimmed = await prepareCommitSamples(rawSamples), !trimmed.isEmpty else {
+                        return ""
+                    }
+                    prepared = trimmed
+                } else {
+                    let conditioned = SpeechSignalConditioner.conditionAudioIfEnabled(rawSamples)
+                    prepared = AudioFileTranscriber.prepareSamplesForASR(conditioned, addBoundaryPadding: true)
+                }
+                return try await self.transcribeCommittedChunk(prepared, vocabularyScope: vocabularyScope)
+            },
+            onUpdate: onUpdate
+        )
+    }
+
+    private func transcribeCommittedChunk(
+        _ samples: [Float],
+        vocabularyScope: VocabularyEntryContext
+    ) async throws -> String {
+        guard let manager = asrManager else { throw TranscriberError.notInitialized }
+        let language = languageHintProvider()
+        let result = try await modelGate.withLock(priority: .preview, checkCancellation: true) {
+            try await Self.decode(samples, using: manager, language: language)
+        }
+        return await applyCTCRescoringIfEligible(
+            result: result,
+            samples: samples,
+            vocabularyScope: vocabularyScope
         )
     }
 
