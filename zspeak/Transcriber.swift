@@ -3,9 +3,10 @@ import Foundation
 import FluidAudio
 import os
 
-/// Reconhecimento local com Parakeet Ultra via FluidAudio e Core ML.
+/// Reconhecimento local no macOS: Parakeet Ultra (Core ML / ANE via FluidAudio)
+/// e Qwen3-ASR 1.7B opcional (MLX Swift / Metal GPU com vocabulário por contexto).
 actor Transcriber {
-    static let modelName = "Parakeet Ultra"
+    static let modelName = ASRModelOption.parakeetUltra.displayName
     /// Duração a partir da qual arquivos usam o caminho long-form (`dualDecodeArbitration` + `transcribeDiskBacked`).
     static let longAudioThresholdSeconds: Double = 30.0
     /// Chave em UserDefaults para sobrescrever as compute units do encoder do
@@ -71,7 +72,13 @@ actor Transcriber {
     private var vocabularySessions: [VocabularyEntryContext: PreparedVocabulary] = [:]
     private var pendingVocabularyContexts: [VocabularyEntryContext: (signature: Data, context: CustomVocabularyContext)] = [:]
     private var vocabularyRevision = 0
+    private var qwenVocabularyTerms: [VocabularyEntryContext: [String]] = [:]
+    private(set) var activeModel: ASRModelOption
+    private let qwen3Manager: Qwen3ASRManager
+    private let persistSelectedModel: @Sendable (ASRModelOption) -> Void
     var isReady: Bool { asrManager != nil }
+    var activeModelName: String { activeModel.displayName }
+    var supportsIncrementalLiveCommit: Bool { activeModel.supportsIncrementalLiveCommit }
     var hasLoadedCTCModels: Bool { ctcModels != nil }
     var pendingVocabularyScopes: Set<VocabularyEntryContext> { Set(pendingVocabularyContexts.keys) }
 
@@ -112,6 +119,99 @@ actor Transcriber {
         )
         asrModels = models
         Self.logger.info("Modelo ASR pronto: \(Self.modelName, privacy: .public) (encoder=\(Self.describeComputeUnits(encoderUnits), privacy: .public))")
+
+        // Se o usuário havia deixado Qwen3-ASR 1.7B ativo e o cache existe em disco,
+        // carrega também no boot; se ausente ou falhar, volta de forma segura ao Parakeet Ultra.
+        if activeModel == .qwen3ASR1_7B {
+            if await qwen3Manager.isDownloadedOnDisk() {
+                do {
+                    try await qwen3Manager.loadModel()
+                    Self.logger.info("Modelo ASR ativo restaurado: \(self.activeModel.displayName, privacy: .public)")
+                } catch {
+                    Self.logger.warning("Falha ao restaurar Qwen3-ASR 1.7B no boot (\(error.localizedDescription, privacy: .public)); voltando para Parakeet Ultra.")
+                    activeModel = .parakeetUltra
+                    persistSelectedModel(.parakeetUltra)
+                }
+            } else {
+                activeModel = .parakeetUltra
+                persistSelectedModel(.parakeetUltra)
+            }
+        }
+    }
+
+    // MARK: - Seleção e ciclo de vida do Qwen3-ASR 1.7B
+
+    func setQwen3StateChangeHandler(_ handler: Qwen3ASRManager.StateChangeHandler?) async {
+        await qwen3Manager.setOnStateChange(handler)
+    }
+
+    func qwen3ModelState() async -> ASRModelState {
+        await qwen3Manager.modelState
+    }
+
+    func qwen3DownloadProgress() async -> LLMDownloadProgressSnapshot? {
+        await qwen3Manager.downloadProgressSnapshot()
+    }
+
+    func qwen3ModelSizeOnDisk() async -> Int64? {
+        await qwen3Manager.modelSizeOnDisk()
+    }
+
+    func downloadQwen3Model() async throws {
+        try await qwen3Manager.downloadModel()
+    }
+
+    func cancelQwen3Download() async throws {
+        try await qwen3Manager.cancelDownloadAndCleanup()
+    }
+
+    func unloadQwen3Model() async {
+        await qwen3Manager.unloadModel()
+    }
+
+    func deleteQwen3Model() async throws {
+        if activeModel == .qwen3ASR1_7B {
+            activeModel = .parakeetUltra
+            persistSelectedModel(.parakeetUltra)
+        }
+        try await qwen3Manager.deleteModel()
+    }
+
+    /// Alterna o modelo ASR ativo no macOS.
+    /// Ao voltar para `Parakeet Ultra`, libera o Qwen3-ASR 1.7B da memória da GPU.
+    func selectModel(_ option: ASRModelOption) async throws {
+        switch option {
+        case .parakeetUltra:
+            activeModel = .parakeetUltra
+            persistSelectedModel(.parakeetUltra)
+            await qwen3Manager.unloadModel()
+            Self.logger.info("Modelo ASR alternado para \(option.displayName, privacy: .public)")
+
+        case .qwen3ASR1_7B:
+            try await qwen3Manager.loadModel()
+            activeModel = .qwen3ASR1_7B
+            persistSelectedModel(.qwen3ASR1_7B)
+            Self.logger.info("Modelo ASR alternado para \(option.displayName, privacy: .public)")
+        }
+    }
+
+    /// Registra os termos de vocabulário por escopo para o glossário nativo do Qwen3-ASR.
+    func configureQwenVocabularyTerms(global: [String], development: [String]) {
+        qwenVocabularyTerms[.global] = global
+        qwenVocabularyTerms[.dev] = development
+    }
+
+    private func resolvedQwenVocabularyTerms(for scope: VocabularyEntryContext) -> [String] {
+        if let explicit = qwenVocabularyTerms[scope] {
+            return explicit
+        }
+        if let prepared = vocabularySessions[scope] {
+            return prepared.session.vocabulary.terms.map(\.text)
+        }
+        if let pending = pendingVocabularyContexts[scope] {
+            return pending.context.terms.map(\.text)
+        }
+        return []
     }
 
     /// Prepara o vocabulário fora da gravação e preserva o contexto por destino.
@@ -241,14 +341,29 @@ actor Transcriber {
     init(
         languageHintProvider: @escaping @Sendable () -> Language? = { Transcriber.preferredLanguageHint() },
         ctcEnabledProvider: @escaping @Sendable () -> Bool = { Transcriber.isCTCRescoringEnabled() },
-        encoderComputeUnitsProvider: @escaping @Sendable () -> MLComputeUnits = { Transcriber.resolvedEncoderComputeUnits() }
+        encoderComputeUnitsProvider: @escaping @Sendable () -> MLComputeUnits = { Transcriber.resolvedEncoderComputeUnits() },
+        initialModel: ASRModelOption = ASRModelOption.storedSelection(),
+        persistSelectedModel: @escaping @Sendable (ASRModelOption) -> Void = { ASRModelOption.saveSelection($0) },
+        qwen3Manager: Qwen3ASRManager = Qwen3ASRManager()
     ) {
         self.languageHintProvider = languageHintProvider
         self.ctcEnabledProvider = ctcEnabledProvider
         self.encoderComputeUnitsProvider = encoderComputeUnitsProvider
+        self.activeModel = initialModel
+        self.persistSelectedModel = persistSelectedModel
+        self.qwen3Manager = qwen3Manager
     }
 
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String {
+        if activeModel == .qwen3ASR1_7B {
+            let terms = resolvedQwenVocabularyTerms(for: vocabularyScope)
+            return try await qwen3Manager.transcribe(
+                samples: samples,
+                vocabularyTerms: terms,
+                language: "Portuguese"
+            )
+        }
+
         guard let manager = asrManager else { throw TranscriberError.notInitialized }
         let language = languageHintProvider()
 
@@ -269,6 +384,18 @@ actor Transcriber {
         vocabularyScope: VocabularyEntryContext = .dev,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
+        if activeModel == .qwen3ASR1_7B {
+            let terms = resolvedQwenVocabularyTerms(for: vocabularyScope)
+            let text = try await qwen3Manager.transcribe(
+                samples: samples,
+                vocabularyTerms: terms,
+                language: "Portuguese",
+                onProgress: onProgress
+            )
+            onProgress?(1.0)
+            return text
+        }
+
         guard let manager = resolvedLongFormManager() else { throw TranscriberError.notInitialized }
         let language = languageHintProvider()
 
@@ -299,6 +426,27 @@ actor Transcriber {
         vocabularyScope: VocabularyEntryContext = .dev,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
+        if activeModel == .qwen3ASR1_7B {
+            let resampleTask = Task.detached(priority: .userInitiated) {
+                try AudioConverter().resampleAudioFile(url)
+            }
+            let samples = try await withTaskCancellationHandler {
+                try await resampleTask.value
+            } onCancel: {
+                resampleTask.cancel()
+            }
+            try Task.checkCancellation()
+            let terms = resolvedQwenVocabularyTerms(for: vocabularyScope)
+            let text = try await qwen3Manager.transcribe(
+                samples: samples,
+                vocabularyTerms: terms,
+                language: "Portuguese",
+                onProgress: onProgress
+            )
+            onProgress?(1.0)
+            return text
+        }
+
         guard let manager = resolvedLongFormManager() else { throw TranscriberError.notInitialized }
         let language = languageHintProvider()
 
@@ -365,6 +513,20 @@ actor Transcriber {
         guard let previewManager = resolvedPreviewManager() else { throw TranscriberError.notInitialized }
         let gate = modelGate
         let language = languageHintProvider()
+
+        // Quando Qwen3-ASR 1.7B está ativo, a prévia ao vivo continua no Parakeet
+        // Ultra (~55 ms) mas sem commits incrementais: o texto final sempre passa
+        // pelo Qwen3-ASR 1.7B com o vocabulário nativo do escopo alvo.
+        if !activeModel.supportsIncrementalLiveCommit {
+            return CumulativeLiveTranscriptionSession(
+                transcribePreview: { samples in
+                    try await gate.withLock(priority: .preview, checkCancellation: true) {
+                        try await Self.decode(samples, using: previewManager, language: language).text
+                    }
+                },
+                onUpdate: onUpdate
+            )
+        }
 
         return CumulativeLiveTranscriptionSession(
             transcribePreview: { samples in

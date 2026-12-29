@@ -2,7 +2,15 @@
 
 ## Status
 
-Aceito. O macOS usa o Parakeet Ultra a partir da versão 1.0.70. O Windows usa o Parakeet TDT 0.6B v3.
+Aceito. No macOS, o padrão rápido é o **Parakeet Ultra** (desde a v1.0.70), com alternância opcional sob demanda para o **Qwen3-ASR 1.7B** via MLX Swift a partir da v1.0.119. O Windows usa o Parakeet TDT 0.6B v3.
+
+## Decisão de 29/12/2026 (v1.0.119) — Alternância entre Parakeet Ultra e Qwen3-ASR 1.7B no macOS
+
+- **Motivação:** o Parakeet Ultra (~55 ms no M3 Pro) continua sendo imbatível em latência para ditado instantâneo, mas em fala informal em português brasileiro com forte mistura de termos técnicos em inglês e vocabulário customizado, modelos ASR com decodificador LLM entregam maior precisão e seguem o glossário do usuário por contexto semântico (em vez de reforço guloso por tokens).
+- **Modelo secundário escolhido:** `Qwen3-ASR 1.7B` quantizado em 8-bit (`mlx-community/Qwen3-ASR-1.7B-8bit`, licença Apache 2.0, ~2,47 GB, torre de áudio em precisão total + decodificador textual Qwen3 em 8-bit).
+- **Implementação nativa sem novas dependências externas:** roda 100% local em processo único sobre os pacotes `mlx-swift` (`0.31.3`), `mlx-swift-lm` (`2.31.3`) e `swift-transformers` (`1.2.1`) já resolvidos no `Package.resolved`, preservando a compatibilidade do CI (`Swift 6.2+`) e zero sidecar Python.
+- **Vocabulário nativo por contexto:** o `Qwen3ASRContextBuilder` higieniza, deduplica e injeta os termos ativos do `VocabularyStore` (respeitando escopo `.global` vs `.dev` conforme o app focado) diretamente no prompt de sistema (`<|im_start|>system\n...\n<|im_end|>`), bloqueando marcadores especiais do template ChatML.
+- **Alternância e higiene de memória:** o usuário alterna a qualquer momento pelo submenu **Modelo de transcrição** no menu da barra superior ou em **Configurações → Geral** (com download sob demanda em cache isolado `~/Library/Caches/zspeak-asr/models`, barra de progresso, cancelamento e remoção do cache sem colidir com o cache de `LLMCorrectionManager`). O Parakeet Ultra permanece responsável pela prévia ao vivo rápida durante a fala (com commits incrementais desabilitados quando o Qwen3-ASR 1.7B está ativo para garantir que o texto final venha 100% do Qwen3-ASR 1.7B). Ao voltar para o Parakeet Ultra, o Qwen3-ASR 1.7B é descarregado da GPU (`Memory.clearCache()`). Se o cache local estiver ausente ou falhar no boot, o app faz fallback automático para o Parakeet Ultra.
 
 ## Decisão de 29/12/2026 (v1.0.118) — Modo automático Core ML e transcrição incremental
 

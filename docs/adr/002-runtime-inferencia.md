@@ -16,7 +16,7 @@ O Parakeet precisa de um runtime para rodar no Apple Silicon. Opcoes avaliadas:
 
 ## Decisao
 
-Adotamos **FluidAudio** (github.com/FluidInference/FluidAudio) com inferencia via **CoreML / Apple Neural Engine**.
+Adotamos **FluidAudio** (github.com/FluidInference/FluidAudio) com inferencia via **CoreML / Apple Neural Engine** como runtime padrao de baixa latencia (`Parakeet Ultra`), complementado a partir da v1.0.119 por **MLX Swift (Metal GPU)** no mesmo processo Swift para o modelo opcional **Qwen3-ASR 1.7B** — reaproveitando os pacotes `mlx-swift` e `swift-transformers` ja presentes para a correcao LLM local, sem Python sidecar nem novas dependencias externas.
 
 ## Justificativa
 

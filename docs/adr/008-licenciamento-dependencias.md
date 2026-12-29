@@ -17,7 +17,9 @@ Todas as dependências devem ter licenças **Apache 2.0** ou **MIT** (permissiva
 | Dependência | Versão (`Package.swift` / `Package.resolved`) | Licença | Uso | Verificado |
 |---|---|---|---|---|
 | **FluidAudio** | `exact: "0.18.3"` | Apache 2.0 | ASR (Parakeet Ultra / TDT), VAD (`VadManager`) e diarização offline | github.com/FluidInference/FluidAudio |
-| **mlx-swift-lm** | `from: "2.30.6"` (resolvido `2.31.3`) | MIT | Prompt Mode / correção com LLM local opcional (`MLXLLM`, `MLXLMCommon`) | github.com/ml-explore/mlx-swift-lm |
+| **mlx-swift-lm** | `from: "2.30.6"` (resolvido `2.31.3`) | MIT | Prompt Mode / correção com LLM local opcional (`MLXLLM`, `MLXLMCommon`) e utilitários compartilhados de KVCache/tokenizer | github.com/ml-explore/mlx-swift-lm |
+| **mlx-swift** | `upToNextMinor: "0.31.3"` (resolvido `0.31.3`) | MIT | Execução local em Metal GPU para Qwen3-ASR 1.7B (`MLX`, `MLXNN`, `MLXFast`, `MLXFFT`) | github.com/ml-explore/mlx-swift |
+| **swift-transformers** | `upToNextMinor: "1.2.0"` (resolvido `1.2.1`) | Apache 2.0 | Download Hub e tokenização local (`Hub`, `Tokenizers`) usados pelo LLM local e pelo Qwen3-ASR 1.7B | github.com/huggingface/swift-transformers |
 | **KeyboardShortcuts** | `from: "2.0.0"` (resolvido `2.4.0`) | MIT | Hotkey global customizável | github.com/sindresorhus/KeyboardShortcuts |
 | **LaunchAtLogin-Modern** | `from: "1.0.0"` (resolvido `1.1.0`) | MIT | Auto-start com sistema | github.com/sindresorhus/LaunchAtLogin-Modern |
 
@@ -30,6 +32,7 @@ Principais pacotes puxados por `FluidAudio` e `mlx-swift-lm`: `mlx-swift` `0.31.
 | Modelo | Licença | Origem |
 |---|---|---|
 | **Parakeet Ultra** (CoreML — macOS) | CC-BY-4.0 (confirmar no card) | FluidInference/parakeet-ultra-coreml |
+| **Qwen3-ASR 1.7B 8-bit** (MLX — macOS opcional) | Apache 2.0 | mlx-community/Qwen3-ASR-1.7B-8bit |
 | **Parakeet TDT 0.6B V3** (CoreML — Windows / histórico) | CC-BY-4.0 | FluidInference/parakeet-tdt-0.6b-v3-coreml |
 
 ### APIs do sistema (sem licença necessária)
@@ -58,6 +61,8 @@ Principais pacotes puxados por `FluidAudio` e `mlx-swift-lm`: `mlx-swift` `0.31.
 - **NVIDIA**: Atribuição pelo modelo Parakeet (CC-BY-4.0)
 - **FluidInference**: Manter NOTICE do Apache 2.0
 - **ml-explore**: MIT (`mlx-swift-lm` e `mlx-swift`)
+- **Neywa Labs / Prince Canuma**: MIT (`mlx-audio-swift` — referência para arquitetura Swift/MLX do Qwen3-ASR e espectrograma Slaney Mel)
+- **Alibaba / Qwen**: Apache 2.0 (modelo Qwen3-ASR 1.7B)
 - **sindresorhus**: MIT (`KeyboardShortcuts` e `LaunchAtLogin-Modern`)
 
 ## Consequências

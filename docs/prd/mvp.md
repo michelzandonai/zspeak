@@ -42,7 +42,7 @@ App de menubar que:
 ### 5.1 Transcrição por voz (P0 — Must Have)
 
 - Transcrever fala em português brasileiro com termos técnicos em inglês
-- Modelo Parakeet Ultra no macOS (~630 MB, via Core ML/Apple Neural Engine); histórico original do MVP usava Parakeet TDT 0.6B V3 (~496 MB, hoje mantido no Windows)
+- Modelo padrão **Parakeet Ultra** no macOS (~630 MB, via Core ML/Apple Neural Engine), com opção local de alternância sob demanda para **Qwen3-ASR 1.7B** (~2,47 GB via MLX Swift, alta precisão PT-BR + código com vocabulário por contexto); histórico original do MVP usava Parakeet TDT 0.6B V3 (~496 MB, hoje mantido no Windows)
 - ASR 100% local, offline após o primeiro download
 - Não gerar texto quando há silêncio (zero alucinação)
 - Reconhecer termos: GitHub, git pull, deploy, branch, merge, API, endpoint, TypeScript, Docker, Kubernetes, CI/CD, pull request, commit, etc.
