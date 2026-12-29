@@ -93,8 +93,8 @@ final class HotkeyManager {
         .maskSecondaryFn,
     ]
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private nonisolated(unsafe) var eventTap: CFMachPort?
+    private nonisolated(unsafe) var runLoopSource: CFRunLoopSource?
     private let activationKeyManager: ActivationKeyManager
     private let nowProvider: () -> Date
 
@@ -175,7 +175,17 @@ final class HotkeyManager {
         self.nowProvider = nowProvider
     }
 
-    // deinit não necessário — HotkeyManager vive durante toda a execução do app
+    deinit {
+        // Desregistra o event tap antes da desalocação (essencial em testes com
+        // Acessibilidade ativa, onde o callback retém `self` via Unmanaged unretained).
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+    }
 
     /// Configura os callbacks e inicia o monitoramento de teclas globais.
     func setup(

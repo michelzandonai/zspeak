@@ -23,7 +23,7 @@ Adotamos **FluidAudio** (github.com/FluidInference/FluidAudio) com inferencia vi
 ### Performance
 
 - ~110x real-time no M4 Pro (1 hora de audio em ~19 segundos)
-- Apple Neural Engine (ANE) e dedicado para ML — nao compete com CPU/GPU
+- No macOS, o encoder do Parakeet Ultra usa `MLComputeUnits.all` por padrao (v1.0.118, tunavel via `asrEncoderComputeUnits`), deixando o Core ML combinar Apple Neural Engine, GPU e CPU conforme a geracao de Apple Silicon — evitando a regressao de ~425 ms por janela observada ao forcar `.cpuAndGPU` em chips como o M3 Pro
 - CoreML compilacao otimizada para hardware especifico do dispositivo
 
 ### Mesmo stack do Spokenly

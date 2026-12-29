@@ -145,6 +145,10 @@ final class RecordingController {
     private var liveTranscriptionStartTask: Task<Void, Never>?
     private var liveAudioPumpTask: Task<Void, Never>?
     private var lastLiveText: String = ""
+    /// True somente quando o stream de prévia ao vivo espelha 1:1 o buffer de
+    /// captura do microfone (sem troca de fonte nem retry de candidato).
+    private var canReuseLiveCommittedPrefix = false
+    private var liveSessionVocabularyScope: VocabularyEntryContext = .global
 
     private enum SettingsKey {
         static let playRecordingSounds = "playRecordingSounds"
@@ -153,7 +157,7 @@ final class RecordingController {
     /// Mínimo de fala real (pós-trim) para valer uma transcrição: 0,15 s a
     /// 16 kHz. Abaixo disso é ruído/clique — o padding tornaria o áudio válido
     /// para o ASR, mas o resultado seria alucinação sobre quase-silêncio.
-    private static let minimumSpeechSampleCount = 2_400
+    private nonisolated static let minimumSpeechSampleCount = 2_400
 
     /// Sons de feedback emitidos no início e fim da captura. Compensam o cold
     /// path: o usuário ouve o chime e sabe que pode falar — não precisa esperar
@@ -367,6 +371,7 @@ final class RecordingController {
             return
         }
         isSwitchingAudioSource = true
+        canReuseLiveCommittedPrefix = false
         captureMonitoringTask?.cancel()
         captureMonitoringTask = nil
         let previousTask = recordingTask
@@ -457,6 +462,7 @@ final class RecordingController {
         let tStartRec = CFAbsoluteTimeGetCurrent()
         PerfSignposter.mark(.hotkey, metadata: ["state": "idle_to_preparing"])
         TextInserter.captureRecordingTarget()
+        let initialVocabularyScope = resolvedVocabularyScopeForCurrentTarget()
         liveTranscriptionPreview = ""
         lastLiveText = ""
         let sessionID = UUID()
@@ -493,7 +499,14 @@ final class RecordingController {
         // o próximo candidato em vez de prender o app em "Preparando...".
         recordingTask = Task {
             guard !Task.isCancelled, recordingSessionID == sessionID else { return }
-            let onSamples = prepareLiveTranscriptionIfNeeded(sessionID: sessionID)
+            let onSamples = prepareLiveTranscriptionIfNeeded(
+                sessionID: sessionID,
+                vocabularyScope: initialVocabularyScope
+            )
+            canReuseLiveCommittedPrefix = !sessionIncludesSystemAudio
+                && sessionIncludesMicrophone
+                && onSamples != nil
+            liveSessionVocabularyScope = initialVocabularyScope
             let skippedInitialRefresh = sessionIncludesMicrophone
                 && microphoneManager.canStartWithSystemDefaultWithoutRefresh()
             if sessionIncludesMicrophone && !skippedInitialRefresh {
@@ -516,6 +529,11 @@ final class RecordingController {
             var attemptedUIDs: Set<String?> = []
             var index = 0
             while index < candidates.count {
+                if index > 0 {
+                    // Retry em novo candidato reinicia o buffer de captura; desativa
+                    // reaproveitamento incremental para evitar desalinhamento.
+                    canReuseLiveCommittedPrefix = false
+                }
                 let uid = candidates[index]
                 attemptedUIDs.insert(uid)
                 let hasRemaining = index + 1 < candidates.count
@@ -656,13 +674,8 @@ final class RecordingController {
         onRecordingEnded?()
         let taskToStop = recordingTask
         let sessionID = recordingSessionID
-        let focusedBundleID = TextInserter.previousApp?.bundleIdentifier
         let focusedAppName = TextInserter.previousApp?.localizedName
-        let vocabularyScope: VocabularyEntryContext = FocusedAppContext.categories(
-            forBundleID: focusedBundleID,
-            appName: focusedAppName,
-            defaults: userDefaults
-        ).contains(.dev) ? .dev : .global
+        let vocabularyScope = resolvedVocabularyScopeForCurrentTarget()
         state = .processing
 
         Task {
@@ -675,11 +688,16 @@ final class RecordingController {
                 if recordingSessionID == sessionID {
                     recordingTask = nil
                 }
+                let allowIncrementalReuse = canReuseLiveCommittedPrefix
+                    && liveSessionVocabularyScope == vocabularyScope
+                canReuseLiveCommittedPrefix = false
 
                 let samples = await audioCapture.stop()
                 // Encerra o live preview cancelando o backlog imediatamente e
                 // aguardando qualquer predição CoreML em voo antes do ASR final.
-                await cancelLiveTranscriptionImmediately()
+                // Se blocos longos já foram finalizados com qualidade final,
+                // recolhe o prefixo confirmado para transcrever apenas a cauda.
+                let committedPrefix = await cancelLiveTranscriptionReturningCommittedPrefix()
                 if recordingSessionID == sessionID {
                     recordingSessionID = nil
                 }
@@ -694,45 +712,98 @@ final class RecordingController {
                     return
                 }
 
-                // Gate de duração sobre a FALA aparada, não sobre o raw: o
-                // pre-roll de 0,5 s de silêncio não deve contar como "áudio
-                // suficiente", nem um "ok" real de 0,4 s ser descartado.
-                let trimResult: SpeechTrimResult
-                if let vadTrim = trimSpeechForASR {
-                    trimResult = await vadTrim(samples)
-                } else {
-                    trimResult = SpeechSampleTrimmer.trimForASR(samples)
-                }
-                guard trimResult.samples.count >= Self.minimumSpeechSampleCount else {
-                    state = .idle
-                    clearLiveTranscriptionState()
-                    // Feedback explícito: antes o descarte era silencioso e o
-                    // usuário via a waveform mexer sem receber texto nenhum.
-                    if samples.count > 16_000 {
-                        errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.noSpeechDetected)
+                let rawText: String
+                if allowIncrementalReuse,
+                   let prefix = committedPrefix,
+                   prefix.matchesPrefix(of: samples) {
+                    let tailSamples = Array(samples[prefix.committedSampleCount...])
+                    let tailText: String
+                    if tailSamples.isEmpty {
+                        tailText = ""
+                        lastTranscriptionLatencyMs = 0
+                    } else {
+                        let tailTrim: SpeechTrimResult
+                        if let vadTrim = trimSpeechForASR {
+                            tailTrim = await vadTrim(tailSamples)
+                        } else {
+                            tailTrim = SpeechSampleTrimmer.trimForASR(tailSamples)
+                        }
+                        if tailTrim.samples.count >= Self.minimumSpeechSampleCount {
+                            let asrTailSamples = AudioFileTranscriber.prepareSamplesForASR(
+                                tailTrim.samples,
+                                addBoundaryPadding: true
+                            )
+                            let asrStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                            tailText = try await PerfSignposter.measure(.asrTranscribe, metadata: [
+                                "source": "microphone",
+                                "incremental": "true",
+                                "committed_samples": "\(prefix.committedSampleCount)",
+                                "samples_in": "\(tailSamples.count)",
+                                "samples_asr": "\(asrTailSamples.count)",
+                                "trimmed_samples": "\(tailTrim.removedSampleCount)",
+                            ]) {
+                                try await transcriber.transcribe(asrTailSamples, vocabularyScope: vocabularyScope)
+                            }
+                            let asrNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- asrStartedAt
+                            lastTranscriptionLatencyMs = Int((Double(asrNanos) / 1_000_000).rounded())
+                        } else {
+                            tailText = ""
+                            lastTranscriptionLatencyMs = 0
+                        }
                     }
-                    await warmUpAudioCapture()
-                    return
-                }
 
-                // Mantém boundary padding de 250ms SEMPRE ligado no ditado (inclusive >8s)
-                // para proteger ataque/final de fala após o trim do VAD.
-                let asrSamples = AudioFileTranscriber.prepareSamplesForASR(
-                    trimResult.samples,
-                    addBoundaryPadding: true
-                )
+                    rawText = Self.joinedTranscriptionText(prefix.text, tailText)
+                    guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        state = .idle
+                        clearLiveTranscriptionState()
+                        if samples.count > 16_000 {
+                            errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.noSpeechDetected)
+                        }
+                        await warmUpAudioCapture()
+                        return
+                    }
+                } else {
+                    // Gate de duração sobre a FALA aparada, não sobre o raw: o
+                    // pre-roll de 0,5 s de silêncio não deve contar como "áudio
+                    // suficiente", nem um "ok" real de 0,4 s ser descartado.
+                    let trimResult: SpeechTrimResult
+                    if let vadTrim = trimSpeechForASR {
+                        trimResult = await vadTrim(samples)
+                    } else {
+                        trimResult = SpeechSampleTrimmer.trimForASR(samples)
+                    }
+                    guard trimResult.samples.count >= Self.minimumSpeechSampleCount else {
+                        state = .idle
+                        clearLiveTranscriptionState()
+                        // Feedback explícito: antes o descarte era silencioso e o
+                        // usuário via a waveform mexer sem receber texto nenhum.
+                        if samples.count > 16_000 {
+                            errorMessage = ErrorMapper.friendlyMessage(for: ZSpeakUserError.noSpeechDetected)
+                        }
+                        await warmUpAudioCapture()
+                        return
+                    }
 
-                let asrStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                let rawText = try await PerfSignposter.measure(.asrTranscribe, metadata: [
-                    "source": recordingIncludesSystemAudio ? (recordingIncludesMicrophone ? "microphone_and_system" : "system") : "microphone",
-                    "samples_in": "\(samples.count)",
-                    "samples_asr": "\(asrSamples.count)",
-                    "trimmed_samples": "\(trimResult.removedSampleCount)",
-                ]) {
-                    try await transcriber.transcribe(asrSamples, vocabularyScope: vocabularyScope)
+                    // Mantém boundary padding de 250ms SEMPRE ligado no ditado (inclusive >8s)
+                    // para proteger ataque/final de fala após o trim do VAD.
+                    let asrSamples = AudioFileTranscriber.prepareSamplesForASR(
+                        trimResult.samples,
+                        addBoundaryPadding: true
+                    )
+
+                    let asrStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                    rawText = try await PerfSignposter.measure(.asrTranscribe, metadata: [
+                        "source": recordingIncludesSystemAudio ? (recordingIncludesMicrophone ? "microphone_and_system" : "system") : "microphone",
+                        "incremental": "false",
+                        "samples_in": "\(samples.count)",
+                        "samples_asr": "\(asrSamples.count)",
+                        "trimmed_samples": "\(trimResult.removedSampleCount)",
+                    ]) {
+                        try await transcriber.transcribe(asrSamples, vocabularyScope: vocabularyScope)
+                    }
+                    let asrNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- asrStartedAt
+                    lastTranscriptionLatencyMs = Int((Double(asrNanos) / 1_000_000).rounded())
                 }
-                let asrNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- asrStartedAt
-                lastTranscriptionLatencyMs = Int((Double(asrNanos) / 1_000_000).rounded())
 
                 // Aplica vocabulário customizado (substituições alias → term) via hook
                 let text = applyVocabularyReplacements?(rawText) ?? rawText
@@ -810,6 +881,23 @@ final class RecordingController {
         }
     }
 
+    private func resolvedVocabularyScopeForCurrentTarget() -> VocabularyEntryContext {
+        let focusedBundleID = TextInserter.previousApp?.bundleIdentifier
+        let focusedAppName = TextInserter.previousApp?.localizedName
+        return FocusedAppContext.categories(
+            forBundleID: focusedBundleID,
+            appName: focusedAppName,
+            defaults: userDefaults
+        ).contains(.dev) ? .dev : .global
+    }
+
+    nonisolated static func joinedTranscriptionText(_ lhs: String, _ rhs: String) -> String {
+        [lhs, rhs]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
     private func isLivePreviewEnabledForCurrentSession() -> Bool {
         if let shouldRunLivePreview {
             return shouldRunLivePreview()
@@ -817,7 +905,10 @@ final class RecordingController {
         return TrayLivePreview.isEnabled(defaults: userDefaults)
     }
 
-    private func prepareLiveTranscriptionIfNeeded(sessionID: UUID) -> (@Sendable ([Float]) -> Void)? {
+    private func prepareLiveTranscriptionIfNeeded(
+        sessionID: UUID,
+        vocabularyScope: VocabularyEntryContext
+    ) -> (@Sendable ([Float]) -> Void)? {
         TextInserter.resetLastPaste()
         guard isLivePreviewEnabledForCurrentSession() else {
             liveTranscriptionSessionID = nil
@@ -829,9 +920,29 @@ final class RecordingController {
         liveTranscriptionSessionID = sessionID
         liveAudioPipe = pipe
 
-        liveTranscriptionStartTask = Task { [weak self, pipe, transcriber] in
+        let trimForCommit = trimSpeechForASR
+        let prepareCommitSamples: @Sendable ([Float]) async -> [Float]? = { rawSamples in
+            let trimmed: SpeechTrimResult
+            if let trimForCommit {
+                trimmed = await trimForCommit(rawSamples)
+            } else {
+                trimmed = SpeechSampleTrimmer.trimForASR(rawSamples)
+            }
+            guard trimmed.samples.count >= Self.minimumSpeechSampleCount else {
+                return nil
+            }
+            return AudioFileTranscriber.prepareSamplesForASR(
+                trimmed.samples,
+                addBoundaryPadding: true
+            )
+        }
+
+        liveTranscriptionStartTask = Task { [weak self, pipe, transcriber, prepareCommitSamples] in
             do {
-                let liveSession = try await transcriber.startLiveTranscription { [weak self] update in
+                let liveSession = try await transcriber.startLiveTranscription(
+                    vocabularyScope: vocabularyScope,
+                    prepareCommitSamples: prepareCommitSamples
+                ) { [weak self] update in
                     Task { @MainActor in
                         await self?.handleLiveTranscriptionUpdate(update, sessionID: sessionID)
                     }
@@ -891,6 +1002,7 @@ final class RecordingController {
         liveTranscriptionStartTask = nil
         liveAudioPumpTask = nil
         liveAudioPipe = nil
+        canReuseLiveCommittedPrefix = false
 
         startTask?.cancel()
         pumpTask?.cancel()
@@ -898,6 +1010,30 @@ final class RecordingController {
         if let session {
             await session.cancelImmediately()
         }
+    }
+
+    /// Encerra o live preview no stop da gravação e devolve o prefixo já
+    /// confirmado com qualidade final, caso exista.
+    private func cancelLiveTranscriptionReturningCommittedPrefix() async -> LiveCommittedPrefix? {
+        liveAudioPipe?.finish()
+        let startTask = liveTranscriptionStartTask
+        let pumpTask = liveAudioPumpTask
+        let session = liveTranscriptionSession
+
+        // Limpa sessionID antes de qualquer suspensão para descartar entregas tardias.
+        liveTranscriptionSessionID = nil
+        liveTranscriptionSession = nil
+        liveTranscriptionStartTask = nil
+        liveAudioPumpTask = nil
+        liveAudioPipe = nil
+
+        startTask?.cancel()
+        pumpTask?.cancel()
+
+        if let session {
+            return await session.cancelImmediatelyReturningCommittedPrefix()
+        }
+        return nil
     }
 
     private func cancelLiveTranscription() async {
@@ -911,6 +1047,7 @@ final class RecordingController {
         liveAudioPipe = nil
         liveTranscriptionStartTask = nil
         liveAudioPumpTask = nil
+        canReuseLiveCommittedPrefix = false
         liveTranscriptionPreview = ""
         lastLiveText = ""
     }

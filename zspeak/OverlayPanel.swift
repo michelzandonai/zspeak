@@ -289,12 +289,12 @@ final class OverlayPanel: NSPanel {
                 self.clampToVisibleScreen()
             }
 
-            // Entrada "rise-in": nasce 10pt abaixo e sobe com fade até a
+            // Entrada "rise-in": nasce 6pt abaixo e sobe com fade até a
             // posição final. Com Reduce Motion, só o fade.
             let reduceMotion = self.prefersReducedMotion()
             guard !reduceMotion else {
                 NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.1
+                    context.duration = 0.08
                     self.animator().alphaValue = 1
                 }
                 return
@@ -304,9 +304,9 @@ final class OverlayPanel: NSPanel {
             // adote na âncora (didMove dispara também em moves programáticos).
             let target = self.frame.origin
             self.transientAnimationCount += 1
-            self.setFrameOrigin(NSPoint(x: target.x, y: target.y - 10))
+            self.setFrameOrigin(NSPoint(x: target.x, y: target.y - 6))
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.26
+                context.duration = 0.14
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 self.animator().alphaValue = 1
                 self.animator().setFrameOrigin(target)

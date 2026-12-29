@@ -127,11 +127,26 @@ protocol Transcribing: Actor {
     func startLiveTranscription(
         onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void
     ) async throws -> any LiveTranscriptionSession
+    func startLiveTranscription(
+        vocabularyScope: VocabularyEntryContext,
+        prepareCommitSamples: (@Sendable ([Float]) async -> [Float]?)?,
+        onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void
+    ) async throws -> any LiveTranscriptionSession
 }
 
 extension Transcribing {
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String {
         try await transcribe(samples)
+    }
+
+    func startLiveTranscription(
+        vocabularyScope: VocabularyEntryContext,
+        prepareCommitSamples: (@Sendable ([Float]) async -> [Float]?)?,
+        onUpdate: @escaping @Sendable (LiveTranscriptionUpdate) -> Void
+    ) async throws -> any LiveTranscriptionSession {
+        _ = vocabularyScope
+        _ = prepareCommitSamples
+        return try await startLiveTranscription(onUpdate: onUpdate)
     }
 }
 

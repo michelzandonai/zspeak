@@ -335,16 +335,19 @@ actor AudioCapture {
     /// Duração do pre-roll em segundos. 500 ms a 16 kHz = 8 000 samples (~32 KB).
     /// Cobre toda a latência observada entre atalho e primeiro sample real.
     private static let preRollSeconds: Double = 0.5
-    /// Tempo para drenar buffers em voo após o stop. Com tap de 512 frames
-    /// (~11 ms em 48 kHz), 50 ms cobre callbacks pendentes sem virar pós-roll
-    /// perceptível antes da transcrição.
+    /// Tempo para drenar buffers em voo após o stop.
+    /// No `HALInputAudioEngine` (vínculo direto, callbacks de 512 frames ≈ 10,7 ms
+    /// em 48 kHz), 25 ms cobre >2 callbacks completos sem adicionar pós-roll perceptível.
+    /// No fallback `AVAudioEngine`, mantém 50 ms pela maior variação de entrega do tap.
     private static let stopDrainNanoseconds: UInt64 = 50_000_000
+    private static let directBindingStopDrainNanoseconds: UInt64 = 25_000_000
     /// Capacidade do ring buffer de pre-roll em samples (16 kHz × 500 ms).
     /// Computado em escopo de tipo para poder ser usado em stored property
     /// initializer — `Self.xxx` é proibido ali em Swift 6.
     private static let preRollCapacity: Int = Int(Double(targetSampleRate) * preRollSeconds)
-    /// 250 ms em 16 kHz: reduz chamadas ao streaming ASR sem atrasar a UI.
-    private static let liveChunkSampleCount = targetSampleRate / 4
+    /// 125 ms em 16 kHz: entrega fala mais cedo ao preview ao vivo sem gerar pressão
+    /// no Core ML (o `CumulativeLiveTranscriptionSession` ainda controla o stride).
+    private static let liveChunkSampleCount = targetSampleRate / 8
 
     /// Chave em UserDefaults para cool-down automático do hot-window por inatividade
     /// (em segundos). Quando ausente, usa `defaultNonBluetoothIdleCooldownSeconds` (`0` =
@@ -1316,14 +1319,17 @@ actor AudioCapture {
             try? await Task.sleep(nanoseconds: nanoseconds)
         }
     ) async -> UInt64 {
+        let drainNanoseconds = supportsDirectDeviceBinding
+            ? Self.directBindingStopDrainNanoseconds
+            : Self.stopDrainNanoseconds
         let interval = PerfSignposter.begin(.stopDrain, metadata: metadata)
-        await sleep(Self.stopDrainNanoseconds)
+        await sleep(drainNanoseconds)
         var endMetadata = metadata
         endMetadata["reason"] = "fixed_drain"
-        endMetadata["waited_ms"] = String(format: "%.0f", Double(Self.stopDrainNanoseconds) / 1_000_000)
+        endMetadata["waited_ms"] = String(format: "%.0f", Double(drainNanoseconds) / 1_000_000)
         PerfSignposter.end(interval, metadata: endMetadata)
         isRecordingToMain.set(false)
-        return Self.stopDrainNanoseconds
+        return drainNanoseconds
     }
 
     /// Para a gravação, drena buffers em voo e volta para hot window.

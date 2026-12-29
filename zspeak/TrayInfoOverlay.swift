@@ -249,11 +249,11 @@ struct TrayInfoOverlayView: View {
                 traySurface
                     .transition(
                         reduceMotion
-                            ? .opacity.animation(.easeOut(duration: 0.12))
+                            ? .opacity.animation(.easeOut(duration: 0.08))
                             : .asymmetric(
                                 insertion: .opacity
-                                    .combined(with: .scale(scale: 0.92, anchor: .topTrailing))
-                                    .combined(with: .offset(y: -5)),
+                                    .combined(with: .scale(scale: 0.96, anchor: .topTrailing))
+                                    .combined(with: .offset(y: -3)),
                                 removal: .opacity
                                     .combined(with: .scale(scale: 0.97, anchor: .topTrailing))
                             )
@@ -293,7 +293,7 @@ struct TrayInfoOverlayView: View {
         // Crossfade suave entre placeholder ("Ouvindo…") e texto real, e no
         // crescimento do pill a cada quebra de linha.
         .animation(
-            reduceMotion ? nil : .smooth(duration: 0.2),
+            reduceMotion ? nil : .smooth(duration: 0.12),
             value: model.presentation.isPlaceholderText
         )
     }
@@ -803,14 +803,14 @@ final class TrayInfoOverlayPanel: NSPanel {
 
         // A entrada anima como transição SwiftUI — o hop de runloop garante
         // que a primeira renderização aconteça com isShown=false para a
-        // transição de inserção rodar.
+        // transição de inserção rodar com resposta rápida (~140 ms).
         let reduce = prefersReducedMotion()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isPresented else { return }
             withAnimation(
                 reduce
-                    ? .easeOut(duration: 0.12)
-                    : .spring(response: 0.38, dampingFraction: 0.78)
+                    ? .easeOut(duration: 0.08)
+                    : .spring(response: 0.16, dampingFraction: 0.88)
             ) {
                 self.model.isShown = true
             }
