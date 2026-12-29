@@ -21,7 +21,7 @@ struct ContentView: View {
     @State private var accountModalTab: CloudAccountModalInitialTab?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.118"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.119"
     }
 
     private var isRecording: Bool {

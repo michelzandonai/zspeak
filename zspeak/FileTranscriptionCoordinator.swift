@@ -53,6 +53,9 @@ final class FileTranscriptionCoordinator {
     /// Atualiza o map speakerID → nome em um record existente.
     var updateSpeakerNamesInStore: (@MainActor (_ recordID: UUID, _ names: [String: String]) -> Void)?
 
+    /// Fornece o nome legível do modelo ASR atualmente ativo para rotular o histórico.
+    var activeModelNameProvider: (@MainActor () -> String)?
+
     /// Copia o texto final para o clipboard.
     private let textInserter: any TextInserting
 
@@ -89,6 +92,7 @@ final class FileTranscriptionCoordinator {
         retryMeeting: MeetingRecovery? = nil,
         onProgress: @escaping @MainActor (FileTranscriptionPhase) -> Void
     ) async throws -> FileTranscriptionOutcome {
+        let activeASRName = activeModelNameProvider?() ?? Transcriber.modelName
         let fileTranscriber = AudioFileTranscriber(
             transcribe: { [transcribe] samples in
                 try await transcribe(samples)
@@ -123,8 +127,8 @@ final class FileTranscriptionCoordinator {
 
         let modelName: String = {
             switch mode {
-            case .plain: return "\(Transcriber.modelName) (arquivo)"
-            case .meeting: return "\(Transcriber.modelName) + Diarizer"
+            case .plain: return "\(activeASRName) (arquivo)"
+            case .meeting: return "\(activeASRName) + Diarizer"
             }
         }()
 

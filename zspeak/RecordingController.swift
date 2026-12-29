@@ -123,6 +123,8 @@ final class RecordingController {
     var shouldRunLivePreview: (@MainActor () -> Bool)?
     var autoPolishTranscription: (@MainActor (_ text: String, _ duration: TimeInterval, _ recordID: UUID?, _ targetAppName: String?) async -> String?)?
     var persistTranscription: (@MainActor (_ text: String, _ modelName: String, _ duration: Double, _ targetAppName: String?, _ samples: [Float]?) -> UUID?)?
+    /// Guarda opcional (ex.: bloqueia iniciar nova gravação durante troca de modelo ASR).
+    var canStartRecording: (@MainActor () -> Bool)?
     /// Chamado no início de cada gravação. O `AppState` usa para cancelar uma
     /// correção LLM em andamento — o replace tardio dela apagaria o texto da
     /// gravação nova (o alvo do backspace mudou).
@@ -441,6 +443,12 @@ final class RecordingController {
             return
         }
 
+        if let canStartRecording, !canStartRecording() {
+            logger.info("startRecording: troca de modelo ASR em andamento")
+            errorMessage = "Aguarde a troca de modelo terminar para iniciar a gravação."
+            return
+        }
+
         let sessionIncludesSystemAudio = includesSystemAudio()
         let sessionIncludesMicrophone = !sessionIncludesSystemAudio || includesMicrophone()
         if sessionIncludesMicrophone {
@@ -503,7 +511,9 @@ final class RecordingController {
                 sessionID: sessionID,
                 vocabularyScope: initialVocabularyScope
             )
-            canReuseLiveCommittedPrefix = !sessionIncludesSystemAudio
+            let supportsIncrementalCommit = await transcriber.supportsIncrementalLiveCommit
+            canReuseLiveCommittedPrefix = supportsIncrementalCommit
+                && !sessionIncludesSystemAudio
                 && sessionIncludesMicrophone
                 && onSamples != nil
             liveSessionVocabularyScope = initialVocabularyScope
@@ -816,10 +826,11 @@ final class RecordingController {
                 }
 
                 let durationSeconds = Double(samples.count) / 16000.0
+                let usedModelName = await transcriber.activeModelName
                 lastTranscription = text
                 let newID = persistTranscription?(
                     text,
-                    Transcriber.modelName,
+                    usedModelName,
                     durationSeconds,
                     focusedAppName,
                     samples

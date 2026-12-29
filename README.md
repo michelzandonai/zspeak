@@ -15,9 +15,9 @@ sincroniza apenas vocabulário, histórico de textos e preferências via backend
 | Sistema | macOS 14+, Apple Silicon | Windows 11 x64 |
 | Interface | SwiftUI, menu bar e overlay | C#/.NET 8, WPF, tray e overlay |
 | Captura | AVAudioEngine | NAudio/WASAPI |
-| ASR | FluidAudio + CoreML/ANE | sherpa-onnx + ONNX Runtime |
+| ASR | FluidAudio (Core ML/ANE) + MLX Swift | sherpa-onnx + ONNX Runtime |
 | Inserção | Clipboard + `Cmd+V` | Clipboard + `Ctrl+V` |
-| Modelo | Parakeet Ultra | Parakeet TDT 0.6B V3 |
+| Modelo | Parakeet Ultra (padrão) ou Qwen3-ASR 1.7B | Parakeet TDT 0.6B V3 |
 
 - [Guia do macOS](#macos)
 - [Guia do Windows](windows/README.md)
@@ -115,6 +115,7 @@ FluidAudio no primeiro uso e o mantém em cache para os próximos usos offline.
 
 ### Recursos atuais do macOS
 
+- alternância local entre **Parakeet Ultra** (padrão rápido, ~55 ms) e **Qwen3-ASR 1.7B** opcional (alta precisão PT-BR + código com vocabulário por contexto via MLX Swift) pelo menu da barra superior ou em Configurações → Geral;
 - hotkey global nos modos `Toggle`, `Hold` e `Double Tap`;
 - seleção e prioridade de microfones;
 - Prompt Mode com LLM local opcional;

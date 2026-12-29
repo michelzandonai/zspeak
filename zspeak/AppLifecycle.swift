@@ -359,6 +359,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             _ = appState.isModelReady
             _ = appState.modelLoadError
             _ = appState.isLoadingModel
+            _ = appState.selectedASRModel
+            _ = appState.qwen3ASRState
+            _ = appState.isSwitchingASRModel
             _ = appState.microphoneManager.permissionState
             _ = appState.errorMessage
             _ = appState.transientNotice
@@ -404,7 +407,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             statusItem.button?.setAccessibilityLabel("zspeak, \(statusText)")
         }
         let errorSuffix = appState.errorMessage.map { " · ⚠️ \($0)" } ?? ""
-        statusItem.button?.toolTip = "\(statusText) · \(appState.recordingController.recordingSourceLabel)\(errorSuffix)"
+        statusItem.button?.toolTip = "\(statusText) · \(appState.selectedASRModel.shortName) · \(appState.recordingController.recordingSourceLabel)\(errorSuffix)"
 
         let activeDictation = appState.isRecordingOrPreparing || appState.state == .processing
         let targetApp = activeDictation ? TextInserter.previousApp : nil
@@ -448,6 +451,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         addItem(title: statusText, symbolName: statusIconName, enabled: false)
         addItem(title: "Fonte: \(appState.recordingController.recordingSourceLabel)", symbolName: "waveform", enabled: false)
         addItem(title: "Alternar computador / minha voz", symbolName: "arrow.triangle.2.circlepath", action: #selector(toggleRecordingSource))
+        addASRModelSubmenu()
         menu.addItem(.separator())
 
         if promptModeManager.isEnabled {
@@ -642,6 +646,111 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         parentItem.submenu = submenu
         menu.addItem(parentItem)
+    }
+
+    private func addASRModelSubmenu() {
+        let modelLabel: String
+        if appState.isSwitchingASRModel {
+            modelLabel = "Modelo: Trocando…"
+        } else if case .downloading(let progress) = appState.qwen3ASRState {
+            let pct = LLMDownloadProgressPresentation.percentText(
+                snapshot: appState.qwen3DownloadProgress,
+                fallbackFraction: progress
+            )
+            modelLabel = "Modelo: \(appState.selectedASRModel.shortName) · Baixando Qwen3 \(pct)"
+        } else {
+            modelLabel = "Modelo: \(appState.selectedASRModel.shortName)"
+        }
+
+        let parentItem = NSMenuItem(title: modelLabel, action: nil, keyEquivalent: "")
+        parentItem.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)
+
+        let submenu = NSMenu(title: "Modelo de transcrição")
+        submenu.appearance = NSAppearance(named: .darkAqua)
+        submenu.autoenablesItems = false
+
+        let canSwitch = appState.state == .idle && !appState.isSwitchingASRModel
+
+        let parakeetItem = NSMenuItem(
+            title: ASRModelOption.parakeetUltra.menuTitle,
+            action: #selector(selectParakeetUltraModel),
+            keyEquivalent: ""
+        )
+        parakeetItem.target = self
+        parakeetItem.state = appState.selectedASRModel == .parakeetUltra ? .on : .off
+        parakeetItem.isEnabled = canSwitch
+        submenu.addItem(parakeetItem)
+
+        let qwenTitle: String
+        switch appState.qwen3ASRState {
+        case .notDownloaded:
+            qwenTitle = "\(ASRModelOption.qwen3ASR1_7B.menuTitle) · Baixar \(ASRModelOption.qwen3ASR1_7B.sizeLabel)…"
+        case .downloading(let progress):
+            let pct = LLMDownloadProgressPresentation.percentText(
+                snapshot: appState.qwen3DownloadProgress,
+                fallbackFraction: progress
+            )
+            qwenTitle = "\(ASRModelOption.qwen3ASR1_7B.menuTitle) · Baixando \(pct)"
+        case .loading:
+            qwenTitle = "\(ASRModelOption.qwen3ASR1_7B.menuTitle) · Carregando…"
+        case .downloaded, .ready:
+            qwenTitle = ASRModelOption.qwen3ASR1_7B.menuTitle
+        case .error:
+            qwenTitle = "\(ASRModelOption.qwen3ASR1_7B.menuTitle) · Tentar novamente…"
+        }
+
+        let qwenItem = NSMenuItem(
+            title: qwenTitle,
+            action: #selector(selectQwen3ASRModel),
+            keyEquivalent: ""
+        )
+        qwenItem.target = self
+        qwenItem.state = appState.selectedASRModel == .qwen3ASR1_7B ? .on : .off
+        if case .downloading = appState.qwen3ASRState {
+            qwenItem.isEnabled = false
+        } else {
+            qwenItem.isEnabled = canSwitch
+        }
+        submenu.addItem(qwenItem)
+
+        submenu.addItem(.separator())
+        let manageItem = NSMenuItem(
+            title: "Gerenciar modelos…",
+            action: #selector(openGeneralSettings),
+            keyEquivalent: ""
+        )
+        manageItem.target = self
+        manageItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        submenu.addItem(manageItem)
+
+        parentItem.submenu = submenu
+        menu.addItem(parentItem)
+    }
+
+    @objc private func selectParakeetUltraModel() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.appState.selectASRModel(.parakeetUltra)
+            self.updateButton()
+            self.rebuildMenu()
+        }
+    }
+
+    @objc private func selectQwen3ASRModel() {
+        let needsDownload = !appState.qwen3ASRState.isUsableOrDownloaded
+        if needsDownload {
+            settingsWindowController.show(initialPage: .general)
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.appState.selectASRModel(.qwen3ASR1_7B, downloadIfNeeded: true)
+            self.updateButton()
+            self.rebuildMenu()
+        }
+    }
+
+    @objc private func openGeneralSettings() {
+        settingsWindowController.show(initialPage: .general)
     }
 
     @objc private func togglePromptMode() {

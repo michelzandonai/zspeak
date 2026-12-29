@@ -119,8 +119,10 @@ extension AudioCapturing {
     }
 }
 
-/// Transcrição de áudio para texto via Parakeet TDT.
+/// Transcrição de áudio para texto (Parakeet Ultra ou Qwen3-ASR 1.7B).
 protocol Transcribing: Actor {
+    var activeModelName: String { get async }
+    var supportsIncrementalLiveCommit: Bool { get async }
     func initialize() async throws
     func transcribe(_ samples: [Float]) async throws -> String
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String
@@ -135,6 +137,9 @@ protocol Transcribing: Actor {
 }
 
 extension Transcribing {
+    var activeModelName: String { Transcriber.modelName }
+    var supportsIncrementalLiveCommit: Bool { true }
+
     func transcribe(_ samples: [Float], vocabularyScope: VocabularyEntryContext) async throws -> String {
         try await transcribe(samples)
     }

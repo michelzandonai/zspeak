@@ -63,7 +63,7 @@ struct OverviewPage: View {
                         icon: "waveform",
                         tint: .blue,
                         title: "Modelo de transcrição",
-                        status: asrStatus.text,
+                        status: "\(appState.selectedASRModel.shortName) · \(asrStatus.text)",
                         statusColor: asrStatus.color
                     )
                     if appState.modelLoadError != nil {
@@ -71,6 +71,11 @@ struct OverviewPage: View {
                             Task { await appState.initialize() }
                         }
                         .disabled(appState.isLoadingModel)
+                    } else {
+                        Button("Trocar") {
+                            initialPage = "general"
+                        }
+                        .controlSize(.small)
                     }
                 }
 

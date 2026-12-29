@@ -53,6 +53,10 @@ enum ErrorMapper {
             return description
         }
 
+        if let qwenError = error as? Qwen3ASRError, let description = qwenError.errorDescription {
+            return description
+        }
+
         if let llmError = error as? LLMCorrectionManager.LLMError {
             switch llmError {
             case .modelNotReady:
@@ -176,6 +180,7 @@ enum ErrorMapper {
             case .llmModelNotReady: return .llm
             }
         }
+        if error is Qwen3ASRError { return .asr }
         if error is LLMCorrectionManager.LLMError || error is HuggingFaceModelSearchError { return .llm }
         if let selectionError = error as? SelectedTextReadError {
             return selectionError == .accessibilityNotGranted ? .permission : .paste

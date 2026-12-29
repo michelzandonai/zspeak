@@ -134,6 +134,12 @@ final class AppState {
         return transientNotice?.kind == .error
     }
     private(set) var isLoadingModel = false
+    private(set) var isSwitchingASRModel = false
+    private(set) var selectedASRModel: ASRModelOption
+    private(set) var qwen3ASRState: ASRModelState
+    private(set) var qwen3DownloadProgress: LLMDownloadProgressSnapshot?
+    private(set) var qwen3ModelSizeOnDisk: Int64?
+    var activeASRModelName: String { selectedASRModel.displayName }
     var modelLoadError: String? { recordingController.modelLoadError }
     var isModelReady: Bool {
         get { recordingController.isModelReady }
@@ -240,6 +246,10 @@ final class AppState {
     /// Trim de fala pré-ASR via Silero VAD, com fallback interno para RMS.
     private let speechVADTrimmer = VADSpeechTrimmer()
     @ObservationIgnored
+    private let userDefaults: UserDefaults
+    @ObservationIgnored
+    private var lastAppliedQwen3StateSequence: UInt64 = 0
+    @ObservationIgnored
     private var transientNoticeTask: Task<Void, Never>?
     @ObservationIgnored
     private var fileQueueNoticeTask: Task<Void, Never>?
@@ -250,15 +260,25 @@ final class AppState {
         skipBundlePermissionCheck: Bool = false,
         microphoneManager: MicrophoneManager? = nil,
         audioCapture: RecordingAudioCapture? = nil,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        qwen3Manager: Qwen3ASRManager = Qwen3ASRManager()
     ) {
         let micManager = microphoneManager ?? MicrophoneManager(skipBundlePermissionCheck: skipBundlePermissionCheck)
         let audio = audioCapture ?? RecordingAudioCapture()
-        let asr = Transcriber()
+        let initialASRModel = ASRModelOption.storedSelection(userDefaults: userDefaults)
+        nonisolated(unsafe) let defaultsForPersistence = userDefaults
+        let asr = Transcriber(
+            initialModel: initialASRModel,
+            persistSelectedModel: { ASRModelOption.saveSelection($0, userDefaults: defaultsForPersistence) },
+            qwen3Manager: qwen3Manager
+        )
         let inserter = TextInserter()
         let llm = LLMCorrectionManager()
         let selectionReader = SelectedTextReader()
 
+        self.userDefaults = userDefaults
+        self.selectedASRModel = initialASRModel
+        self.qwen3ASRState = .notDownloaded
         self.microphoneManager = micManager
         self.audioCapture = audio
         self.transcriber = asr
@@ -308,9 +328,15 @@ final class AppState {
             llmManager: llm,
             selectionReader: selectionReader
         )
+        self.fileCoordinator.activeModelNameProvider = { [weak self] in
+            self?.activeASRModelName ?? Transcriber.modelName
+        }
 
         // Nova gravação invalida a correção LLM em voo: o replace dela
         // apagaria o texto recém-colado da gravação nova.
+        self.recordingController.canStartRecording = { [weak self] in
+            self?.isSwitchingASRModel != true
+        }
         self.recordingController.onRecordingWillStart = { [weak self] in
             self?.llmCoordinator.cancelActiveCorrection()
             self?.isAwaitingEscapeConfirmation = false
@@ -442,6 +468,34 @@ final class AppState {
 
         wireFileQueue()
         wireRemoteBridge()
+        wireQwen3StateObserver()
+    }
+
+    private func wireQwen3StateObserver() {
+        Task { [weak self, transcriber] in
+            await transcriber.setQwen3StateChangeHandler { [weak self] sequence, state, progress in
+                Task { @MainActor [weak self] in
+                    guard let self, sequence > self.lastAppliedQwen3StateSequence else { return }
+                    self.lastAppliedQwen3StateSequence = sequence
+                    self.qwen3ASRState = state
+                    self.qwen3DownloadProgress = progress
+                    if case .downloaded = state {
+                        self.qwen3ModelSizeOnDisk = await self.transcriber.qwen3ModelSizeOnDisk()
+                    } else if case .ready = state {
+                        self.qwen3ModelSizeOnDisk = await self.transcriber.qwen3ModelSizeOnDisk()
+                    } else if case .notDownloaded = state {
+                        self.qwen3ModelSizeOnDisk = nil
+                    }
+                }
+            }
+            let size = await transcriber.qwen3ModelSizeOnDisk()
+            let active = await transcriber.activeModel
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.qwen3ModelSizeOnDisk = size
+                self.selectedASRModel = active
+            }
+        }
     }
 
     // MARK: - Servidor remoto (iPhone)
@@ -466,7 +520,7 @@ final class AppState {
         }
         remoteBridgeServer.statusProvider = { [weak self] in
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-            return (Transcriber.modelName, self?.isModelReady ?? false, version)
+            return (self?.activeASRModelName ?? Transcriber.modelName, self?.isModelReady ?? false, version)
         }
         remoteBridgeServer.historyProvider = { [weak self] offset, limit in
             let allRecords = (self?.store?.records ?? [])
@@ -590,7 +644,7 @@ final class AppState {
         if !trimmedText.isEmpty {
             _ = store?.addRecord(
                 text: trimmedText,
-                modelName: Transcriber.modelName,
+                modelName: activeASRModelName,
                 duration: durationSeconds,
                 targetAppName: sourceApp,
                 samples: sanitized,
@@ -781,6 +835,9 @@ final class AppState {
             let categories = self.focusedAppCategories()
             return store.applyReplacements(to: text, categories: categories)
         }
+        Task { [weak self] in
+            await self?.syncQwenVocabularyTerms()
+        }
     }
 
     private func wireActivePromptProvider() {
@@ -832,6 +889,9 @@ final class AppState {
         isLoadingModel = true
         defer { isLoadingModel = false }
         await recordingController.initialize()
+        selectedASRModel = await transcriber.activeModel
+        qwen3ASRState = await transcriber.qwen3ModelState()
+        qwen3ModelSizeOnDisk = await transcriber.qwen3ModelSizeOnDisk()
         guard isModelReady else { return }
 
         // Aquece o Silero VAD em background (download pequeno na 1ª vez).
@@ -955,7 +1015,7 @@ final class AppState {
 
         let newID = store?.addRecord(
             text: finalText,
-            modelName: "\(Transcriber.modelName) (re-transcrição)",
+            modelName: "\(activeASRModelName) (re-transcrição)",
             duration: record.duration,
             targetAppName: record.targetAppName,
             samples: nil,
@@ -1091,12 +1151,186 @@ final class AppState {
         await llmCoordinator.cachedModelsOnDisk()
     }
 
+    // MARK: - Seleção de modelo ASR (Parakeet Ultra / Qwen3-ASR 1.7B)
+
+    /// Atualiza o estado em memória do modelo Qwen3-ASR 1.7B (cache/tamanho/seleção).
+    func refreshASRModelMetadata() async {
+        selectedASRModel = await transcriber.activeModel
+        qwen3ASRState = await transcriber.qwen3ModelState()
+        qwen3DownloadProgress = await transcriber.qwen3DownloadProgress()
+        qwen3ModelSizeOnDisk = await transcriber.qwen3ModelSizeOnDisk()
+    }
+
+    /// Alterna entre Parakeet Ultra e Qwen3-ASR 1.7B.
+    /// Quando `downloadIfNeeded` é `true` e o Qwen3-ASR ainda não foi baixado,
+    /// inicia o download e ativa automaticamente ao concluir.
+    func selectASRModel(_ option: ASRModelOption, downloadIfNeeded: Bool = false) async {
+        guard !isSwitchingASRModel else { return }
+        guard state == .idle else {
+            showTransientNotice(
+                OverlayNotice(
+                    message: "Aguarde a gravação terminar para trocar o modelo.",
+                    kind: .warning,
+                    symbolName: "waveform"
+                ),
+                duration: .seconds(2.4)
+            )
+            return
+        }
+
+        if option == selectedASRModel {
+            if option == .qwen3ASR1_7B, case .downloaded = qwen3ASRState {
+                // Garante carregamento caso estivesse descarregado em disco.
+            } else {
+                return
+            }
+        }
+
+        if option == .qwen3ASR1_7B {
+            let currentState = await transcriber.qwen3ModelState()
+            if !currentState.isUsableOrDownloaded {
+                if downloadIfNeeded {
+                    showTransientNotice(
+                        OverlayNotice(
+                            message: "Baixando Qwen3-ASR 1.7B (~2,47 GB)…",
+                            kind: .info,
+                            symbolName: "arrow.down.circle"
+                        ),
+                        duration: .seconds(3.0)
+                    )
+                    await downloadQwen3ASRModel(activateAfterDownload: true)
+                    return
+                } else {
+                    errorMessage = "Baixe o Qwen3-ASR 1.7B antes de selecioná-lo."
+                    return
+                }
+            }
+        }
+
+        isSwitchingASRModel = true
+        defer { isSwitchingASRModel = false }
+
+        do {
+            try await transcriber.selectModel(option)
+            selectedASRModel = await transcriber.activeModel
+            qwen3ASRState = await transcriber.qwen3ModelState()
+            qwen3ModelSizeOnDisk = await transcriber.qwen3ModelSizeOnDisk()
+            if selectedASRModel == .qwen3ASR1_7B {
+                await syncQwenVocabularyTerms()
+            }
+            showTransientNotice(
+                OverlayNotice(
+                    message: "Modelo: \(selectedASRModel.displayName)",
+                    kind: .info,
+                    symbolName: "cpu"
+                ),
+                duration: .seconds(2.4)
+            )
+        } catch is CancellationError {
+            await refreshASRModelMetadata()
+        } catch {
+            await refreshASRModelMetadata()
+            errorMessage = "Não foi possível trocar para \(option.displayName): \(ErrorMapper.friendlyMessage(for: error))"
+        }
+    }
+
+    /// Baixa o Qwen3-ASR 1.7B do Hugging Face (~2,47 GB) e o deixa pronto para uso.
+    func downloadQwen3ASRModel(activateAfterDownload: Bool = false) async {
+        do {
+            try await transcriber.downloadQwen3Model()
+            qwen3ASRState = await transcriber.qwen3ModelState()
+            qwen3ModelSizeOnDisk = await transcriber.qwen3ModelSizeOnDisk()
+            if activateAfterDownload && state == .idle {
+                isSwitchingASRModel = true
+                defer { isSwitchingASRModel = false }
+                try await transcriber.selectModel(.qwen3ASR1_7B)
+                selectedASRModel = await transcriber.activeModel
+                await syncQwenVocabularyTerms()
+                showTransientNotice(
+                    OverlayNotice(
+                        message: "Modelo: \(selectedASRModel.displayName)",
+                        kind: .info,
+                        symbolName: "cpu"
+                    ),
+                    duration: .seconds(2.4)
+                )
+            } else if activateAfterDownload {
+                showTransientNotice(
+                    OverlayNotice(
+                        message: "Qwen3-ASR 1.7B baixado e pronto para uso.",
+                        kind: .info,
+                        symbolName: "cpu"
+                    ),
+                    duration: .seconds(2.8)
+                )
+            }
+        } catch is CancellationError {
+            await refreshASRModelMetadata()
+        } catch {
+            await refreshASRModelMetadata()
+            errorMessage = "Falha ao baixar Qwen3-ASR 1.7B: \(ErrorMapper.friendlyMessage(for: error))"
+        }
+    }
+
+    func cancelQwen3ASRDownload() async {
+        do {
+            try await transcriber.cancelQwen3Download()
+        } catch {
+            errorMessage = "Não foi possível cancelar o download: \(ErrorMapper.friendlyMessage(for: error))"
+        }
+        await refreshASRModelMetadata()
+    }
+
+    func removeQwen3ASRModel() async {
+        guard !isSwitchingASRModel else { return }
+        guard state == .idle else {
+            showTransientNotice(
+                OverlayNotice(
+                    message: "Aguarde a gravação terminar para remover o modelo.",
+                    kind: .warning,
+                    symbolName: "waveform"
+                ),
+                duration: .seconds(2.4)
+            )
+            return
+        }
+        isSwitchingASRModel = true
+        defer { isSwitchingASRModel = false }
+        selectedASRModel = .parakeetUltra
+        do {
+            try await transcriber.deleteQwen3Model()
+            await refreshASRModelMetadata()
+            showTransientNotice(
+                OverlayNotice(
+                    message: "Qwen3-ASR 1.7B removido. Modelo ativo: \(selectedASRModel.displayName).",
+                    kind: .info,
+                    symbolName: "trash"
+                ),
+                duration: .seconds(2.4)
+            )
+        } catch {
+            await refreshASRModelMetadata()
+            errorMessage = "Não foi possível remover Qwen3-ASR 1.7B: \(ErrorMapper.friendlyMessage(for: error))"
+        }
+    }
+
     // MARK: - Vocabulário
+
+    private func syncQwenVocabularyTerms() async {
+        let globalTerms = vocabularyStore?.entries
+            .filter { $0.isEnabled && $0.context == .global }
+            .map(\.term) ?? []
+        let devTerms = vocabularyStore?.entries
+            .filter { $0.isEnabled && ($0.context == .global || $0.context == .dev) }
+            .map(\.term) ?? []
+        await transcriber.configureQwenVocabularyTerms(global: globalTerms, development: devTerms)
+    }
 
     /// Aplica o vocabulário persistido tanto no rescoring nativo do decoder
     /// quanto no fallback em Swift usado pelo pipeline pós-transcrição.
     func applyVocabulary() async throws {
         wireVocabularyHook()
+        await syncQwenVocabularyTerms()
 
         guard isModelReady else { return }
 

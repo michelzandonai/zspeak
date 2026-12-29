@@ -4,6 +4,11 @@ import AppKit
 /// Página "Sobre" — identidade do app centrada no topo e informações em
 /// sections agrupadas, no padrão dos Ajustes do Sistema.
 struct AboutPage: View {
+    @Environment(AppState.self) private var appState: AppState?
+
+    private var activeASRModel: ASRModelOption {
+        appState?.selectedASRModel ?? .parakeetUltra
+    }
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -56,8 +61,8 @@ struct AboutPage: View {
             }
 
             Section("Tecnologia") {
-                LabeledContent("Modelo ASR", value: Transcriber.modelName)
-                LabeledContent("Motor", value: "FluidAudio (CoreML / ANE)")
+                LabeledContent("Modelo ASR", value: activeASRModel.displayName)
+                LabeledContent("Motor", value: activeASRModel.engineLabel)
                 LabeledContent("Processamento", value: "No dispositivo")
             }
 
